@@ -72,6 +72,11 @@ impl OpsRegistry {
         let _ = self.app.set(app);
     }
 
+    /// The webview handle once attached (None in the standalone MCP binary).
+    pub fn app(&self) -> Option<AppHandle> {
+        self.app.get().cloned()
+    }
+
     pub(crate) fn emit<T: serde::Serialize + Clone>(&self, event: &str, payload: &T) {
         if let Some(app) = self.app.get() {
             let _ = app.emit(event, payload.clone());

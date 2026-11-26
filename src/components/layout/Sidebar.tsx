@@ -11,6 +11,7 @@ import {
   Activity,
   Bot,
   Globe,
+  Hammer,
 } from "lucide-react";
 import { motion } from "framer-motion";
 import { cn } from "../../lib/utils";
@@ -19,6 +20,7 @@ export type NavTab =
   | "dashboard"
   | "containers"
   | "images"
+  | "builder"
   | "volumes"
   | "networks"
   | "kubernetes"
@@ -27,10 +29,14 @@ export type NavTab =
   | "mcp"
   | "settings";
 
+/** Builder badge: active build count, or a red dot after a failed build nobody has looked at. */
+export type BuilderBadge = { kind: "count"; count: number } | { kind: "dot" } | null;
+
 interface SidebarProps {
   activeTab: NavTab;
   setActiveTab: (tab: NavTab) => void;
   runningContainersCount?: number;
+  builderBadge?: BuilderBadge;
 }
 
 interface NavItem {
@@ -72,6 +78,12 @@ const SECTIONS: NavSection[] = [
         label: "Images",
         description: "Local images & registries",
         icon: Layers,
+      },
+      {
+        id: "builder",
+        label: "Builder",
+        description: "Build images with BuildKit",
+        icon: Hammer,
       },
       {
         id: "volumes",
@@ -133,6 +145,7 @@ export const Sidebar = React.memo<SidebarProps>(function Sidebar({
   activeTab,
   setActiveTab,
   runningContainersCount = 0,
+  builderBadge = null,
 }) {
   return (
     <aside className="w-80 shrink-0 bg-zinc-950 border-r border-zinc-800/80 flex flex-col h-full select-none">
@@ -172,6 +185,8 @@ export const Sidebar = React.memo<SidebarProps>(function Sidebar({
                   item.id === "containers" && runningContainersCount > 0
                     ? runningContainersCount
                     : undefined;
+                // Builder shows active runs as a count; a failure is only a static dot.
+                const builderMark = item.id === "builder" ? builderBadge : null;
 
                 return (
                   <button
@@ -231,6 +246,22 @@ export const Sidebar = React.memo<SidebarProps>(function Sidebar({
                       <span className="relative z-10 shrink-0 rounded-none border border-emerald-500/40 bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold text-emerald-400 shadow-sm shadow-emerald-500/10">
                         {badge}
                       </span>
+                    )}
+                    {builderMark?.kind === "count" && (
+                      <span
+                        title={`${builderMark.count} build${builderMark.count === 1 ? "" : "s"} running`}
+                        className="relative z-10 shrink-0 rounded-none border border-sky-500/40 bg-sky-500/20 px-2 py-0.5 text-[11px] font-semibold text-sky-300"
+                      >
+                        {builderMark.count}
+                      </span>
+                    )}
+                    {builderMark?.kind === "dot" && (
+                      <span
+                        role="img"
+                        aria-label="Last build failed"
+                        title="Last build failed"
+                        className="relative z-10 h-2.5 w-2.5 shrink-0 rounded-full bg-rose-500"
+                      />
                     )}
                   </button>
                 );

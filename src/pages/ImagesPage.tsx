@@ -25,7 +25,6 @@ import {
 import { Card } from "../components/ui/Card";
 import { SkeletonList } from "../components/ui/Skeleton";
 import { Button } from "../components/ui/Button";
-import { BuildImageModal } from "../components/images/BuildImageModal";
 import { LoadToKindModal } from "../components/images/LoadToKindModal";
 import { TagImageModal } from "../components/images/TagImageModal";
 import { ImageHistoryModal } from "../components/images/ImageHistoryModal";
@@ -63,6 +62,8 @@ interface ImagesPageProps {
   refreshKey?: number;
   /** Engine state — the page renders an EngineGate panel unless Running. */
   daemonState?: DaemonState;
+  /** Opens the Builder tab with its "New build project" dialog. */
+  onOpenBuilder?: () => void;
 }
 
 
@@ -84,6 +85,7 @@ const IMAGE_SORT_GETTERS = {
 export const ImagesPage: React.FC<ImagesPageProps> = ({
   refreshKey,
   daemonState = "Running",
+  onOpenBuilder,
 }) => {
   const modal = useModal();
   const toast = useToast();
@@ -91,7 +93,6 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [pullModalOpen, setPullModalOpen] = useState(false);
-  const [buildModalOpen, setBuildModalOpen] = useState(false);
   const [imageToPull, setImageToPull] = useState("");
   const [pullStatus, setPullStatus] = useState<PullProgressPayload | null>(null);
   // Pulls in flight, keyed by normalised reference. Each pull clears its own
@@ -553,7 +554,8 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
           <Button
             variant="secondary"
             size="sm"
-            onClick={() => setBuildModalOpen(true)}
+            onClick={() => onOpenBuilder?.()}
+            title="Open Builder to create a build project"
           >
             <Hammer className="w-4 h-4" />
             <span>Build</span>
@@ -1048,12 +1050,6 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
           </motion.div>
         </div>
       )}
-
-      <BuildImageModal
-        isOpen={buildModalOpen}
-        onClose={() => setBuildModalOpen(false)}
-        onSuccess={() => loadImages()}
-      />
 
       <LoadToKindModal image={loadTarget} onClose={() => setLoadTarget(null)} />
 

@@ -32,6 +32,9 @@ const KubernetesPage = React.lazy(() =>
 const ComposePage = React.lazy(() =>
   import("./pages/ComposePage").then((m) => ({ default: m.ComposePage }))
 );
+const BuilderPage = React.lazy(() =>
+  import("./pages/BuilderPage").then((m) => ({ default: m.BuilderPage }))
+);
 const GatewayPage = React.lazy(() =>
   import("./pages/GatewayPage").then((m) => ({ default: m.GatewayPage }))
 );
@@ -48,6 +51,14 @@ import { primeContainerStore, startContainerStoreSync } from "./lib/containerSto
 import { startContainerOpsSync, subscribeOpNotices } from "./lib/containerOps";
 import { primeDashboardStore, resetDashboardEngineData } from "./lib/dashboardStore";
 import { alertKindLabel } from "./lib/clusterAlerts";
+import {
+  refreshRuns,
+  requestNewProject,
+  startBuilderSync,
+  subscribeBuilderFinished,
+  useBuilderBadge,
+} from "./lib/builderStore";
+import { formatMs } from "./lib/builderSteps";
 import type { ClusterAlertsEvent, DaemonState } from "./types";
 
 const MainLayout: React.FC = () => {
@@ -60,10 +71,12 @@ const MainLayout: React.FC = () => {
   const [drawerEdit, setDrawerEdit] = useState(false);
   const [isWizardOpen, setIsWizardOpen] = useState(false);
   const [wizardEditTarget, setWizardEditTarget] = useState<EditContainerTarget | null>(null);
+  const [wizardImage, setWizardImage] = useState("");
   const [refreshKey, setRefreshKey] = useState(0);
   // Cluster requested by a tray row click; consumed by KubernetesPage.
   const [trayCluster, setTrayCluster] = useState<string | null>(null);
   const toast = useToast();
+  const builderBadge = useBuilderBadge();
 
   const fetchEngineStatus = async () => {
     try {
@@ -108,6 +121,19 @@ const MainLayout: React.FC = () => {
     // happen in the background are surfaced here.
     startContainerOpsSync();
     const stopNotices = subscribeOpNotices((n) => toast.error(n.title, n.detail));
+    // Builder: live run events feed the sidebar badge from any page; a finished
+    // build is announced here (the desktop notification comes from the backend).
+    startBuilderSync();
+    void refreshRuns().catch(() => {});
+    const stopBuilderFinish = subscribeBuilderFinished((run) => {
+      if (run.status === "succeeded") {
+        toast.success("Build finished", `${run.project_name} · ${formatMs(run.duration_ms)}`);
+      } else if (run.status === "failed") {
+        toast.error("Build failed", `${run.project_name}: ${run.error ?? "see the build log"}`);
+      } else if (run.status === "cancelled") {
+        toast.info("Build cancelled", run.project_name);
+      }
+    });
     // Warm the Dashboard too: it is the opening screen, so its engine figures,
     // storage donut and tool list should already be in memory when it paints.
     void primeDashboardStore();
@@ -148,6 +174,7 @@ const MainLayout: React.FC = () => {
       "dashboard",
       "containers",
       "images",
+      "builder",
       "volumes",
       "networks",
       "kubernetes",
@@ -194,6 +221,7 @@ const MainLayout: React.FC = () => {
       unlistenEndpoint();
       unlistenTray();
       stopNotices();
+      stopBuilderFinish();
       unlistenAlerts();
       unlistenFocus();
     };
@@ -227,6 +255,26 @@ const MainLayout: React.FC = () => {
     }
   };
 
+  // Builder's "Run" on a finished build opens the run wizard with that image.
+  useEffect(() => {
+    const onRunImage = (e: Event) => {
+      const image = (e as CustomEvent<string>).detail;
+      if (!image) return;
+      setWizardEditTarget(null);
+      setWizardImage(image);
+      setIsWizardOpen(true);
+    };
+    window.addEventListener("hsx:run-image", onRunImage);
+    return () => window.removeEventListener("hsx:run-image", onRunImage);
+  }, []);
+
+  /** The Images page's Build button: Builder opens its "New build project" dialog. */
+  const openBuilderNew = () => {
+    setTrayCluster(null);
+    requestNewProject();
+    setActiveTab("builder");
+  };
+
   const handleOpenDetails = (
     id: string,
     tab: "logs" | "inspect" | "stats" | "terminal" = "logs",
@@ -254,6 +302,7 @@ const MainLayout: React.FC = () => {
       {/* Sidebar Navigation */}
       <Sidebar
         activeTab={activeTab}
+        builderBadge={builderBadge}
         setActiveTab={(tab) => {
           // Manual navigation always lands on the page's normal entry point,
           // not the cluster a previous tray click opened.
@@ -312,12 +361,18 @@ const MainLayout: React.FC = () => {
                     onOpenDetails={handleOpenDetails}
                     onOpenWizard={() => {
                       setWizardEditTarget(null);
+                      setWizardImage("");
                       setIsWizardOpen(true);
                     }}
                     onEditContainer={handleOpenEditContainer}
                   />
                 )}
-                {activeTab === "images" && <ImagesPage refreshKey={refreshKey} daemonState={daemonState} />}
+                {activeTab === "images" && (
+                  <ImagesPage refreshKey={refreshKey} daemonState={daemonState} onOpenBuilder={openBuilderNew} />
+                )}
+                {activeTab === "builder" && (
+                  <BuilderPage daemonState={daemonState} onOpenSettings={() => setActiveTab("settings")} />
+                )}
                 {activeTab === "volumes" && <VolumesPage refreshKey={refreshKey} daemonState={daemonState} />}
                 {activeTab === "networks" && <NetworksPage refreshKey={refreshKey} daemonState={daemonState} />}
                 {activeTab === "kubernetes" && (
@@ -366,9 +421,11 @@ const MainLayout: React.FC = () => {
           <RunContainerWizard
             isOpen={isWizardOpen}
             editTarget={wizardEditTarget}
+            initialImage={wizardImage}
             onClose={() => {
               setIsWizardOpen(false);
               setWizardEditTarget(null);
+              setWizardImage("");
             }}
             onSuccess={(newId) => {
               setRefreshKey((k) => k + 1);

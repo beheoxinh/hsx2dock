@@ -655,6 +655,194 @@ impl McpServer {
                 }
                 (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
             },
+            "builder_list_projects" => {
+                let r = crate::commands::builder::builder_list_projects().await.map(|list| {
+                    list.into_iter()
+                        .map(|mut p| {
+                            for a in p.build_args.iter_mut() {
+                                if !a.value.is_empty() {
+                                    a.value = "***".into();
+                                }
+                            }
+                            p
+                        })
+                        .collect::<Vec<_>>()
+                });
+                done(r)
+            }
+            "builder_save_project" => match object_arg::<crate::commands::builder::BuildProject>(args, "project") {
+                Ok(p) => {
+                    let r = tokio::task::spawn_blocking(move || crate::commands::builder::save_project_core(p))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r);
+                    if r.is_ok() {
+                        if let Some(app) = self.app_ref() {
+                            crate::commands::builder::sync_watches(Some(app), &self.state);
+                            let _ = tauri::Emitter::emit(app, "builder-projects-changed", ());
+                        }
+                    }
+                    done(r)
+                }
+                Err(e) => fail(e),
+            },
+            "builder_start" => match args.req_str("project") {
+                Ok(key) => match crate::commands::builder::find_project(&key) {
+                    None => fail(format!("No build project '{key}'")),
+                    Some(p) => {
+                        let no_cache = args.opt_value("no_cache").and_then(|v| v.as_bool());
+                        let pull = args.opt_value("pull").and_then(|v| v.as_bool());
+                        match crate::commands::builder::start_core(self.app_ref(), &self.state, &p.id, no_cache, pull, "mcp").await {
+                            Err(e) => fail(e),
+                            Ok(run) if !opt_flag(args, "wait") => done(Ok::<_, String>(run)),
+                            Ok(run) => {
+                                let fin = crate::commands::builder::wait_for(&run.id, std::time::Duration::from_secs(1800))
+                                    .await
+                                    .unwrap_or(run);
+                                let mut out = json!({ "run": fin });
+                                if fin.status == crate::commands::builder::RunStatus::Failed {
+                                    if let Ok(d) = crate::commands::builder::builder_run_detail(fin.id.clone()).await {
+                                        let tail: Vec<String> = d.logs.iter().rev().take(60).rev().map(|l| l.text.clone()).collect();
+                                        out["log_tail"] = json!(tail);
+                                    }
+                                }
+                                ok(out)
+                            }
+                        }
+                    }
+                },
+                Err(e) => fail(e.to_string()),
+            },
+            "builder_status" => done(crate::commands::builder::status_core(self.state.clone()).await),
+            "builder_history" => {
+                let project = match args.opt_str("project").ok().flatten() {
+                    Some(k) => match crate::commands::builder::find_project(&k) {
+                        Some(p) => Some(p.id),
+                        None => return fail(format!("No build project '{k}'")),
+                    },
+                    None => None,
+                };
+                let limit = args.opt_u64("limit").ok().flatten().unwrap_or(20) as usize;
+                done(crate::commands::builder::builder_list_runs(project, Some(limit)).await)
+            }
+            "builder_logs" => match args.req_str("run_id") {
+                Ok(id) => {
+                    let tail = args.opt_u64("tail").ok().flatten().unwrap_or(200) as usize;
+                    match crate::commands::builder::builder_run_detail(id).await {
+                        Ok(d) => {
+                            let n = d.logs.len();
+                            let logs: Vec<String> = d.logs.iter().skip(n.saturating_sub(tail)).map(|l| l.text.clone()).collect();
+                            let steps: Vec<Value> = d
+                                .steps
+                                .iter()
+                                .filter(|s| !s.internal || s.error.is_some())
+                                .map(|s| json!({ "name": s.name, "status": s.status, "error": s.error }))
+                                .collect();
+                            ok(json!({ "run": d.run, "steps": steps, "logs": logs }))
+                        }
+                        Err(e) => fail(e),
+                    }
+                }
+                Err(e) => fail(e.to_string()),
+            },
+            "builder_cancel" => match args.req_str("run_id") {
+                Ok(id) => done_unit(crate::commands::builder::cancel_core(self.app_ref(), &self.state, &id).await),
+                Err(e) => fail(e.to_string()),
+            },
+            "builder_lint" => {
+                let content = match args.opt_str("content").ok().flatten() {
+                    Some(c) => Ok(c),
+                    None => match args.opt_str("project").ok().flatten().and_then(|k| crate::commands::builder::find_project(&k)) {
+                        Some(p) => crate::commands::builder::builder_read_file(p.context_dir.clone(), p.dockerfile.clone())
+                            .await
+                            .map(|f| f.content),
+                        None => Err("Pass `content` or a known `project`".to_string()),
+                    },
+                };
+                done(content.map(crate::commands::builder::builder_lint_dockerfile))
+            }
+            "builder_context_size" => match args.req_str("project") {
+                Ok(k) => match crate::commands::builder::find_project(&k) {
+                    Some(p) => done(crate::commands::builder::builder_context_size(p.context_dir, p.dockerfile).await),
+                    None => fail(format!("No build project '{k}'")),
+                },
+                Err(e) => fail(e.to_string()),
+            },
+            "builder_instances" => {
+                let inst = crate::commands::builder_tools::instances_core(&self.state).await;
+                let binfmt = crate::commands::builder_tools::builder_binfmt_status().await;
+                match (inst, binfmt) {
+                    (Ok(i), Ok(b)) => ok(json!({ "builders": i, "emulation": b })),
+                    (Err(e), _) | (_, Err(e)) => fail(e),
+                }
+            }
+            "builder_instance_create" => {
+                match serde_json::from_value::<crate::commands::builder_tools::CreateInstance>(Value::Object(args.raw().clone())) {
+                    Ok(o) => done(crate::commands::builder_tools::instance_create_core(&self.state, o).await),
+                    Err(e) => fail(format!("invalid arguments: {e}")),
+                }
+            }
+            "builder_instance_action" => match (args.req_str("name"), args.req_str("action")) {
+                (Ok(name), Ok(action)) => {
+                    done(crate::commands::builder_tools::instance_action_core(&self.state, &name, &action).await)
+                }
+                (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
+            },
+            "builder_cache_usage" => {
+                let builder = args.opt_str("builder").ok().flatten();
+                let top = args.u64_or("top", 20).unwrap_or(20) as usize;
+                match crate::commands::builder_tools::cache_usage_core(&self.state, builder).await {
+                    Ok(mut u) => {
+                        let records = u.records.len();
+                        u.records.truncate(top);
+                        ok(json!({ "total": u.total, "reclaimable": u.reclaimable, "shared": u.shared,
+                                   "record_count": records, "by_type": u.by_type, "largest": u.records }))
+                    }
+                    Err(e) => fail(e),
+                }
+            }
+            "builder_cache_prune" => {
+                let o = crate::commands::builder_tools::PruneOptions {
+                    builder: args.opt_str("builder").ok().flatten(),
+                    all: opt_flag(args, "all"),
+                    until: args.opt_str("until").ok().flatten().unwrap_or_default(),
+                    max_used_space: args.opt_str("max_used_space").ok().flatten().unwrap_or_default(),
+                    filters: Vec::new(),
+                };
+                done(crate::commands::builder_tools::cache_prune_core(&self.state, o).await.map(|b| json!({ "reclaimed": b })))
+            }
+            "builder_scan_image" => match args.req_str("image") {
+                Ok(image) => {
+                    let top = args.u64_or("top", 30).unwrap_or(30) as usize;
+                    match crate::commands::builder_tools::scan_core(self.app_ref(), &self.state, &image, Vec::new()).await {
+                        Ok(mut r) => {
+                            r.vulnerabilities.truncate(top);
+                            done(Ok(r))
+                        }
+                        Err(e) => fail(e),
+                    }
+                }
+                Err(e) => fail(e.to_string()),
+            },
+            "builder_export_sbom" => match (args.req_str("image"), args.req_str("dest")) {
+                (Ok(image), Ok(dest)) => {
+                    let format = args.opt_str("format").ok().flatten().unwrap_or_else(|| "cyclonedx".to_string());
+                    done(
+                        crate::commands::builder_tools::sbom_core(&self.state, &image, &format, &dest)
+                            .await
+                            .map(|path| json!({ "written": path })),
+                    )
+                }
+                (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
+            },
+            "builder_install_trivy" => {
+                let version = args.opt_str("version").ok().flatten().unwrap_or_default();
+                done(
+                    crate::commands::system::install_trivy_core(self.app_ref().cloned(), &self.state, version)
+                        .await
+                        .map(|v| json!({ "installed": v })),
+                )
+            }
             "compose_env_get" => match args.req_str("file_path") {
                 Ok(path) => {
                     let env = args.opt_str("env_file").ok().flatten();

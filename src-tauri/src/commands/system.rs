@@ -1069,6 +1069,134 @@ pub async fn install_compose_update(
     }
 }
 
+/// Check the buildx plugin against its GitHub release channel.
+#[tauri::command]
+pub async fn check_buildx_update(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::docker::engine::BuildxUpdateInfo, String> {
+    let paths = state.engine.paths();
+    crate::docker::engine::check_buildx_update(&paths)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+static BUILDX_INSTALL_BUSY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Download and install buildx, streaming progress like the compose update.
+#[tauri::command]
+pub async fn install_buildx_update(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    version: String,
+) -> Result<String, String> {
+    let _slot = claim_install_slot(&BUILDX_INSTALL_BUSY, "buildx")?;
+    let version = version.trim().trim_start_matches('v').to_string();
+    let plan = crate::docker::engine::step_plan(crate::docker::engine::BUILDX_UPDATE_STEPS);
+    let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let paths = state.engine.paths();
+    let progress_app = app.clone();
+    let seen = step.clone();
+    let result = crate::docker::engine::install_buildx_update(&paths, &version, move |progress| {
+        if let Some(index) = progress.step {
+            seen.store(index, std::sync::atomic::Ordering::Relaxed);
+        }
+        let _ = progress_app.emit("engine-install-progress", &progress);
+    })
+    .await;
+    match result {
+        Ok(()) => {
+            crate::commands::builder::forget_buildx_probe();
+            Ok(version)
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let _ = app.emit(
+                "engine-install-progress",
+                crate::docker::engine::InstallProgress::failed(
+                    "buildx",
+                    &version,
+                    &plan,
+                    step.load(std::sync::atomic::Ordering::Relaxed),
+                    msg.clone(),
+                ),
+            );
+            Err(msg)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn check_trivy_update(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::docker::engine::BuildxUpdateInfo, String> {
+    let paths = state.engine.paths();
+    crate::docker::engine::check_trivy_update(&paths)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+static TRIVY_INSTALL_BUSY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Download and install Trivy into the app's tools dir.
+#[tauri::command]
+pub async fn install_trivy_update(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    version: String,
+) -> Result<String, String> {
+    install_trivy_core(Some(app), state.inner(), version).await
+}
+
+/// Shared by the UI and MCP. An empty `version` installs the latest release.
+pub(crate) async fn install_trivy_core(
+    app: Option<AppHandle>,
+    state: &Arc<AppState>,
+    version: String,
+) -> Result<String, String> {
+    let _slot = claim_install_slot(&TRIVY_INSTALL_BUSY, "Trivy")?;
+    let mut version = version.trim().trim_start_matches('v').to_string();
+    if version.is_empty() {
+        let info = crate::docker::engine::check_trivy_update(&state.engine.paths())
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        version = info.latest_version.trim_start_matches('v').to_string();
+    }
+    let plan = crate::docker::engine::step_plan(crate::docker::engine::TRIVY_UPDATE_STEPS);
+    let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let paths = state.engine.paths();
+    let progress_app = app.clone();
+    let seen = step.clone();
+    let result = crate::docker::engine::install_trivy_update(&paths, &version, move |progress| {
+        if let Some(index) = progress.step {
+            seen.store(index, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(a) = &progress_app {
+            let _ = a.emit("engine-install-progress", &progress);
+        }
+    })
+    .await;
+    match result {
+        Ok(()) => Ok(version),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let Some(app) = app else { return Err(msg) };
+            let _ = app.emit(
+                "engine-install-progress",
+                crate::docker::engine::InstallProgress::failed(
+                    "trivy",
+                    &version,
+                    &plan,
+                    step.load(std::sync::atomic::Ordering::Relaxed),
+                    msg.clone(),
+                ),
+            );
+            Err(msg)
+        }
+    }
+}
+
 /// Check the bundled `docker` CLI against Docker's static channel.
 #[tauri::command]
 pub async fn check_cli_update(

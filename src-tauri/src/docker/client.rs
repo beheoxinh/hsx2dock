@@ -771,6 +771,12 @@ impl DockerClient {
         Ok(info.repo_tags.unwrap_or_default())
     }
 
+    /// Size in bytes of one image, `None` when it cannot be inspected.
+    pub async fn image_size(&self, id: &str) -> Option<u64> {
+        let info = self.docker.inspect_image(id).await.ok()?;
+        info.size.map(|s| s.max(0) as u64)
+    }
+
     pub async fn remove_image(&self, id: &str, force: bool) -> anyhow::Result<()> {
         let opts = bollard::query_parameters::RemoveImageOptionsBuilder::default()
             .force(force)
@@ -2227,7 +2233,7 @@ impl DockerIgnore {
 
     /// True when some `!` rule could re-include a path below `dir`, so an
     /// excluded directory still has to be walked.
-    fn may_reinclude_under(&self, dir: &str) -> bool {
+    pub(crate) fn may_reinclude_under(&self, dir: &str) -> bool {
         let depth = dir.split('/').filter(|s| !s.is_empty()).count();
         self.rules.iter().any(|(negate, pat)| {
             *negate && (pat.iter().any(|s| s.contains("**")) || pat.len() > depth)

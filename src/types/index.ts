@@ -524,7 +524,7 @@ export interface EngineUpdateInfo {
 }
 
 /** Which binary a progress event belongs to. */
-export type UpdateTarget = "engine" | "cli" | "compose" | "kind" | "caddy";
+export type UpdateTarget = "engine" | "cli" | "compose" | "kind" | "caddy" | "buildx" | "trivy";
 
 /**
  * `engine-install-progress` payload streamed while any bundled binary updates.
@@ -767,6 +767,345 @@ export interface BuildContextInfo {
   entries: string[];
   dockerfiles: string[];
   suggested_tag: string;
+}
+
+// ---------------------------------------------------------------------------
+// Builder (buildx image build projects) — mirrors builder-contract.md
+// ---------------------------------------------------------------------------
+
+/** A saved build project: context, Dockerfile, tag templates and options. */
+export interface BuildProject {
+  /** Empty when creating; the backend assigns the id. */
+  id: string;
+  name: string;
+  /** Absolute host directory. */
+  context_dir: string;
+  /** Relative to the context; default "Dockerfile". */
+  dockerfile: string;
+  /** Tag templates, e.g. `myapp:{git-sha}`, `myapp:latest`. */
+  tags: string[];
+  build_args: BuildArg[];
+  /** "" = last stage. */
+  target: string;
+  /** [] = engine default. */
+  platforms: string[];
+  no_cache: boolean;
+  pull: boolean;
+  created_at: number;
+  updated_at: number;
+  /** "dockerfile" (default) or "bake". */
+  kind: BuildProjectKind;
+  secrets: BuildSecret[];
+  /** Forward the default SSH agent (`--ssh default`). */
+  ssh: boolean;
+  /** "" | "default" | "host" | "none". */
+  network: string;
+  /** `name:1.2.3.4` or `name:host-gateway`. */
+  add_hosts: string[];
+  labels: BuildArg[];
+  /** e.g. "256m"; "" = default. */
+  shm_size: string;
+  /** `nofile=1024:2048`. */
+  ulimits: string[];
+  /** Raw buildx cache specs, e.g. `type=registry,ref=reg/app:cache`. */
+  cache_from: string[];
+  cache_to: string[];
+  /** buildx builder instance; "" = current. */
+  builder: string;
+  output: BuildOutput;
+  /** Absolute file path for the "oci" / "tar" outputs. */
+  output_dest: string;
+  /** Push every tag after a successful load build. */
+  push_after: boolean;
+  /** kind cluster to load the first tag into after success; "" = none. */
+  kind_cluster: string;
+  /** Compose file + service whose `image:` is set to the first tag; both "" = none. */
+  compose_file: string;
+  compose_service: string;
+  /** Bake files relative to context_dir (bake projects). [] = buildx defaults. */
+  bake_files: string[];
+  /** Bake targets; [] = the `default` group. */
+  bake_targets: string[];
+  /** Rebuild when files in the context change. */
+  watch: boolean;
+  /** Quiet period before a watch rebuild, ms (300..60000, default 1500). */
+  watch_debounce_ms: number;
+}
+
+export type BuildProjectKind = "dockerfile" | "bake";
+export type BuildOutput = "load" | "push" | "oci" | "tar";
+
+/** A build secret. Only a file path or env var name is stored, never the value. */
+export interface BuildSecret {
+  id: string;
+  source: "file" | "env";
+  /** Absolute file path, or the environment variable name. */
+  value: string;
+}
+
+/** A step done after a successful build. */
+export interface PostAction {
+  kind: "push" | "kind" | "compose";
+  target: string;
+  ok: boolean;
+  error: string | null;
+}
+
+export type BuildRunStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+
+/** One build run. Timestamps are unix milliseconds. */
+export interface BuildRun {
+  id: string;
+  project_id: string;
+  project_name: string;
+  status: BuildRunStatus;
+  engine: "buildkit" | "classic";
+  /** Expanded tags actually used. */
+  tags: string[];
+  /** CLI preview, build-arg values masked. */
+  command: string;
+  queued_at: number;
+  started_at: number | null;
+  finished_at: number | null;
+  duration_ms: number | null;
+  image_id: string | null;
+  /** Bytes. */
+  image_size: number | null;
+  error: string | null;
+  total_steps: number;
+  cached_steps: number;
+  no_cache: boolean;
+  pull: boolean;
+  /** "build" or "bake" ("" on runs recorded before B2). */
+  kind: string;
+  /** "load" | "push" | "oci" | "tar" ("" on old runs = load). */
+  output: string;
+  /** "manual" | "watch" | "mcp" ("" on old runs). */
+  trigger: string;
+  post: PostAction[];
+}
+
+export type BuildStepStatus = "waiting" | "running" | "done" | "cached" | "error";
+
+export interface BuildStepState {
+  /** Stable key within a run. */
+  id: string;
+  /** Order of first appearance. */
+  index: number;
+  /** e.g. "[base 2/3] RUN apt-get update". */
+  name: string;
+  /** "base" parsed from "[base 2/3]"; null for internal steps. */
+  stage: string | null;
+  internal: boolean;
+  status: BuildStepStatus;
+  started_at: number | null;
+  completed_at: number | null;
+  error: string | null;
+  /** Transfer progress in bytes. */
+  current: number | null;
+  total: number | null;
+}
+
+export interface BuildLogLine {
+  step: string | null;
+  text: string;
+}
+
+export interface BuildRunDetail {
+  run: BuildRun;
+  steps: BuildStepState[];
+  logs: BuildLogLine[];
+}
+
+export interface DockerfileStage {
+  index: number;
+  name: string | null;
+  base: string;
+  line: number;
+}
+
+export interface BuilderStatus {
+  buildx_installed: boolean;
+  buildx_version: string | null;
+  /** 1..8 */
+  max_parallel: number;
+  /** Queued + running runs, oldest first. */
+  active: BuildRun[];
+  /** Projects whose context is being watched. */
+  watching: WatchInfo[];
+}
+
+export interface WatchInfo {
+  project_id: string;
+  dirs: number;
+  /** More directories than the watch limit (4000); some changes are missed. */
+  partial: boolean;
+  error: string | null;
+  last_change: number | null;
+}
+
+export interface ContextFile {
+  path: string;
+  exists: boolean;
+  content: string;
+}
+
+export type LintSeverity = "error" | "warning" | "info";
+
+export interface LintIssue {
+  line: number;
+  severity: LintSeverity;
+  /** hadolint-style code, e.g. DL3007. */
+  code: string;
+  message: string;
+}
+
+export interface SizedPath {
+  path: string;
+  size: number;
+}
+
+export interface ContextSize {
+  total_bytes: number;
+  file_count: number;
+  /** Entries left out by .dockerignore (a skipped folder counts once). */
+  ignored_count: number;
+  has_dockerignore: boolean;
+  /** Largest included files (max 20). */
+  largest: SizedPath[];
+  /** Included bytes per top-level entry (max 15). */
+  top_level: SizedPath[];
+  truncated: boolean;
+}
+
+export interface BuilderNode {
+  name: string;
+  endpoint: string;
+  status: string;
+  version: string;
+  platforms: string[];
+}
+
+export interface BuilderInstance {
+  name: string;
+  driver: string;
+  current: boolean;
+  last_activity: string | null;
+  nodes: BuilderNode[];
+}
+
+export interface CreateBuilderInstance {
+  name: string;
+  /** "docker-container" (default) or "docker". */
+  driver: string;
+  platforms: string[];
+  driver_opts: string[];
+  use_it: boolean;
+  bootstrap: boolean;
+}
+
+export type BuilderInstanceAction = "rm" | "use" | "stop" | "bootstrap";
+
+export interface Emulator {
+  name: string;
+  enabled: boolean;
+  interpreter: string;
+  platform: string | null;
+}
+
+export interface BinfmtStatus {
+  native: string;
+  emulators: Emulator[];
+  /** Native + enabled emulators. */
+  platforms: string[];
+}
+
+export interface CacheRecord {
+  id: string;
+  kind: string;
+  description: string;
+  size: number;
+  reclaimable: boolean;
+  shared: boolean;
+  in_use: boolean;
+  usage_count: number;
+  created_at: string;
+  last_used: string;
+}
+
+export interface CacheUsage {
+  total: number;
+  reclaimable: number;
+  shared: number;
+  /** Biggest first. */
+  records: CacheRecord[];
+  /** [type, bytes], biggest first. */
+  by_type: [string, number][];
+}
+
+export interface CachePruneOptions {
+  builder?: string | null;
+  all?: boolean;
+  /** e.g. "24h". */
+  until?: string;
+  /** e.g. "5GB". */
+  max_used_space?: string;
+  /** e.g. "type=exec.cachemount". */
+  filters?: string[];
+}
+
+export interface BakeTarget {
+  name: string;
+  context: string;
+  dockerfile: string;
+  tags: string[];
+  platforms: string[];
+}
+
+export interface BakePlan {
+  default_targets: string[];
+  groups: string[];
+  targets: BakeTarget[];
+}
+
+export interface Vulnerability {
+  id: string;
+  package: string;
+  installed: string;
+  fixed: string;
+  severity: string;
+  title: string;
+  url: string;
+  target: string;
+}
+
+export interface ScanReport {
+  image: string;
+  scanned_at: number;
+  os: string | null;
+  counts: { critical: number; high: number; medium: number; low: number; unknown: number };
+  fixable: number;
+  /** Most severe first, max 2000. */
+  vulnerabilities: Vulnerability[];
+  truncated: boolean;
+}
+
+export interface ScanProgressPayload {
+  image: string;
+  line: string;
+}
+
+export interface BuildxUpdateInfo {
+  installed_version: string | null;
+  latest_version: string;
+  update_available: boolean;
+}
+
+/** `builder-progress` payload: steps changed since the last event, new log lines only. */
+export interface BuilderProgressPayload {
+  run_id: string;
+  steps: BuildStepState[];
+  logs: BuildLogLine[];
 }
 
 // ---------------------------------------------------------------------------

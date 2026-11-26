@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Terminal, Power, Save, FileCode2, Check, HardDrive, Palette, FolderEdit, AlertTriangle, ArrowRight, X, DownloadCloud, Monitor, Cpu, Wrench, Boxes, Minimize2, Stethoscope, Globe } from "lucide-react";
+import { Terminal, Power, Save, FileCode2, Check, HardDrive, Palette, FolderEdit, AlertTriangle, ArrowRight, X, DownloadCloud, Monitor, Cpu, Wrench, Boxes, Minimize2, Stethoscope, Globe, Hammer, ShieldCheck } from "lucide-react";
 import { Card } from "../components/ui/Card";
 import { useToast } from "../components/ui/Toast";
 import { Button } from "../components/ui/Button";
@@ -35,7 +35,7 @@ let lastSettingsTab: SettingsTab = "general";
 /** Binaries whose update panel lives on each tab, for the rail's dot. */
 const TAB_BINARIES: Partial<Record<SettingsTab, UpdateTarget[]>> = {
   engine: ["engine", "kind"],
-  tools: ["cli", "compose", "caddy"],
+  tools: ["cli", "compose", "buildx", "trivy", "caddy"],
 };
 
 const SETTINGS_TABS: {
@@ -951,6 +951,22 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
               iconClass="text-purple-400"
               autoCheck={tab === "tools"}
               description="The compose plugin used by the Compose page and `docker compose`."
+            />
+            <BinaryUpdatePanel
+              target="buildx"
+              name="Docker Buildx"
+              icon={Hammer}
+              iconClass="text-amber-400"
+              autoCheck={tab === "tools"}
+              description="BuildKit client plugin used by the Builder page. Without it, builds fall back to the classic builder."
+            />
+            <BinaryUpdatePanel
+              target="trivy"
+              name="Trivy"
+              icon={ShieldCheck}
+              iconClass="text-emerald-400"
+              autoCheck={tab === "tools"}
+              description="Image vulnerability scanner and SBOM generator used by the Builder scan dialog. Optional; installed on demand."
             />
           </Card>
 

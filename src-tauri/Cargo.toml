@@ -38,6 +38,7 @@ chrono = { version = "0.4", features = ["serde"] }
 bytes = "1.10"
 tar = "0.4"
 flate2 = "1.0"
+notify = "8"
 async-channel = "2.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }

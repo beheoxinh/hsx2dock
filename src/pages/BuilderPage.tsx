@@ -1,0 +1,327 @@
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { Container, Database, FileCog, Hammer, PackagePlus, Settings } from "lucide-react";
+import { Button } from "../components/ui/Button";
+import { useToast } from "../components/ui/Toast";
+import { useModal } from "../components/ui/ModalContext";
+import { EngineGate } from "../components/ui/EngineGate";
+import { BuilderProjectCard } from "../components/builder/BuilderProjectCard";
+import { BuilderDrawer, type BuilderDrawerTab } from "../components/builder/BuilderDrawer";
+import { ProjectDialog } from "../components/builder/ProjectDialog";
+import { BuilderInstancesPanel } from "../components/builder/BuilderInstancesPanel";
+import { EmulationPanel } from "../components/builder/EmulationPanel";
+import { BuildCachePanel } from "../components/builder/BuildCachePanel";
+import { api } from "../lib/api";
+import {
+  applyRunSnapshot,
+  forgetRuns,
+  markBuilderSeen,
+  refreshProjects,
+  refreshRuns,
+  refreshStatus,
+  setMaxParallel,
+  startBuilderSync,
+  takeNewProjectRequest,
+  useBuilderSelector,
+} from "../lib/builderStore";
+import { useStableCallback } from "../hooks/useStableCallback";
+import { isActiveStatus } from "../lib/builderSteps";
+import { cn } from "../lib/utils";
+import type { BuildProject, BuildRun, DaemonState } from "../types";
+
+interface BuilderPageProps {
+  /** Engine state — the page renders an EngineGate panel unless Running. */
+  daemonState?: DaemonState;
+  /** Opens the Settings tab, where buildx can be installed. */
+  onOpenSettings?: () => void;
+}
+
+const PARALLEL_CHOICES = [1, 2, 3, 4];
+
+type DialogState = { mode: "new" } | { mode: "edit"; project: BuildProject } | null;
+
+type BuilderSection = "projects" | "builders" | "cache";
+
+const SECTIONS: { key: BuilderSection; label: string; icon: React.ReactNode }[] = [
+  { key: "projects", label: "Projects", icon: <Hammer className="h-3.5 w-3.5" /> },
+  { key: "builders", label: "Builders", icon: <Container className="h-3.5 w-3.5" /> },
+  { key: "cache", label: "Cache", icon: <Database className="h-3.5 w-3.5" /> },
+];
+
+/** The section survives a remount (leaving the page and coming back), like the Settings tab. */
+let lastBuilderSection: BuilderSection = "projects";
+
+/**
+ * Build projects as full-width rows, with a drawer per project. Builds run
+ * through buildx (BuildKit) when it is installed, otherwise the classic
+ * builder. Live updates come from the Builder store, not from this page.
+ * The Builders and Cache sections manage BuildKit instances and their cache.
+ */
+export const BuilderPage: React.FC<BuilderPageProps> = ({ daemonState = "Running", onOpenSettings }) => {
+  const toast = useToast();
+  const modal = useModal();
+  const engineUp = daemonState === "Running";
+  const projects = useBuilderSelector((s) => s.projects);
+  const projectsLoaded = useBuilderSelector((s) => s.projectsLoaded);
+  const runs = useBuilderSelector((s) => s.runs);
+  const status = useBuilderSelector((s) => s.status);
+  const [section, setSectionState] = useState<BuilderSection>(lastBuilderSection);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [drawerTab, setDrawerTab] = useState<BuilderDrawerTab>("build");
+  const [dialog, setDialog] = useState<DialogState>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const setSection = (next: BuilderSection) => {
+    lastBuilderSection = next;
+    setSectionState(next);
+  };
+
+  // On mount: the page is opened, so the failure badge is cleared; the
+  // "New build project" request from the Images page is taken once.
+  useEffect(() => {
+    startBuilderSync();
+    markBuilderSeen();
+    if (takeNewProjectRequest()) setDialog({ mode: "new" });
+    const reload = () =>
+      Promise.all([refreshStatus(), refreshProjects(), refreshRuns()])
+        .then(() => setLoadError(null))
+        .catch((e) => setLoadError(String(e)));
+    void reload();
+  }, []);
+
+  // The latest run and the active run of each project, from the summaries.
+  const byProject = useMemo(() => {
+    const out = new Map<string, { last: BuildRun | null; active: BuildRun | null }>();
+    for (const r of Object.values(runs)) {
+      const entry = out.get(r.project_id) ?? { last: null, active: null };
+      if (!entry.last || r.queued_at > entry.last.queued_at) entry.last = r;
+      if (isActiveStatus(r.status) && (!entry.active || r.queued_at > entry.active.queued_at)) entry.active = r;
+      out.set(r.project_id, entry);
+    }
+    return out;
+  }, [runs]);
+
+  const selectedProject = selectedId ? projects.find((p) => p.id === selectedId) ?? null : null;
+  const activeCount = useMemo(() => Object.values(runs).filter((r) => isActiveStatus(r.status)).length, [runs]);
+
+  const openProject = useStableCallback((p: BuildProject) => {
+    setDrawerTab("build");
+    setSelectedId(p.id);
+  });
+
+  const startBuild = useCallback(
+    async (p: BuildProject, noCache: boolean, openDrawer: boolean) => {
+      try {
+        const run = await api.builderStart(p.id, noCache ? { noCache: true } : {});
+        applyRunSnapshot(run);
+        if (openDrawer) {
+          setDrawerTab("build");
+          setSelectedId(p.id);
+        }
+      } catch (e) {
+        toast.error("Build did not start", String(e));
+      }
+    },
+    [toast]
+  );
+
+  const cancelRun = useCallback(
+    (runId: string) => {
+      api.builderCancel(runId).catch((e) => toast.error("Could not cancel the build", String(e)));
+    },
+    [toast]
+  );
+
+  const deleteProject = useCallback(
+    async (p: BuildProject) => {
+      const ok = await modal.showConfirm(
+        `Delete build project "${p.name}" and its build history? This cannot be undone.`,
+        "Delete build project",
+        "warning"
+      );
+      if (!ok) return;
+      try {
+        await api.builderDeleteProject(p.id);
+        forgetRuns(Object.values(runs).filter((r) => r.project_id === p.id).map((r) => r.id));
+        if (selectedId === p.id) setSelectedId(null);
+        toast.success("Project deleted", p.name);
+        await refreshProjects();
+      } catch (e) {
+        toast.error("Could not delete the project", String(e));
+      }
+    },
+    [modal, runs, selectedId, toast]
+  );
+
+  // Card handlers keep one identity so memoised rows skip re-rendering.
+  const buildCard = useStableCallback((p: BuildProject) => void startBuild(p, false, true));
+  const buildNoCacheCard = useStableCallback((p: BuildProject) => void startBuild(p, true, true));
+  const editCard = useStableCallback((p: BuildProject) => setDialog({ mode: "edit", project: p }));
+  const deleteCard = useStableCallback((p: BuildProject) => void deleteProject(p));
+  const cancelCard = useStableCallback((runId: string) => cancelRun(runId));
+
+  if (!engineUp) {
+    return (
+      <EngineGate state={daemonState} resource="image builds">
+        {null}
+      </EngineGate>
+    );
+  }
+
+  const parallel = status?.max_parallel ?? 1;
+
+  return (
+    <div className="mx-auto max-w-7xl space-y-5 p-8">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-2xl font-bold tracking-tight text-white">Builder</h2>
+          <p className="mt-1 text-sm text-zinc-400">
+            Build images from project folders with BuildKit. Each project keeps its tags, arguments and build history.
+          </p>
+        </div>
+        {section === "projects" && (
+          <Button size="sm" variant="primary" className="rounded-none" onClick={() => setDialog({ mode: "new" })}>
+            <PackagePlus className="h-4 w-4" /> New project
+          </Button>
+        )}
+      </div>
+
+      {/* Sections */}
+      <div role="tablist" aria-label="Builder sections" className="flex gap-0 overflow-x-auto border-b border-zinc-800">
+        {SECTIONS.map((s) => (
+          <button
+            key={s.key}
+            type="button"
+            role="tab"
+            aria-selected={section === s.key}
+            onClick={() => setSection(s.key)}
+            className={cn(
+              "flex items-center gap-1.5 whitespace-nowrap border-b-2 px-4 py-2 text-xs",
+              section === s.key ? "border-indigo-500 text-white" : "border-transparent text-zinc-400 hover:text-zinc-200"
+            )}
+          >
+            {s.icon}
+            {s.label}
+          </button>
+        ))}
+      </div>
+
+      {section === "projects" && (
+        <>
+          {/* Engine status and concurrency */}
+          <div className="flex flex-wrap items-center gap-3 border border-zinc-800 bg-zinc-900/50 px-3 py-2 text-xs">
+            {status === null ? (
+              <span className="text-zinc-500">Checking buildx…</span>
+            ) : status.buildx_installed ? (
+              <span className="inline-flex items-center gap-1.5 border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-emerald-300">
+                <Hammer className="h-3.5 w-3.5" /> BuildKit {status.buildx_version ? `· buildx ${status.buildx_version}` : "· buildx"}
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-2 border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-amber-200">
+                <FileCog className="h-3.5 w-3.5" /> BuildKit not installed — using classic builder
+                {onOpenSettings && (
+                  <Button size="sm" variant="ghost" className="h-6 rounded-none px-2 text-amber-200" onClick={onOpenSettings}>
+                    <Settings className="h-3 w-3" /> Open Settings
+                  </Button>
+                )}
+              </span>
+            )}
+            <span className="ml-auto flex items-center gap-2 text-zinc-400">
+              <label htmlFor="builder-parallel">Parallel builds</label>
+              <select
+                id="builder-parallel"
+                aria-label="Parallel builds"
+                value={parallel}
+                disabled={status === null}
+                onChange={(e) => {
+                  setMaxParallel(Number(e.target.value)).catch((err) => toast.error("Could not change the limit", String(err)));
+                }}
+                className={cn("h-7 border border-zinc-700 bg-zinc-900 px-2 text-xs text-zinc-100 outline-none focus:border-blue-500 rounded-none")}
+              >
+                {PARALLEL_CHOICES.map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+              </select>
+              <span className="text-zinc-500">{activeCount} active</span>
+            </span>
+          </div>
+
+          {loadError && (
+            <p className="border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{loadError}</p>
+          )}
+
+          {!projectsLoaded ? (
+            <div className="space-y-2">
+              {[0, 1, 2].map((i) => (
+                <div key={i} className="h-[68px] border border-zinc-800 bg-zinc-900/40" />
+              ))}
+            </div>
+          ) : projects.length === 0 ? (
+            <div className="border border-dashed border-zinc-800 py-20 text-center">
+              <Hammer className="mx-auto mb-3 h-10 w-10 text-zinc-600" />
+              <h3 className="text-lg font-semibold text-white">No build projects yet</h3>
+              <p className="mx-auto mt-1 max-w-md text-sm text-zinc-400">
+                A build project points at a folder with a Dockerfile and names the images it produces. Build it as often as you
+                like; the history keeps every run.
+              </p>
+              <div className="mt-4">
+                <Button size="sm" variant="primary" className="rounded-none" onClick={() => setDialog({ mode: "new" })}>
+                  <PackagePlus className="h-4 w-4" /> New project
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {projects.map((p) => {
+                const entry = byProject.get(p.id);
+                return (
+                  <BuilderProjectCard
+                    key={p.id}
+                    project={p}
+                    lastRun={entry?.last ?? null}
+                    activeRun={entry?.active ?? null}
+                    onOpen={openProject}
+                    onBuild={buildCard}
+                    onBuildNoCache={buildNoCacheCard}
+                    onCancel={cancelCard}
+                    onEdit={editCard}
+                    onDelete={deleteCard}
+                  />
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+
+      {section === "builders" && (
+        <div className="space-y-6">
+          <BuilderInstancesPanel />
+          <EmulationPanel />
+        </div>
+      )}
+
+      {section === "cache" && <BuildCachePanel />}
+
+      {selectedProject && (
+        <BuilderDrawer
+          key={selectedProject.id}
+          project={selectedProject}
+          initialTab={drawerTab}
+          onClose={() => setSelectedId(null)}
+          onBuild={(p, noCache) => void startBuild(p, noCache, false)}
+          onCancel={cancelRun}
+        />
+      )}
+
+      {dialog && (
+        <ProjectDialog
+          project={dialog.mode === "edit" ? dialog.project : null}
+          onClose={() => setDialog(null)}
+          onSaved={() => setDialog(null)}
+        />
+      )}
+    </div>
+  );
+};

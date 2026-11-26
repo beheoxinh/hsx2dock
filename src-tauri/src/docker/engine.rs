@@ -3528,6 +3528,295 @@ where
 }
 
 // ---------------------------------------------------------------------------
+// buildx plugin (BuildKit client) — same layout and release flow as compose
+// ---------------------------------------------------------------------------
+
+const BUILDX_BASE: &str = "https://github.com/docker/buildx/releases/download";
+
+/// Checklist for installing or updating the buildx plugin.
+pub const BUILDX_UPDATE_STEPS: &[&str] = &[
+    "Download buildx",
+    "Verify checksum",
+    "Verify binary",
+    "Install plugin",
+];
+
+/// Where the bundled buildx plugin lives (next to compose, so `docker
+/// buildx` and compose's own builds find it too).
+pub fn buildx_plugin(paths: &EnginePaths) -> PathBuf {
+    compose_plugin_dir(paths).join("docker-buildx")
+}
+
+fn buildx_asset(version: &str) -> String {
+    format!("buildx-v{version}.linux-amd64")
+}
+
+/// Version of a buildx binary (`github.com/docker/buildx v0.39.1 <sha>`), or
+/// `None` when it will not run.
+pub fn buildx_plugin_version(bin: &Path) -> Option<String> {
+    if !bin.is_file() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("version");
+    let out = crate::procutil::output_with_timeout(cmd, crate::procutil::PROBE, "buildx version").ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_buildx_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_buildx_version(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .find(|w| w.starts_with('v') && w[1..].chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .map(|w| w.trim_start_matches('v').to_string())
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct BuildxUpdateInfo {
+    pub installed_version: Option<String>,
+    pub latest_version: String,
+    pub update_available: bool,
+}
+
+pub async fn check_buildx_update(paths: &EnginePaths) -> Result<BuildxUpdateInfo> {
+    let installed = buildx_plugin_version(&buildx_plugin(paths));
+    let latest = fetch_github_latest_cached("docker/buildx").await?;
+    Ok(BuildxUpdateInfo {
+        update_available: update_available(&latest, installed.as_deref()),
+        installed_version: installed,
+        latest_version: latest,
+    })
+}
+
+pub async fn install_buildx_update<F>(
+    paths: &EnginePaths,
+    version: &str,
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(InstallProgress),
+{
+    let version = version.trim().trim_start_matches('v').to_string();
+    if version.is_empty() {
+        bail!("no buildx version given");
+    }
+    // Same rule as compose: the plugin dir sits inside the engine tree.
+    if !paths.bin_dir().is_dir() {
+        bail!("no bundled engine installed yet — install the engine first");
+    }
+    let dir = compose_plugin_dir(paths);
+    let dest = dir.join("docker-buildx");
+    let staging = paths.versions_dir.join(format!(".buildx-{version}.staging"));
+    if staging.exists() {
+        fs::remove_file(&staging).ok();
+    }
+    let asset = buildx_asset(&version);
+    let plan = step_plan(BUILDX_UPDATE_STEPS);
+
+    on_progress(InstallProgress::stage("buildx", &version, &plan, 0, Some(0.05)));
+    let mut last = 0u64;
+    download(&format!("{BUILDX_BASE}/v{version}/{asset}"), &staging, |done, total| {
+        if done.saturating_sub(last) < 512 * 1024 && Some(done) != total {
+            return;
+        }
+        last = done;
+        on_progress(InstallProgress::tick(
+            "buildx",
+            &version,
+            &plan,
+            0,
+            Some(0.05 + 0.45 * fraction_of(done, total)),
+            match total {
+                Some(t) if t > 0 => format!("{} / {}", human_size(done), human_size(t)),
+                _ => human_size(done),
+            },
+        ));
+    })
+    .await?;
+    set_executable(&staging).context("make staged buildx executable")?;
+
+    on_progress(InstallProgress::stage("buildx", &version, &plan, 1, Some(0.55)));
+    let sums = http_get(&format!("{BUILDX_BASE}/v{version}/checksums.txt"))
+        .await?
+        .text()
+        .await
+        .context("read buildx checksums.txt")?;
+    let expected = parse_checksums(&sums, &asset)
+        .ok_or_else(|| anyhow::anyhow!("no {asset} entry in buildx {version} checksums.txt"))?;
+    if let Err(e) = verify(&staging, &expected) {
+        fs::remove_file(&staging).ok();
+        return Err(e.context("verifying buildx"));
+    }
+
+    on_progress(InstallProgress::stage("buildx", &version, &plan, 2, Some(0.7)));
+    let reported = buildx_plugin_version(&staging).ok_or_else(|| {
+        anyhow::anyhow!("staged buildx {version} failed `version` — refusing to install")
+    })?;
+    if reported != version {
+        bail!("staged buildx reported {reported}, but {version} was expected");
+    }
+
+    on_progress(InstallProgress::stage("buildx", &version, &plan, 3, Some(0.9)));
+    fs::create_dir_all(&dir)?;
+    fs::rename(&staging, &dest)
+        .with_context(|| format!("install buildx {version} to {}", dest.display()))?;
+    on_progress(InstallProgress::finished("buildx", &version, &plan));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Trivy (image vulnerability scanner and SBOM generator)
+// ---------------------------------------------------------------------------
+
+const TRIVY_BASE: &str = "https://github.com/aquasecurity/trivy/releases/download";
+
+pub const TRIVY_UPDATE_STEPS: &[&str] = &[
+    "Download Trivy",
+    "Verify checksum",
+    "Unpack",
+    "Verify binary",
+    "Install",
+];
+
+/// App data dir (`~/.local/share/hsx2dock`).
+fn app_base(paths: &EnginePaths) -> PathBuf {
+    paths
+        .versions_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| paths.versions_dir.clone())
+}
+
+pub fn trivy_bin(paths: &EnginePaths) -> PathBuf {
+    app_base(paths).join("tools").join("trivy")
+}
+
+/// Trivy's vulnerability DB and image cache.
+pub fn trivy_cache_dir(paths: &EnginePaths) -> PathBuf {
+    app_base(paths).join("cache").join("trivy")
+}
+
+pub fn trivy_version(bin: &Path) -> Option<String> {
+    if !bin.is_file() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--version");
+    let out = crate::procutil::output_with_timeout(cmd, crate::procutil::PROBE, "trivy --version").ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_trivy_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_trivy_version(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("Version:"))
+        .map(|v| v.trim().trim_start_matches('v').to_string())
+        .filter(|v| !v.is_empty())
+}
+
+pub async fn check_trivy_update(paths: &EnginePaths) -> Result<BuildxUpdateInfo> {
+    let installed = trivy_version(&trivy_bin(paths));
+    let latest = fetch_github_latest_cached("aquasecurity/trivy").await?;
+    Ok(BuildxUpdateInfo {
+        update_available: update_available(&latest, installed.as_deref()),
+        installed_version: installed,
+        latest_version: latest,
+    })
+}
+
+pub async fn install_trivy_update<F>(paths: &EnginePaths, version: &str, mut on_progress: F) -> Result<()>
+where
+    F: FnMut(InstallProgress),
+{
+    let version = version.trim().trim_start_matches('v').to_string();
+    if version.is_empty() {
+        bail!("no Trivy version given");
+    }
+    let dest = trivy_bin(paths);
+    let tools = dest.parent().map(Path::to_path_buf).unwrap_or_default();
+    fs::create_dir_all(&tools)?;
+    let staging = tools.join(format!(".trivy-{version}.staging"));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+    let asset = format!("trivy_{version}_Linux-64bit.tar.gz");
+    let tarball = staging.join(&asset);
+    let plan = step_plan(TRIVY_UPDATE_STEPS);
+    let result = async {
+        on_progress(InstallProgress::stage("trivy", &version, &plan, 0, Some(0.05)));
+        let mut last = 0u64;
+        download(&format!("{TRIVY_BASE}/v{version}/{asset}"), &tarball, |done, total| {
+            if done.saturating_sub(last) < 512 * 1024 && Some(done) != total {
+                return;
+            }
+            last = done;
+            on_progress(InstallProgress::tick(
+                "trivy",
+                &version,
+                &plan,
+                0,
+                Some(0.05 + 0.45 * fraction_of(done, total)),
+                match total {
+                    Some(t) if t > 0 => format!("{} / {}", human_size(done), human_size(t)),
+                    _ => human_size(done),
+                },
+            ));
+        })
+        .await?;
+
+        on_progress(InstallProgress::stage("trivy", &version, &plan, 1, Some(0.55)));
+        let sums = http_get(&format!("{TRIVY_BASE}/v{version}/trivy_{version}_checksums.txt"))
+            .await?
+            .text()
+            .await
+            .context("read Trivy checksums")?;
+        let expected = parse_checksums(&sums, &asset)
+            .ok_or_else(|| anyhow::anyhow!("no {asset} entry in the Trivy {version} checksums"))?;
+        verify(&tarball, &expected).context("verifying Trivy")?;
+
+        on_progress(InstallProgress::stage("trivy", &version, &plan, 2, Some(0.65)));
+        let bin = staging.join("trivy");
+        {
+            let (tb, out) = (tarball.clone(), bin.clone());
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let f = fs::File::open(&tb)?;
+                let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(f));
+                for entry in ar.entries()? {
+                    let mut e = entry?;
+                    let is_bin = e.path()?.file_name().is_some_and(|n| n == "trivy") && e.header().entry_type().is_file();
+                    if is_bin {
+                        let mut w = fs::File::create(&out)?;
+                        std::io::copy(&mut e, &mut w)?;
+                        return Ok(());
+                    }
+                }
+                bail!("the Trivy archive has no trivy binary")
+            })
+            .await
+            .context("unpack Trivy")??;
+        }
+        set_executable(&bin).context("make Trivy executable")?;
+
+        on_progress(InstallProgress::stage("trivy", &version, &plan, 3, Some(0.8)));
+        let reported = trivy_version(&bin).ok_or_else(|| anyhow::anyhow!("staged Trivy {version} does not run"))?;
+        if reported != version {
+            bail!("staged Trivy reported {reported}, but {version} was expected");
+        }
+
+        on_progress(InstallProgress::stage("trivy", &version, &plan, 4, Some(0.92)));
+        fs::rename(&bin, &dest).with_context(|| format!("install Trivy to {}", dest.display()))?;
+        Ok(())
+    }
+    .await;
+    let _ = fs::remove_dir_all(&staging);
+    result?;
+    on_progress(InstallProgress::finished("trivy", &version, &plan));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Bundled Docker CLI updates (independent of the daemon lifecycle)
 // ---------------------------------------------------------------------------
 
@@ -4722,6 +5011,22 @@ mod tests {
         std::fs::create_dir_all(&p.current_dir).expect("current dir");
         assert!(ensure_compose_layout(&p).expect("layout").is_none());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn trivy_version_is_read() {
+        assert_eq!(parse_trivy_version("Version: 0.58.1\nVulnerability DB:\n").as_deref(), Some("0.58.1"));
+        assert_eq!(parse_trivy_version("nothing"), None);
+    }
+
+    #[test]
+    fn buildx_version_is_read_from_the_version_line() {
+        assert_eq!(
+            parse_buildx_version("github.com/docker/buildx v0.39.1 1a2b3c\n").as_deref(),
+            Some("0.39.1")
+        );
+        assert_eq!(parse_buildx_version("garbage"), None);
+        assert_eq!(buildx_asset("0.39.1"), "buildx-v0.39.1.linux-amd64");
     }
 
     #[test]

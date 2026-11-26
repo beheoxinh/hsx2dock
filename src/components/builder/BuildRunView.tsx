@@ -1,0 +1,261 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { ChevronDown, ChevronRight, ScrollText, ListTree } from "lucide-react";
+import { TerminalViewer } from "../ui/TerminalViewer";
+import { cn, formatBytes } from "../../lib/utils";
+import { useBuilderSelector, holdRun, loadRunDetail } from "../../lib/builderStore";
+import {
+  INTERNAL_GROUP,
+  cachedStepCount,
+  firstErrorStep,
+  formatMs,
+  groupStepsByStage,
+  isActiveStatus,
+  logsForStep,
+  runElapsedMs,
+  stepDurationMs,
+  type StepGroup,
+} from "../../lib/builderSteps";
+import type { BuildLogLine, BuildRun, BuildStepState } from "../../types";
+import {
+  PostActionRow,
+  RUN_STATUS_LABEL,
+  RunMetaChips,
+  RunStatusBadge,
+  StepStatusBadge,
+  TagBadge,
+  runLoadedImage,
+  shortImageId,
+} from "./builderUi";
+import { PostBuildActions } from "./PostBuildActions";
+
+const NO_STEPS: BuildStepState[] = [];
+const NO_LOGS: BuildLogLine[] = [];
+
+const ENGINE_LABEL: Record<BuildRun["engine"], string> = {
+  buildkit: "BuildKit",
+  classic: "Classic builder",
+};
+
+/**
+ * One run in detail: summary bar, the step tree grouped by stage (failed step
+ * open, per-step logs on click), and the full raw log in a terminal view.
+ * The store owns the data; this view only holds the run open while mounted.
+ */
+export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
+  const data = useBuilderSelector((s) => s.data[run.id]);
+  const steps = data?.steps ?? NO_STEPS;
+  const logs = data?.logs ?? NO_LOGS;
+  const active = isActiveStatus(run.status);
+  const [rawChosen, setRawChosen] = useState(false);
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set([INTERNAL_GROUP]));
+  const [open, setOpen] = useState<Set<string>>(() => new Set());
+  const [now, setNow] = useState(() => Date.now());
+
+  // Keep the run's data alive while this view shows it; fill it from the backend.
+  useEffect(() => {
+    const release = holdRun(run.id);
+    void loadRunDetail(run.id);
+    return release;
+  }, [run.id]);
+
+  // Elapsed time ticks only while the run is active.
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [active]);
+
+  const groups = useMemo(() => groupStepsByStage(steps), [steps]);
+  const errorStep = useMemo(() => firstErrorStep(steps), [steps]);
+  const errorId = errorStep?.id ?? null;
+
+  // A failed step opens by itself so its error is visible without a click.
+  useEffect(() => {
+    if (!errorId) return;
+    setOpen((prev) => (prev.has(errorId) ? prev : new Set(prev).add(errorId)));
+  }, [errorId]);
+
+  const rawText = useMemo(() => logs.map((l) => l.text).join("\n") + (logs.length ? "\n" : ""), [logs]);
+  const showRaw = rawChosen || steps.length === 0;
+  const elapsed = runElapsedMs(run, now);
+  const total = run.total_steps || steps.length;
+  const cached = Math.max(run.cached_steps, cachedStepCount(steps));
+
+  const toggle = (set: Set<string>, key: string): Set<string> => {
+    const next = new Set(set);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  };
+
+  return (
+    <div className="space-y-3">
+      {/* Summary bar */}
+      <div className="grid grid-cols-2 divide-zinc-800 border border-zinc-800 sm:grid-cols-4 sm:divide-x">
+        <div className="flex min-w-0 items-center gap-2 px-3 py-2">
+          <RunStatusBadge status={run.status} />
+          <div className="min-w-0">
+            <p className="text-[10px] uppercase tracking-wider text-zinc-500">Status</p>
+            <p className="text-xs text-zinc-200">{RUN_STATUS_LABEL[run.status]}</p>
+          </div>
+        </div>
+        <div className="min-w-0 px-3 py-2">
+          <p className="text-[10px] uppercase tracking-wider text-zinc-500">Engine · elapsed</p>
+          <p className="font-mono text-xs text-zinc-200">
+            {ENGINE_LABEL[run.engine]} · {formatMs(elapsed)}
+          </p>
+        </div>
+        <div className="min-w-0 px-3 py-2">
+          <p className="text-[10px] uppercase tracking-wider text-zinc-500">Cached steps</p>
+          <p className="font-mono text-xs text-zinc-200">
+            {cached}/{total || "—"}
+          </p>
+        </div>
+        <div className="min-w-0 px-3 py-2">
+          <p className="text-[10px] uppercase tracking-wider text-zinc-500">Image</p>
+          <p className="truncate font-mono text-xs text-zinc-200" title={run.image_id ?? undefined}>
+            {shortImageId(run.image_id)}
+            {run.image_size != null ? ` · ${formatBytes(run.image_size)}` : ""}
+          </p>
+        </div>
+      </div>
+
+      <RunMetaChips run={run} />
+
+      {run.tags.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {run.tags.map((t) => (
+            <TagBadge key={t} tag={t} />
+          ))}
+        </div>
+      )}
+
+      {run.error && (
+        <p className="whitespace-pre-wrap border border-rose-500/40 bg-rose-500/10 px-3 py-2 font-mono text-[11px] text-rose-200">
+          {run.error}
+        </p>
+      )}
+
+      {run.post.length > 0 && (
+        <div className="divide-y divide-zinc-800/80 border border-zinc-800">
+          {run.post.map((a, i) => (
+            <PostActionRow key={`${a.kind}-${a.target}-${i}`} action={a} />
+          ))}
+        </div>
+      )}
+
+      {runLoadedImage(run) && <PostBuildActions run={run} />}
+
+      {/* View switch */}
+      <div className="flex items-center justify-between">
+        <div className="flex border border-zinc-700" role="group" aria-label="Log view">
+          <button
+            type="button"
+            aria-pressed={!showRaw}
+            disabled={steps.length === 0}
+            onClick={() => setRawChosen(false)}
+            className={cn(
+              "flex items-center gap-1.5 px-2.5 py-1 text-xs disabled:opacity-40",
+              !showRaw ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
+            )}
+          >
+            <ListTree className="h-3.5 w-3.5" /> Steps
+          </button>
+          <button
+            type="button"
+            aria-pressed={showRaw}
+            onClick={() => setRawChosen(true)}
+            className={cn(
+              "flex items-center gap-1.5 border-l border-zinc-700 px-2.5 py-1 text-xs",
+              showRaw ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
+            )}
+          >
+            <ScrollText className="h-3.5 w-3.5" /> Raw log
+          </button>
+        </div>
+        <span className="text-[11px] text-zinc-500">
+          {logs.length.toLocaleString()} log lines{run.engine === "classic" ? " · classic builder has no step tree" : ""}
+        </span>
+      </div>
+
+      {showRaw ? (
+        <div className="h-[360px] overflow-hidden border border-zinc-800 bg-zinc-950 p-2">
+          {logs.length === 0 && steps.length === 0 ? (
+            <p className="text-xs text-zinc-500">
+              {run.status === "queued" ? "Waiting for a free build slot…" : "No output yet."}
+            </p>
+          ) : (
+            <TerminalViewer logs={rawText} />
+          )}
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {groups.map((g: StepGroup) => {
+            const isCollapsed = collapsed.has(g.key);
+            return (
+              <div key={g.key} className="border border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => setCollapsed((s) => toggle(s, g.key))}
+                  aria-expanded={!isCollapsed}
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-zinc-800/40"
+                >
+                  {isCollapsed ? <ChevronRight className="h-3.5 w-3.5 text-zinc-500" /> : <ChevronDown className="h-3.5 w-3.5 text-zinc-500" />}
+                  <StepStatusBadge status={g.status} />
+                  <span className="font-mono text-xs text-zinc-200">{g.label}</span>
+                  <span className="ml-auto text-[11px] text-zinc-500">{g.steps.length} steps</span>
+                </button>
+                {!isCollapsed &&
+                  g.steps.map((s) => {
+                    const isOpen = open.has(s.id);
+                    const stepLogs = isOpen ? logsForStep(logs, s.id) : NO_LOGS;
+                    const dur = stepDurationMs(s, now);
+                    return (
+                      <div key={s.id} className="border-t border-zinc-800/80">
+                        <button
+                          type="button"
+                          onClick={() => setOpen((set) => toggle(set, s.id))}
+                          aria-expanded={isOpen}
+                          className={cn(
+                            "flex w-full items-center gap-2 px-3 py-1.5 pl-8 text-left hover:bg-zinc-800/40",
+                            s.status === "error" && "bg-rose-500/5"
+                          )}
+                        >
+                          <StepStatusBadge status={s.status} />
+                          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-300" title={s.name}>
+                            {s.name}
+                          </span>
+                          {s.status === "running" && s.total != null && s.total > 0 && (
+                            <span className="font-mono text-[10px] text-zinc-500">
+                              {formatBytes(s.current ?? 0)} / {formatBytes(s.total)}
+                            </span>
+                          )}
+                          <span className="w-16 shrink-0 text-right font-mono text-[11px] text-zinc-500">
+                            {s.status === "cached" ? "CACHED" : formatMs(dur)}
+                          </span>
+                        </button>
+                        {isOpen && (
+                          <div className="bg-zinc-950 px-3 py-2 pl-8">
+                            {s.error && <p className="mb-1 font-mono text-[11px] text-rose-300">{s.error}</p>}
+                            {stepLogs.length === 0 ? (
+                              <p className="text-[11px] text-zinc-600">{s.status === "cached" ? "Served from cache." : "No output for this step."}</p>
+                            ) : (
+                              <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-4 text-zinc-300">
+                                {stepLogs.map((l) => l.text).join("\n")}
+                              </pre>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+              </div>
+            );
+          })}
+          {groups.length === 0 && <p className="text-xs text-zinc-500">Waiting for the first step…</p>}
+        </div>
+      )}
+    </div>
+  );
+};

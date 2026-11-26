@@ -168,9 +168,19 @@ pub async fn start(
     let service: StreamableHttpService<McpServer, LocalSessionManager> = StreamableHttpService::new(
         {
             let state = state.clone();
-            move || Ok(McpServer::new(state.clone(), None))
+            // In-app server: hand MCP calls the webview handle so they emit the
+            // same events as UI actions (progress, list refresh, watchers).
+            move || Ok(McpServer::new(state.clone(), state.ops.app()))
         },
-        Arc::new(LocalSessionManager::default()),
+        // rmcp ends a session after `keep_alive` without traffic, even while a
+        // tool call is still running (the SSE pings do not count). The default
+        // 5 minutes killed long tools (first Trivy scan, `builder_start` with
+        // `wait`, cluster creation); allow the longest tool wait (30 min) plus slack.
+        Arc::new({
+            let mut sessions = LocalSessionManager::default();
+            sessions.session_config.keep_alive = Some(std::time::Duration::from_secs(40 * 60));
+            sessions
+        }),
         StreamableHttpServerConfig::default()
             .with_sse_keep_alive(Some(std::time::Duration::from_secs(30))),
     );

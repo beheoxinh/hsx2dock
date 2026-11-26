@@ -591,6 +591,17 @@ pub fn run() {
             crate::commands::gateway::spawn_orphan_route_sweeper(handle.clone());
             // Compose: container events push UI refreshes and service alerts.
             crate::commands::compose_watch::spawn_compose_event_watch(handle.clone());
+            // Builder: drop per-run config dirs (registry logins) left by a crash.
+            std::thread::spawn(crate::commands::builder::sweep_tmp);
+            // Builder: watch-mode projects rebuild on context changes.
+            {
+                let h = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(st) = h.try_state::<std::sync::Arc<AppState>>() {
+                        crate::commands::builder::sync_watches(Some(&h), st.inner());
+                    }
+                });
+            }
 
             // Tray + desktop notifications. AppState is managed on the builder
             // so the tray can read daemon state immediately; a missing display
@@ -831,6 +842,38 @@ pub fn run() {
             system::toggle_cli_shim,
             system::check_compose_update,
             system::install_compose_update,
+            system::check_buildx_update,
+            system::install_buildx_update,
+            builder::builder_status,
+            builder::builder_set_max_parallel,
+            builder::builder_list_projects,
+            builder::builder_save_project,
+            builder::builder_delete_project,
+            builder::builder_dockerfile_stages,
+            builder::builder_expand_tags,
+            builder::builder_start,
+            builder::builder_cancel,
+            builder::builder_list_runs,
+            builder::builder_run_detail,
+            builder::builder_delete_run,
+            builder::builder_clear_history,
+            builder::builder_compose_attach,
+            builder::builder_read_file,
+            builder::builder_write_file,
+            builder::builder_lint_dockerfile,
+            builder::builder_context_size,
+            builder_tools::builder_instances,
+            builder_tools::builder_instance_create,
+            builder_tools::builder_instance_action,
+            builder_tools::builder_binfmt_status,
+            builder_tools::builder_cache_usage,
+            builder_tools::builder_cache_prune,
+            builder_tools::builder_bake_plan,
+            builder_tools::builder_scan_image,
+            builder_tools::builder_last_scan,
+            builder_tools::builder_export_sbom,
+            system::check_trivy_update,
+            system::install_trivy_update,
             system::diagnose_engine,
             system::repair_engine,
             system::get_embedded_binaries,
@@ -871,6 +914,8 @@ pub fn run() {
                 if let Some(state) = app.try_state::<std::sync::Arc<AppState>>() {
                     commands::kind_portforward::stop_all_forwards();
                     commands::compose_watch::stop_all_watches();
+                    commands::builder::cancel_all();
+                    commands::builder::stop_watches();
                     let supervisor = state.caddy.clone();
                     let engine = state.engine.clone();
                     crate::runtime::runtime().block_on(async move {

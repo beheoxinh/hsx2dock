@@ -102,6 +102,14 @@ const CHECKERS: Record<UpdateTarget, () => Promise<BinaryInfo>> = {
     const i = await api.checkKindUpdate();
     return { installed: i.installed_version, latest: i.latest_version, updateAvailable: i.update_available };
   },
+  buildx: async () => {
+    const i = await api.checkBuildxUpdate();
+    return { installed: i.installed_version, latest: i.latest_version, updateAvailable: i.update_available };
+  },
+  trivy: async () => {
+    const i = await api.checkTrivyUpdate();
+    return { installed: i.installed_version, latest: i.latest_version, updateAvailable: i.update_available };
+  },
 };
 
 const INSTALLERS: Record<UpdateTarget, (version: string | null) => Promise<unknown>> = {
@@ -111,6 +119,8 @@ const INSTALLERS: Record<UpdateTarget, (version: string | null) => Promise<unkno
   caddy: (v) => api.installCaddyUpdate(v ?? ""),
   // Without a known release kind installs its pinned default.
   kind: (v) => (v ? api.installKindUpdate(v) : api.installKind()),
+  buildx: (v) => api.installBuildxUpdate(v ?? ""),
+  trivy: (v) => api.installTrivyUpdate(v ?? ""),
 };
 
 /**

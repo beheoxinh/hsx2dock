@@ -332,6 +332,59 @@ Trạng thái: **chưa commit**. Code nằm trong working tree. Bản release đ
 - [x] Đã kiểm tra: mọi `listen()` đều được huỷ đúng, kể cả khi unmount trước khi listen xong; xterm, CodeMirror và ResizeObserver được dọn; các store module-level đều có giới hạn.
 - [ ] Còn lại (thấp): Dashboard vẫn render lại mỗi 2s khi đang hiển thị (nên tách chart thành component memo); MergedTab render mọi dòng vào DOM; `alertsByCluster` và `prefsByName` trên trang Kubernetes không bị cắt khi xoá cluster; vòng monitor vẫn gọi `containers/json` mỗi 2s (rẻ, có thể chuyển sang event stream).
 
+## Builder — tab build image riêng (bắt đầu 2026-11-26)
+Tab `Builder` trong nhóm WORKLOAD & STORAGE của sidebar. Nút Build ở trang Images giữ lại làm lối tắt sang tab này.
+Quyết định của user:
+- Engine: BuildKit qua `docker buildx` (app tự tải và cập nhật binary), lỗi thì quay về Docker API `/build`.
+- Bố cục: thẻ build project full-width + drawer chi tiết, giống Compose.
+- Chọn làm tất cả các mục dưới đây, chia 3 giai đoạn; xong và test giai đoạn này mới sang giai đoạn sau.
+
+### B1 — Nền tảng
+- [x] Tab Builder trên sidebar, lối tắt từ Images (nút Build mở dialog New project; `BuildImageModal.tsx` không còn dùng).
+- [x] Cài và cập nhật `docker-buildx` (panel trong Settings như các binary khác). Đã chạy thật bộ cài: tải 0.39.1, kiểm checksum, cài vào `current/docker-config/cli-plugins/`.
+- [x] Build project lưu được: context, Dockerfile, nhiều tag + mẫu tag (`{git-sha}`, `{git-branch}`, `{date}`, `{time}`, `{datetime}`, `{timestamp}`, `{project}`), build args, target, platform (chưa có ô nhập platform trên UI).
+- [x] Tự nhận diện stage trong Dockerfile để chọn target.
+- [x] Chạy build qua buildx (`--progress=rawjson`), fallback API `/build`; huỷ được. Login registry ghi vào DOCKER_CONFIG tạm theo từng build (0600), xoá sau build và khi khởi động.
+- [x] Log dạng cây theo step (thời gian, CACHED, step lỗi tự mở) + terminal thô.
+- [x] Build song song có giới hạn và hàng đợi (mặc định 2).
+- [x] Lịch sử build: trạng thái, thời gian, tag, log, size; rebuild 1 click; so với lần thành công trước. Giữ 30 lần mỗi project, 300 tổng.
+- [x] Badge trên sidebar (đang chạy / lỗi gần nhất), thông báo desktop khi xong hoặc lỗi.
+- [x] (Làm sớm từ B3) MCP tools: `builder_list_projects`, `builder_save_project`, `builder_start` (có `wait`), `builder_status`, `builder_history`, `builder_logs`, `builder_cancel`.
+- [x] Test live qua MCP trên app thật: classic (khi chưa có buildx) và BuildKit, 2 tag + `{git-sha}`, build có cache (3/4 step cached), build lỗi (lấy đúng thông báo lỗi và log), 3 build với giới hạn 2 (1 chờ), huỷ build đang chạy và build đang chờ, thư mục tạm được dọn.
+- [x] Kiểm tra bằng mắt UI: tab Builder, card, drawer (cây step, History, Config), form, panel buildx trong Settings. Xem trong Chromium bằng frontend chạy với dữ liệu thật lấy qua MCP (mock `invoke`), vì trên Wayland công cụ tự động không chụp được cửa sổ WebKitGTK. Vẫn nên liếc lại một lần trên app thật. Còn 5 project thử (`bx test`, `bx fail`, `bx slow`, `bx bake`, `bx adv`) trỏ vào thư mục tạm, xoá được trên UI.
+- [x] Nút Run cho image vừa build: nút Run trong run view phát event `hsx:run-image`, App mở RunContainerWizard với image điền sẵn và tên container lấy từ tên image (`initialImage`). Sửa kèm: wizard dùng `z-[60]` để nổi trên drawer Builder (trước đó bị drawer `z-50` che).
+
+### B2 — Dockerfile và sau build
+- [x] Trình soạn Dockerfile (tab Files trong drawer): tô màu, số dòng, lint kiểu hadolint ở backend (`dockerlint.rs`, khoảng 30 rule DL…), bấm vào lỗi để nhảy tới dòng, Ctrl+S, chống ghi đè khi file trên đĩa đổi. 7 template multi-stage (Node, Python, Go, Rust, Java, static nginx, .NET) kèm `.dockerignore`; cả 7 lint sạch.
+- [x] Soạn `.dockerignore` (chip thêm nhanh), đo kích thước context khi bấm nút: tổng, file lớn nhất, thư mục cấp 1, cảnh báo khi thiếu `.dockerignore` hoặc > 100 MB.
+- [x] Secrets (`--secret` từ file hoặc biến môi trường; chỉ lưu đường dẫn hoặc tên biến, không lưu giá trị) và `--ssh default`.
+- [x] Tuỳ chọn nâng cao: network, add-host, label, shm-size, ulimit, cache-from/cache-to (có preset registry/local/inline), chọn builder, output load/push/OCI tar/docker tar.
+- [x] Sau build: push sau khi build, `kind load` vào cluster, gắn image vào service Compose (sửa YAML dạng text, giữ comment), xem layer, quét Trivy. Có cả hành động tự động trong project và nút bấm tay trong run view.
+- [x] Watch mode: inotify theo thư mục (bỏ `.git` và path bị ignore), debounce 300–60000 ms. Nếu đang build thì chờ build xong mới rebuild. Badge trên card.
+- [x] Test live qua MCP: lint, argv nâng cao + secret file/env + label đúng trên image, gắn Compose, watch (2 lần ghi file ra 1 lần rebuild `trigger: watch`, post action chạy lại).
+- [x] Sửa kèm: MCP HTTP trong app giờ nhận AppHandle (`OpsRegistry::app()`), nên thao tác qua MCP phát event lên UI như thao tác trên UI và bật watch ngay khi lưu.
+
+### B3 — Nâng cao
+- [x] Multi-platform: chip platform trên form báo native/emulated/thiếu theo binfmt. Panel Emulation đọc `/proc/sys/fs/binfmt_misc`.
+  - Ghi chú: máy này **chưa có QEMU binfmt** (chỉ có `DOSWin`/wine, không tính). Build `RUN` cho arch khác cần root đăng ký binfmt; UI chỉ hiện lệnh để copy, không tự chạy.
+- [x] Quản lý builder instance (tab Builders): list, tạo (driver docker-container, platform, driver-opt, use, bootstrap), use/stop/bootstrap/rm (không cho rm builder driver docker).
+- [x] `docker-bake.hcl`: project kiểu Bake, nút Load targets, chọn target. Test live: build 2 target `app` và `dbg` ra đúng 2 tag. Context từ Git/URL (tắt editor, watch, bake).
+- [x] Quét lỗ hổng bằng Trivy (tự tải ở Settings › Tools, kiểm checksum), dialog quét có log tiến trình, lọc theo mức độ, xuất SBOM CycloneDX/SPDX.
+- [x] Build cache (tab Cache): đo dung lượng khi bấm nút (không poll), theo loại, record lớn nhất; prune theo preset tuổi/kích thước hoặc tuỳ chỉnh, có xác nhận; dọn image `<none>`.
+- [x] MCP tools (đã làm ở B1) + `builder_lint`, `builder_context_size`, `builder_instances`, `builder_instance_create`, `builder_instance_action`, `builder_cache_usage`, `builder_cache_prune`, `builder_scan_image`, `builder_export_sbom`, `builder_install_trivy`.
+- [x] Test live qua MCP trên app thật:
+  - Cài Trivy 0.76.2 (kiểm checksum). Quét `bxtest/adv` (alpine 3.20.10): 2 lỗi HIGH ở `musl`/`musl-utils`, cả 2 có bản sửa. Xuất SBOM CycloneDX 1.7 (15 component) và SPDX 2.3 (16 package); đường dẫn tương đối và format lạ bị từ chối đúng.
+  - Push lên registry local `127.0.0.1:5055` (registry thử đã xoá). `kind load` vào cluster thử `bxkind` (đã xoá cluster).
+  - Builder docker-container: tạo + bootstrap (lần đầu kéo `moby/buildkit` mất ~9 phút vì mạng chậm), use, stop, bootstrap, rm. `rm` builder driver docker bị từ chối đúng. Action phá huỷ cần `confirm: true`.
+  - Prune cache `until=1h`: trả về đúng số byte giảm trong usage.
+- [x] Kiểm tra bằng mắt toàn bộ UI B2/B3 (cùng cách như B1): Files (editor, lint, templates, context size), Config (mọi section), run view + Run/Layers/Scan, tab Builders + Emulation, tab Cache (Measure chỉ gọi khi bấm, prune dialog), panel Trivy trong Settings › Tools. Không có animation lặp vô hạn. Sửa kèm: gợi ý cài Trivy trỏ đúng Settings › Tools.
+- [x] Sửa kèm khi test live:
+  - MCP HTTP: session `keep_alive` của rmcp mặc định 5 phút làm đứt tool chạy lâu (tạo cluster, bootstrap builder). Nâng lên 40 phút.
+  - Push tới registry loopback (`localhost`, `127.*`, `::1`, `*.localhost`) không cần login đã lưu.
+  - Trivy chạy với `--timeout 25m`. Lần quét đầu tải DB ~138 MiB từ `ghcr.io`; mạng chậm có thể mất lâu.
+  - Project lưu trước B2 thiếu field mới: form tự điền mặc định (`withProjectDefaults`).
+  - Panel Emulation không còn coi `DOSWin` (wine) là emulator QEMU.
+
 ## Ghi chú khác
 - Node kind dừng với exit 137 khi tắt engine. Nên xem lại tín hiệu dừng (SIGRTMIN+3) và grace period.
 - Follow-up: container publish port ngẫu nhiên hoặc ephemeral không tới được từ host (giới hạn của pasta).

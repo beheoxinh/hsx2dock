@@ -58,6 +58,25 @@ import type {
   BuildRequest,
   BuildProgressPayload,
   BuildContextInfo,
+  BuildProject,
+  BuildRun,
+  BuildRunDetail,
+  BuilderStatus,
+  BuilderProgressPayload,
+  BuildxUpdateInfo,
+  DockerfileStage,
+  ContextFile,
+  LintIssue,
+  ContextSize,
+  BuilderInstance,
+  CreateBuilderInstance,
+  BuilderInstanceAction,
+  BinfmtStatus,
+  CacheUsage,
+  CachePruneOptions,
+  BakePlan,
+  ScanReport,
+  ScanProgressPayload,
   EndpointStatus,
   EndpointInput,
   ResourceLimits,
@@ -631,6 +650,62 @@ export const api = {
     action: "start" | "stop" | "restart" | "down",
     opId?: string
   ) => invoke<string>("compose_project_action", { project, action, opId: opId ?? null }),
+
+  // Builder (buildx image build projects)
+  builderStatus: () => invoke<BuilderStatus>("builder_status"),
+  builderSetMaxParallel: (value: number) => invoke<number>("builder_set_max_parallel", { value }),
+  builderListProjects: () => invoke<BuildProject[]>("builder_list_projects"),
+  builderSaveProject: (project: BuildProject) => invoke<BuildProject>("builder_save_project", { project }),
+  builderDeleteProject: (id: string) => invoke<void>("builder_delete_project", { id }),
+  builderDockerfileStages: (contextDir: string, dockerfile: string) =>
+    invoke<DockerfileStage[]>("builder_dockerfile_stages", { contextDir, dockerfile }),
+  /** Throws when an expanded tag is invalid. */
+  builderExpandTags: (contextDir: string, name: string, tags: string[]) =>
+    invoke<string[]>("builder_expand_tags", { contextDir, name, tags }),
+  builderStart: (projectId: string, opts: { noCache?: boolean; pull?: boolean } = {}) =>
+    invoke<BuildRun>("builder_start", { projectId, noCache: opts.noCache ?? null, pull: opts.pull ?? null }),
+  builderCancel: (runId: string) => invoke<void>("builder_cancel", { runId }),
+  builderListRuns: (projectId?: string | null, limit?: number | null) =>
+    invoke<BuildRun[]>("builder_list_runs", { projectId: projectId ?? null, limit: limit ?? null }),
+  builderRunDetail: (runId: string) => invoke<BuildRunDetail>("builder_run_detail", { runId }),
+  builderDeleteRun: (runId: string) => invoke<void>("builder_delete_run", { runId }),
+  /** Resolves to the number of runs removed. */
+  builderClearHistory: (projectId?: string | null) =>
+    invoke<number>("builder_clear_history", { projectId: projectId ?? null }),
+  checkBuildxUpdate: () => invoke<BuildxUpdateInfo>("check_buildx_update"),
+  installBuildxUpdate: (version: string) => invoke<string>("install_buildx_update", { version }),
+  // Builder B2: context files, lint, size, compose attach
+  builderReadFile: (contextDir: string, path: string) =>
+    invoke<ContextFile>("builder_read_file", { contextDir, path }),
+  /** `original` = text as read; the write is refused when the file changed on disk since. */
+  builderWriteFile: (contextDir: string, path: string, content: string, original?: string | null) =>
+    invoke<void>("builder_write_file", { contextDir, path, content, original: original ?? null }),
+  builderLintDockerfile: (content: string) => invoke<LintIssue[]>("builder_lint_dockerfile", { content }),
+  /** Walks the context; call on demand only. */
+  builderContextSize: (contextDir: string, dockerfile: string) =>
+    invoke<ContextSize>("builder_context_size", { contextDir, dockerfile }),
+  builderComposeAttach: (filePath: string, service: string, image: string) =>
+    invoke<void>("builder_compose_attach", { filePath, service, image }),
+  // Builder B3: instances, emulation, cache, bake, Trivy
+  builderInstances: () => invoke<BuilderInstance[]>("builder_instances"),
+  builderInstanceCreate: (options: CreateBuilderInstance) =>
+    invoke<BuilderInstance[]>("builder_instance_create", { options }),
+  builderInstanceAction: (name: string, action: BuilderInstanceAction) =>
+    invoke<BuilderInstance[]>("builder_instance_action", { name, action }),
+  builderBinfmtStatus: () => invoke<BinfmtStatus>("builder_binfmt_status"),
+  /** Costly for the engine (~seconds); on click only, never poll. */
+  builderCacheUsage: (builder?: string | null) => invoke<CacheUsage>("builder_cache_usage", { builder: builder ?? null }),
+  /** Returns bytes reclaimed. */
+  builderCachePrune: (options: CachePruneOptions) => invoke<number>("builder_cache_prune", { options }),
+  builderBakePlan: (contextDir: string, files: string[]) =>
+    invoke<BakePlan>("builder_bake_plan", { contextDir, files }),
+  builderScanImage: (image: string, severities?: string[] | null) =>
+    invoke<ScanReport>("builder_scan_image", { image, severities: severities ?? null }),
+  builderLastScan: (image: string) => invoke<ScanReport | null>("builder_last_scan", { image }),
+  builderExportSbom: (image: string, format: "cyclonedx" | "spdx-json", dest: string) =>
+    invoke<string>("builder_export_sbom", { image, format, dest }),
+  checkTrivyUpdate: () => invoke<BuildxUpdateInfo>("check_trivy_update"),
+  installTrivyUpdate: (version: string) => invoke<string>("install_trivy_update", { version }),
 };
 
 /**
@@ -741,4 +816,17 @@ export const events = {
   /** Tray quick actions ask the shell to switch pages (`tray-navigate`). */
   onTrayNavigate: (cb: (tab: string) => void): Promise<UnlistenFn> =>
     listen<string>("tray-navigate", (event) => cb(event.payload)),
+
+  /** A build run was queued, started or finished (any status change). */
+  onBuilderRun: (cb: (run: BuildRun) => void): Promise<UnlistenFn> =>
+    listen<BuildRun>("builder-run", (event) => cb(event.payload)),
+  /** Step and log deltas of running builds (merge steps by id). */
+  onBuilderProgress: (cb: (payload: BuilderProgressPayload) => void): Promise<UnlistenFn> =>
+    listen<BuilderProgressPayload>("builder-progress", (event) => cb(event.payload)),
+  /** Projects were saved or deleted (this window, or MCP). */
+  onBuilderProjectsChanged: (cb: () => void): Promise<UnlistenFn> =>
+    listen<null>("builder-projects-changed", () => cb()),
+  /** Trivy stderr lines while a scan runs (DB download, analysis). */
+  onBuilderScanProgress: (cb: (payload: ScanProgressPayload) => void): Promise<UnlistenFn> =>
+    listen<ScanProgressPayload>("builder-scan-progress", (event) => cb(event.payload)),
 };

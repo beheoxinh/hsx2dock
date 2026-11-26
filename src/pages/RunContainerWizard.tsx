@@ -33,13 +33,24 @@ export interface EditContainerTarget {
 interface RunContainerWizardProps {
   isOpen: boolean;
   editTarget?: EditContainerTarget | null;
+  /** Image to prefill for a new container (e.g. the Builder's "Run" button). */
+  initialImage?: string;
   onClose: () => void;
   onSuccess: (newId?: string) => void;
+}
+
+/** A container name suggested by an image ref: `reg:5000/team/app:1.2` → `app`. Image ids give none. */
+function containerNameFor(image: string): string {
+  const ref = image.trim();
+  if (!ref || ref.startsWith("sha256:")) return "";
+  const last = ref.split("@")[0].split("/").pop() ?? "";
+  return last.split(":")[0].toLowerCase().replace(/[^a-z0-9_.-]/g, "-");
 }
 
 export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
   isOpen,
   editTarget = null,
+  initialImage = "",
   onClose,
   onSuccess,
 }) => {
@@ -250,8 +261,8 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
       setShowAdvanced(false);
     } else {
       // New container defaults
-      setImage("");
-      setName("");
+      setImage(initialImage);
+      setName(containerNameFor(initialImage));
       setRestartPolicy("unless-stopped");
       setPorts([
         { host_ip: "127.0.0.1", host_port: "8080", container_port: "80" },
@@ -270,7 +281,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
       setGatewayStripPrefix(false);
       setShowAdvanced(false);
     }
-  }, [isOpen, editTarget]);
+  }, [isOpen, editTarget, initialImage]);
 
   if (!isOpen) return null;
 
@@ -453,7 +464,8 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
 
   return (
     <AnimatePresence>
-      <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      {/* z-[60]: the wizard can be opened from inside a z-50 drawer (Builder's Run). */}
+      <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
         {/* Backdrop */}
         <motion.div
           initial={{ opacity: 0 }}

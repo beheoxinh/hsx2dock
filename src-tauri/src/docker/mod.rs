@@ -1,3 +1,5 @@
+pub mod buildx;
+pub mod dockerlint;
 pub mod cli_bridge;
 pub mod caddy;
 pub mod client;

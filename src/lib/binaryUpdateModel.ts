@@ -60,7 +60,7 @@ export const EMPTY_BINARY_STATE: BinaryState = {
   installError: null,
 };
 
-export const UPDATE_TARGETS: readonly UpdateTarget[] = ["engine", "cli", "compose", "caddy", "kind"];
+export const UPDATE_TARGETS: readonly UpdateTarget[] = ["engine", "cli", "compose", "caddy", "kind", "buildx", "trivy"];
 
 const MAX_LOG_LINES = 400;
 

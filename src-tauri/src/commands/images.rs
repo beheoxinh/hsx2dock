@@ -283,6 +283,16 @@ mod registry_and_preview_tests {
     use crate::docker::models::BuildArg;
 
     #[test]
+    fn loopback_registries_need_no_login() {
+        for h in ["localhost:5055", "localhost", "127.0.0.1:5000", "[::1]:5000", "reg.localhost:443"] {
+            assert!(is_loopback_registry(h), "{h}");
+        }
+        for h in ["docker.io", "ghcr.io", "harbor.lan:5000", "localhost.example.com", "10.0.0.5:5000"] {
+            assert!(!is_loopback_registry(h), "{h}");
+        }
+    }
+
+    #[test]
     fn docker_hub_spellings_share_one_auth_key() {
         let hub = build_auth_key("docker.io");
         assert_eq!(build_auth_key("index.docker.io"), hub);
@@ -380,13 +390,15 @@ pub(crate) async fn push_image_core(
         return Err("Image name is required to push".into());
     }
     let host = registry_host_for_image(&name);
-    // The app's own local registry takes anonymous pushes.
+    // The app's own local registry and other loopback registries take
+    // anonymous pushes; a saved login is still used when there is one.
+    let saved = saved_credentials(state, &host).await;
     let creds = if super::kind_registry::is_local_registry_host(&host) {
         None
+    } else if saved.is_some() || is_loopback_registry(&host) {
+        saved
     } else {
-        Some(saved_credentials(state, &host).await.ok_or_else(|| {
-            format!("No saved login for {host} — add one under Settings → Registries before pushing")
-        })?)
+        return Err(format!("No saved login for {host} — add one under Settings → Registries before pushing"));
     };
 
     let client = state.get_client().await?;
@@ -514,13 +526,25 @@ fn stalled_message(what: &str) -> String {
 /// Key for one registry in the build's X-Registry-Config: the bare host, as
 /// the docker CLI writes it, except Docker Hub's legacy index address. Hosts
 /// are normalised first, so `Docker.IO/` and `docker.io` share one key.
-fn build_auth_key(host: &str) -> String {
+pub(crate) fn build_auth_key(host: &str) -> String {
     let host = crate::commands::registries::normalize_host(host);
     if matches!(host.as_str(), "docker.io" | "index.docker.io" | "registry-1.docker.io") {
         crate::config::server_address_for_host("docker.io")
     } else {
         host
     }
+}
+
+/// `localhost:5000`, `127.0.0.1:5000`, `[::1]:5000`, `reg.localhost`: a registry
+/// on this machine, which usually has no login.
+fn is_loopback_registry(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    let name = if let Some(rest) = h.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        h.rsplit_once(':').map_or(h.as_str(), |(n, port)| if port.chars().all(|c| c.is_ascii_digit()) { n } else { h.as_str() })
+    };
+    name == "localhost" || name == "::1" || name.ends_with(".localhost") || name.starts_with("127.")
 }
 
 /// The saved login for the registry `host` names. Matched on the same key as

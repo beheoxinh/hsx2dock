@@ -1012,6 +1012,203 @@ pub fn catalogue() -> Vec<ToolSpec> {
             ]),
         },
         ToolSpec {
+            name: "builder_list_projects",
+            title: "List build projects",
+            description: "Saved image build projects of the Builder tab: context, Dockerfile, tag \
+                          templates, build args (values masked), target.",
+            access: Access::Read,
+            engine_only: false,
+            input_schema: obj(&[]),
+        },
+        ToolSpec {
+            name: "builder_save_project",
+            title: "Save build project",
+            description: "Create (empty id) or update a build project. Fields: id, name, context_dir \
+                          (absolute), dockerfile (relative to the context), tags (templates; tokens \
+                          {git-sha} {git-branch} {date} {time} {datetime} {timestamp} {project}), \
+                          build_args [{key,value}], target, platforms, no_cache, pull.",
+            access: Access::Write,
+            engine_only: false,
+            input_schema: obj(&[("project", object(), true, "The project object")]),
+        },
+        ToolSpec {
+            name: "builder_start",
+            title: "Start image build",
+            description: "Queue a build of a saved project (BuildKit when buildx is installed, the \
+                          classic builder otherwise). With wait=true, returns once the build has \
+                          finished (up to 30 minutes) with the failing step's log on failure.",
+            access: Access::Write,
+            engine_only: true,
+            input_schema: obj(&[
+                ("project", string(), true, "Project id or name"),
+                ("no_cache", boolean(), false, "Ignore the build cache this time"),
+                ("pull", boolean(), false, "Pull newer base images this time"),
+                ("wait", boolean(), false, "Wait for the build to finish"),
+            ]),
+        },
+        ToolSpec {
+            name: "builder_status",
+            title: "Builder status",
+            description: "Whether buildx is installed, the parallel build limit, and the queued and \
+                          running builds.",
+            access: Access::Read,
+            engine_only: false,
+            input_schema: obj(&[]),
+        },
+        ToolSpec {
+            name: "builder_history",
+            title: "Build history",
+            description: "Recent builds, newest first: status, engine, tags, duration, image id and \
+                          size, cached steps, error.",
+            access: Access::Read,
+            engine_only: false,
+            input_schema: obj(&[
+                ("project", string(), false, "Project id or name (all projects when omitted)"),
+                ("limit", integer(), false, "How many runs (default 20)"),
+            ]),
+        },
+        ToolSpec {
+            name: "builder_logs",
+            title: "Build log",
+            description: "Steps and the last log lines of one build (live or finished).",
+            access: Access::Read,
+            engine_only: false,
+            input_schema: obj(&[
+                ("run_id", string(), true, "Build run id"),
+                ("tail", integer(), false, "Log lines from the end (default 200)"),
+            ]),
+        },
+        ToolSpec {
+            name: "builder_cancel",
+            title: "Cancel image build",
+            description: "Cancel a queued or running build.",
+            access: Access::Write,
+            engine_only: false,
+            input_schema: obj(&[("run_id", string(), true, "Build run id")]),
+        },
+        ToolSpec {
+            name: "builder_lint",
+            title: "Lint Dockerfile",
+            description: "hadolint-style checks of a Dockerfile: pass `content`, or a `project` to \
+                          lint its saved Dockerfile. Returns line, severity, rule code and message.",
+            access: Access::Read,
+            engine_only: false,
+            input_schema: obj(&[
+                ("project", string(), false, "Project id or name"),
+                ("content", string(), false, "Dockerfile text"),
+            ]),
+        },
+        ToolSpec {
+            name: "builder_context_size",
+            title: "Build context size",
+            description: "What a project's build would upload after .dockerignore: total bytes, file \
+                          count, ignored entries, largest files and top-level folders.",
+            access: Access::Read,
+            engine_only: false,
+            input_schema: obj(&[("project", string(), true, "Project id or name")]),
+        },
+        ToolSpec {
+            name: "builder_instances",
+            title: "buildx builders",
+            description: "buildx builder instances with driver, status, BuildKit version and \
+                          platforms, plus the host's QEMU emulation status.",
+            access: Access::Read,
+            engine_only: true,
+            input_schema: obj(&[]),
+        },
+        ToolSpec {
+            name: "builder_instance_create",
+            title: "Create buildx builder",
+            description: "Create a buildx builder instance (driver docker-container by default). \
+                          With `bootstrap` it starts now, pulling moby/buildkit (can take minutes). \
+                          Returns the updated builder list.",
+            access: Access::Write,
+            engine_only: true,
+            input_schema: obj(&[
+                ("name", string(), true, "Builder name (letters, digits, - and _)"),
+                ("driver", string(), false, "docker-container (default) or docker"),
+                ("platforms", string_array(), false, "Platforms the builder advertises"),
+                ("driver_opts", string_array(), false, "key=value driver options, e.g. image=moby/buildkit:latest"),
+                ("use_it", boolean(), false, "Make it the current builder"),
+                ("bootstrap", boolean(), false, "Start it now"),
+            ]),
+        },
+        ToolSpec {
+            name: "builder_instance_action",
+            title: "Manage buildx builder",
+            description: "use, stop, bootstrap (start) or rm a buildx builder. Builders of the \
+                          docker driver cannot be removed. Returns the updated builder list.",
+            access: Access::Destructive,
+            engine_only: true,
+            input_schema: obj(&[
+                ("name", string(), true, "Builder name"),
+                ("action", string(), true, "use | stop | bootstrap | rm"),
+            ]),
+        },
+        ToolSpec {
+            name: "builder_cache_usage",
+            title: "BuildKit cache usage",
+            description: "BuildKit cache size by record type and the largest records. Costly for \
+                          the engine; do not poll.",
+            access: Access::Read,
+            engine_only: true,
+            input_schema: obj(&[
+                ("builder", string(), false, "Builder instance (current one when omitted)"),
+                ("top", integer(), false, "How many records to list (default 20)"),
+            ]),
+        },
+        ToolSpec {
+            name: "builder_cache_prune",
+            title: "Prune BuildKit cache",
+            description: "Free BuildKit cache, optionally only records unused for `until` (e.g. \
+                          24h) or down to `max_used_space` (e.g. 5GB). Returns bytes reclaimed.",
+            access: Access::Destructive,
+            engine_only: true,
+            input_schema: obj(&[
+                ("builder", string(), false, "Builder instance (current one when omitted)"),
+                ("all", boolean(), false, "Include internal images and shared records"),
+                ("until", string(), false, "Only records unused for this long"),
+                ("max_used_space", string(), false, "Keep at most this much"),
+            ]),
+        },
+        ToolSpec {
+            name: "builder_scan_image",
+            title: "Scan image (Trivy)",
+            description: "Scan a local image for known vulnerabilities with Trivy (must be \
+                          installed). The first scan downloads the vulnerability database. \
+                          Returns counts per severity and the most severe findings.",
+            access: Access::Read,
+            engine_only: true,
+            input_schema: obj(&[
+                ("image", string(), true, "Image reference or id"),
+                ("top", integer(), false, "How many findings to list (default 30)"),
+            ]),
+        },
+        ToolSpec {
+            name: "builder_export_sbom",
+            title: "Export SBOM (Trivy)",
+            description: "Write a software bill of materials of a local image with Trivy \
+                          (must be installed). `dest` is an absolute file path in an existing \
+                          folder; an existing file there is replaced.",
+            access: Access::Write,
+            engine_only: true,
+            input_schema: obj(&[
+                ("image", string(), true, "Image reference or id"),
+                ("format", string(), false, "cyclonedx (default) or spdx-json"),
+                ("dest", string(), true, "Absolute output file path"),
+            ]),
+        },
+        ToolSpec {
+            name: "builder_install_trivy",
+            title: "Install Trivy",
+            description: "Download Trivy (checksum verified) into the app's tools folder so \
+                          builder_scan_image can run. Without `version` the latest release is \
+                          installed; an installed Trivy is replaced.",
+            access: Access::Write,
+            engine_only: false,
+            input_schema: obj(&[("version", string(), false, "Release version, e.g. 0.58.1")]),
+        },
+        ToolSpec {
             name: "compose_project_pin",
             title: "Save compose project",
             description: "Add a compose file (or a directory holding one) to the app's Compose \
