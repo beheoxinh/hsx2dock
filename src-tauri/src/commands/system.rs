@@ -1261,7 +1261,8 @@ pub struct EmbeddedBinaryInfo {
     pub description: String,
 }
 
-/// Lists all bundled and embedded tool binaries (dockerd, docker, containerd, runc, rootlesskit, docker-compose, kind)
+/// Lists all bundled and embedded tool binaries (dockerd, docker, containerd, runc, rootlesskit,
+/// docker-compose, docker-buildx, kind, kubectl, helm, caddy, trivy)
 /// along with their active state, version, path, and purpose.
 #[tauri::command]
 pub async fn get_embedded_binaries(
@@ -1378,6 +1379,18 @@ fn embedded_binaries_blocking(
         description: "Multi-container Docker orchestration plugin (CLI v2)".into(),
     });
 
+    // docker-buildx (BuildKit client used by the Builder page)
+    let buildx = crate::docker::engine::buildx_plugin(&engine_paths);
+    let buildx_installed = buildx.is_file();
+    list.push(EmbeddedBinaryInfo {
+        name: "docker-buildx".into(),
+        category: "Build Plugin".into(),
+        version: crate::docker::engine::buildx_plugin_version(&buildx),
+        path: buildx_installed.then(|| buildx.display().to_string()),
+        is_active: buildx_installed,
+        description: "BuildKit client plugin for the Builder page (bake, multi-platform, cache)".into(),
+    });
+
     // 7. kind (Kubernetes IN Docker)
     let kind_paths = &state.kind;
     let kind_status = crate::docker::kind::kind_status(kind_paths);
@@ -1389,6 +1402,23 @@ fn embedded_binaries_blocking(
         is_active: kind_status.installed,
         description: "Kubernetes IN Docker runner and cluster management tool".into(),
     });
+
+    // kubectl + helm: downloaded on first use at pinned versions, so the
+    // version is known without spawning them.
+    for t in crate::commands::k8s_tools::k8s_tools_status() {
+        let description = match t.name.as_str() {
+            "kubectl" => "Kubernetes CLI used for YAML apply/diff, logs and resources",
+            _ => "Kubernetes package manager used for chart installs",
+        };
+        list.push(EmbeddedBinaryInfo {
+            category: "Kubernetes Tool".into(),
+            version: t.installed.then(|| t.version.trim_start_matches('v').to_string()),
+            path: t.installed.then(|| t.path.clone()),
+            is_active: t.installed,
+            description: description.into(),
+            name: t.name,
+        });
+    }
 
     // 8. caddy (HTTPS Reverse Proxy Gateway)
     let caddy_paths = &state.caddy.paths;
@@ -1406,6 +1436,18 @@ fn embedded_binaries_blocking(
         path: caddy_installed.then(|| caddy_paths.binary().display().to_string()),
         is_active: caddy_running,
         description: "Zero-config HTTPS reverse proxy gateway with automatic local CA certificate".into(),
+    });
+
+    // trivy (optional, installed on demand from Settings › Tools)
+    let trivy = crate::docker::engine::trivy_bin(&engine_paths);
+    let trivy_installed = trivy.is_file();
+    list.push(EmbeddedBinaryInfo {
+        name: "trivy".into(),
+        category: "Security Scanner".into(),
+        version: crate::docker::engine::trivy_version(&trivy),
+        path: trivy_installed.then(|| trivy.display().to_string()),
+        is_active: trivy_installed,
+        description: "Image vulnerability scanner and SBOM generator (optional)".into(),
     });
 
     Ok(list)

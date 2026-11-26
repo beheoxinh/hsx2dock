@@ -731,7 +731,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             {embeddedBinaries.map((bin) => (
               <div
                 key={bin.name}
-                className="flex items-center justify-between gap-2.5 rounded-lg border border-zinc-800/60 bg-zinc-900/40 px-2.5 py-1.5 hover:border-zinc-700/60 transition-colors"
+                className="flex items-center justify-between gap-2.5 rounded-none border border-zinc-800/60 bg-zinc-900/40 px-2.5 py-1.5 hover:border-zinc-700/60 transition-colors"
                 title={`${bin.name} (${bin.category})\nPath: ${bin.path || "Not installed"}\n${bin.description}`}
               >
                 <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -746,7 +746,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                       <span className="text-xs font-semibold text-white font-mono">
                         {bin.name}
                       </span>
-                      <span className="text-[9px] px-1 py-0.2 rounded bg-zinc-800 text-zinc-400 border border-zinc-700/40">
+                      <span className="text-[9px] px-1 py-0.5 rounded-none bg-zinc-800 text-zinc-400 border border-zinc-700/40">
                         {bin.category}
                       </span>
                     </div>
