@@ -1385,12 +1385,13 @@ pub fn state_label(state: &DaemonState) -> String {
     }
 }
 
-/// Docker-engine blue while Running, cool slate when Stopped, amber for
-/// transitions, and rose red for errors.
+/// Glyph tint per state. Running uses the same near-white as the other
+/// symbolic icons in the GNOME panel so the tray blends in; Stopped is dimmed,
+/// transitions are amber and errors rose red.
 fn state_color(state: &DaemonState) -> [u8; 3] {
     match state {
-        DaemonState::Running => [36, 150, 237], // #2496ED
-        DaemonState::Stopped | DaemonState::NotInstalled => [100, 116, 139], // #64748B
+        DaemonState::Running => [238, 238, 238],
+        DaemonState::Stopped | DaemonState::NotInstalled => [128, 136, 148],
         DaemonState::Starting | DaemonState::Stopping | DaemonState::Installing => {
             [245, 158, 11] // #F59E0B
         }
@@ -1414,120 +1415,22 @@ fn state_icon(rgb: [u8; 3]) -> Image<'static> {
     img
 }
 
-/// Signed distance to an axis-aligned rounded rectangle centred at the origin.
-#[inline]
-fn sd_rounded_box(px: f32, py: f32, half: f32, radius: f32) -> f32 {
-    let bx = half - radius;
-    let qx = px.abs() - bx;
-    let qy = py.abs() - bx;
-    let ox = qx.max(0.0);
-    let oy = qy.max(0.0);
-    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - radius
-}
+/// The docker-whale glyph, rasterized once from `icons/tray/folder-docker-symbolic.svg`
+/// (the system theme's symbolic icon) as a white 64x64 mask. Only its alpha is used;
+/// the colour comes from the daemon state.
+const GLYPH_PNG: &[u8] = include_bytes!("../icons/tray/docker-glyph.png");
 
-/// Point-in-convex-quad test (works regardless of winding order).
-#[inline]
-fn point_in_quad(px: f32, py: f32, q: &[(f32, f32); 4]) -> bool {
-    let mut pos = 0u8;
-    let mut neg = 0u8;
-    for i in 0..4 {
-        let (x1, y1) = q[i];
-        let (x2, y2) = q[(i + 1) % 4];
-        let cross = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1);
-        if cross >= 0.0 {
-            pos += 1;
-        }
-        if cross <= 0.0 {
-            neg += 1;
-        }
-    }
-    pos == 4 || neg == 4
-}
-
-/// A crisp 64x64 HiDPI squircle badge in the state colour with a subtle
-/// gradient, inner rim, and 4x4 supersampled isometric container cube.
-///
-/// Designed to stay sharp and legible on both light and dark GNOME panels at
-/// any scale factor (16px–64px).
+/// A 64x64 symbolic tray icon: the glyph mask tinted with `rgb`. Flat and
+/// monochrome on purpose, like every other symbolic icon in the panel.
 fn badge_icon(rgb: [u8; 3]) -> Option<Image<'static>> {
-    const SIZE: usize = 64;
-    const CENTER: f32 = (SIZE - 1) as f32 / 2.0;
-    const HALF: f32 = 27.0;
-    const CORNER_R: f32 = 13.0;
-    const CUBE_SCALE: f32 = 15.5;
-    const SS: usize = 4;
-    const INV_SS2: f32 = 1.0 / (SS * SS) as f32;
-
-    const TOP_FACE: [(f32, f32); 4] = [(0.0, -0.92), (0.84, -0.46), (0.0, 0.0), (-0.84, -0.46)];
-    const LEFT_FACE: [(f32, f32); 4] = [(-0.88, -0.34), (-0.06, 0.12), (-0.06, 0.94), (-0.88, 0.48)];
-    const RIGHT_FACE: [(f32, f32); 4] = [(0.06, 0.12), (0.88, -0.34), (0.88, 0.48), (0.06, 0.94)];
-
-    let mut out = vec![0u8; SIZE * SIZE * 4];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let mut acc_r = 0.0f32;
-            let mut acc_g = 0.0f32;
-            let mut acc_b = 0.0f32;
-            let mut acc_a = 0.0f32;
-
-            for sy in 0..SS {
-                for sx in 0..SS {
-                    let fx = x as f32 + (sx as f32 + 0.5) / SS as f32 - 0.5;
-                    let fy = y as f32 + (sy as f32 + 0.5) / SS as f32 - 0.5;
-                    let px = fx - CENTER;
-                    let py = fy - CENTER;
-
-                    let dist = sd_rounded_box(px, py, HALF, CORNER_R);
-                    if dist > 0.0 {
-                        continue;
-                    }
-
-                    // Vertical gradient + subtle inner rim for panel contrast.
-                    let t = ((py + HALF) / (2.0 * HALF)).clamp(0.0, 1.0);
-                    let grad = (0.5 - t) * 26.0;
-                    let rim = if dist > -1.35 {
-                        (0.5 - t) * 36.0 + 8.0
-                    } else {
-                        0.0
-                    };
-                    let mut r = (rgb[0] as f32 + grad + rim).clamp(0.0, 255.0);
-                    let mut g = (rgb[1] as f32 + grad + rim).clamp(0.0, 255.0);
-                    let mut b = (rgb[2] as f32 + grad + rim).clamp(0.0, 255.0);
-
-                    // Isometric 3D container cube in the centre.
-                    let cx = px / CUBE_SCALE;
-                    let cy = py / CUBE_SCALE;
-                    if point_in_quad(cx, cy, &TOP_FACE) {
-                        r = 255.0;
-                        g = 255.0;
-                        b = 255.0;
-                    } else if point_in_quad(cx, cy, &LEFT_FACE) {
-                        r = 236.0;
-                        g = 243.0;
-                        b = 252.0;
-                    } else if point_in_quad(cx, cy, &RIGHT_FACE) {
-                        r = 210.0;
-                        g = 224.0;
-                        b = 240.0;
-                    }
-
-                    acc_r += r;
-                    acc_g += g;
-                    acc_b += b;
-                    acc_a += 1.0;
-                }
-            }
-
-            if acc_a > 0.0 {
-                let i = (y * SIZE + x) * 4;
-                out[i] = (acc_r / acc_a).round().clamp(0.0, 255.0) as u8;
-                out[i + 1] = (acc_g / acc_a).round().clamp(0.0, 255.0) as u8;
-                out[i + 2] = (acc_b / acc_a).round().clamp(0.0, 255.0) as u8;
-                out[i + 3] = (acc_a * INV_SS2 * 255.0).round().clamp(0.0, 255.0) as u8;
-            }
-        }
+    let mask = Image::from_bytes(GLYPH_PNG).ok()?;
+    let mut out = mask.rgba().to_vec();
+    for px in out.as_chunks_mut::<4>().0 {
+        px[0] = rgb[0];
+        px[1] = rgb[1];
+        px[2] = rgb[2];
     }
-    Some(Image::new_owned(out, SIZE as u32, SIZE as u32))
+    Some(Image::new_owned(out, mask.width(), mask.height()))
 }
 
 /// Tooltip shown on hover (and, on Linux, whatever the host honours — many
@@ -1574,27 +1477,18 @@ mod tests {
     }
 
     #[test]
-    fn badge_icon_is_visible_on_any_panel() {
-        let img = badge_icon([100, 116, 139]).expect("badge icon must render");
+    fn tray_glyph_is_tinted_with_the_state_colour() {
+        let rgb = state_color(&DaemonState::Error("x".into()));
+        let img = badge_icon(rgb).expect("glyph icon must render");
+        assert_eq!((img.width(), img.height()), (64, 64));
+        let visible: Vec<&[u8]> = img.rgba().chunks(4).filter(|p| p[3] > 200).collect();
+        // A whale silhouette fills roughly a third of the square, not a full badge.
+        assert!(visible.len() > 600, "glyph must be visible, got {}", visible.len());
+        assert!(visible.len() < 2200, "glyph must not be a filled badge, got {}", visible.len());
+        assert!(visible.iter().all(|p| p[..3] == rgb), "every pixel carries the state colour");
         let rgba = img.rgba();
-        assert_eq!(rgba.len(), 64 * 64 * 4);
-        let mut opaque = 0usize;
-        let mut badge_colored = 0usize;
-        let mut glyph_white = 0usize;
-        for px in rgba.as_chunks::<4>().0 {
-            if px[3] > 200 {
-                opaque += 1;
-                if px[0] >= 205 && px[1] >= 220 && px[2] >= 235 {
-                    glyph_white += 1;
-                } else if px[2] > px[0] {
-                    badge_colored += 1;
-                }
-            }
-        }
-        // A solid 64x64 squircle badge with crisp 3D cube inside.
-        assert!(opaque > 2200, "badge must be a filled squircle, got {opaque}");
-        assert!(badge_colored > 1200, "badge must carry the state colour, got {badge_colored}");
-        assert!(glyph_white > 400, "cube glyph must be rendered in white, got {glyph_white}");
+        assert_eq!(rgba[3], 0, "corner stays transparent");
+        assert_eq!(rgba[(64 * 64 - 1) * 4 + 3], 0, "bottom-right corner stays transparent");
     }
 
     #[test]
@@ -1611,27 +1505,6 @@ mod tests {
             state_color(&DaemonState::Running),
             state_color(&DaemonState::Starting)
         );
-    }
-
-    #[test]
-    fn tray_badge_keeps_the_glyph_silhouette_inside_the_disc() {
-        let img = badge_icon([36, 150, 237]).expect("badge icon renders");
-        let rgba = img.rgba();
-        let px = |x: usize, y: usize| &rgba[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4];
-
-        assert_eq!(px(0, 0)[3], 0, "corner stays transparent");
-        assert_eq!(px(63, 63)[3], 0, "bottom-right corner stays transparent");
-        // The glyph silhouette survives: white pixels inside the blue squircle.
-        let white = rgba
-            .as_chunks::<4>().0.iter()
-            .filter(|p| p[3] == 255 && p[0] >= 205 && p[1] >= 220 && p[2] >= 235)
-            .count();
-        assert!(white > 400, "glyph must be visible in white, got {white}");
-        let blue = rgba
-            .as_chunks::<4>().0.iter()
-            .filter(|p| p[3] == 255 && p[2] > p[0].saturating_add(100))
-            .count();
-        assert!(blue > 1200, "squircle must be filled with the state colour, got {blue}");
     }
 
     #[test]
