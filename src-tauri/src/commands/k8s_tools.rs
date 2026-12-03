@@ -210,6 +210,8 @@ pub(crate) fn forget_cluster_kubeconfig(state: &crate::state::AppState, cluster:
     }
     if let Some(dir) = state.kind.kubeconfig.parent() {
         let _ = std::fs::remove_file(dir.join("host-kubeconfigs").join(format!("{cluster}.yaml")));
+        // The "open terminal" kubeconfig also carries the admin client key.
+        let _ = std::fs::remove_file(dir.join("kubeconfigs").join(format!("{cluster}.yaml")));
     }
 }
 
@@ -218,7 +220,12 @@ fn write_private(path: &Path, text: &str) -> Result<(), String> {
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let tmp = path.with_extension("tmp");
+        // One temp name per call: port-forwards, Helm and the page all write
+        // this file, and a shared name let one writer rename another's
+        // half-written file into place.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -227,7 +234,10 @@ fn write_private(path: &Path, text: &str) -> Result<(), String> {
             .open(&tmp)
             .map_err(|e| e.to_string())?;
         f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
     }
     #[cfg(not(unix))]
     {

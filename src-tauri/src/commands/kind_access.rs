@@ -386,14 +386,32 @@ fn backup_kubeconfig(path: &Path) -> Result<Option<PathBuf>, String> {
 /// Writes through a temp file + rename so a crash never leaves half a config,
 /// and keeps it private (it holds client keys).
 fn write_private(path: &Path, text: &str) -> Result<(), String> {
+    // A symlinked ~/.kube/config (dotfiles repos do this) must keep pointing
+    // where it did: rename over the link would replace it with a plain file.
+    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let tmp = path.with_extension("hsx2dock.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        // Private from the first byte: the client key is in the text, and a
+        // write followed by a chmod leaves a window at the umask's mode.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&tmp).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        f.write_all(text.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        f.sync_all().map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // An old tmp left by a crash keeps its mode through `create`.
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("replace {}: {e}", path.display()))
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("replace {}: {e}", path.display())
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]

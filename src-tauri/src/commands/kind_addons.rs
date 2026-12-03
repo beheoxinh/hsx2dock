@@ -118,6 +118,16 @@ fn set_op(cluster: &str, addon: &str, state: Option<(&str, Option<String>)>) {
     }
 }
 
+/// Drops the in-flight and failed add-on states of a deleted cluster, so a
+/// new cluster with the same name does not start with an old "error".
+pub(crate) fn forget_cluster(cluster: &str) {
+    let prefix = format!("{cluster}/");
+    ops()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|key, _| !key.starts_with(&prefix));
+}
+
 /// Ready/total of the named deployments in a `kubectl get deploy -o json` list.
 pub(crate) fn deployments_ready(list: &serde_json::Value, names: &[&str]) -> (usize, usize) {
     let items = list["items"].as_array().cloned().unwrap_or_default();
@@ -749,6 +759,20 @@ pub(crate) async fn expose_ingress_host_core(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn forgetting_a_cluster_drops_only_its_addon_states() {
+        set_op("gone", "ingress", Some(("error", Some("boom".into()))));
+        set_op("gone", "metrics", Some(("installing", None)));
+        set_op("gone-2", "ingress", Some(("error", None)));
+        forget_cluster("gone");
+        let m = ops().lock().unwrap();
+        assert!(!m.contains_key("gone/ingress") && !m.contains_key("gone/metrics"));
+        // A cluster whose name merely starts the same is left alone.
+        assert!(m.contains_key("gone-2/ingress"));
+        drop(m);
+        set_op("gone-2", "ingress", None);
+    }
+
     use super::*;
 
     #[test]

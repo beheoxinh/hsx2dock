@@ -87,6 +87,8 @@ pub(crate) async fn add_cluster_worker_core(
     cluster: &str,
 ) -> Result<String, String> {
     super::kind::check_cluster_name(cluster)?;
+    let _busy = super::kind::ClusterBusy::claim(cluster)?;
+    let _snapshot_busy = super::kind_snapshots::claim_busy(cluster)?;
     let client = local_client(state).await?;
     let docker = client.docker();
 
@@ -299,6 +301,8 @@ pub(crate) async fn remove_cluster_node_core(
     node: &str,
 ) -> Result<(), String> {
     super::kind::check_cluster_name(cluster)?;
+    let _busy = super::kind::ClusterBusy::claim(cluster)?;
+    let _snapshot_busy = super::kind_snapshots::claim_busy(cluster)?;
     let client = local_client(state).await?;
     let info = client
         .docker()

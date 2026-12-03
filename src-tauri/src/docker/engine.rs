@@ -584,12 +584,19 @@ impl EngineManager {
     /// if the pidfile's process is really ours — never signal a recycled PID.
     fn kill_stale(&self) -> Result<()> {
         let paths = self.paths();
-        // The supervisor first, then the daemon it may have left running when
-        // it was hard-killed. Each pid is only signalled if its name still
-        // matches, so a recycled pid is left alone.
-        let grace = Duration::from_secs(5);
-        stop_pidfile_process(&paths.pid_file, &["rootlesskit", "dockerd"], grace);
-        stop_pidfile_process(&paths.dockerd_pid_file(), &["dockerd"], grace);
+        // The daemon first, with ONE SIGTERM and the same grace `stop` gives
+        // it. Signalling the supervisor first made rootlesskit forward its own
+        // SIGTERM and the pidfile fallback send another: dockerd aborts its
+        // cleanup on repeated ones and kills containers mid-write. Then the
+        // supervisor, which exits by itself once the daemon is gone. Each pid
+        // is only signalled if its name still matches, so a recycled pid is
+        // left alone.
+        stop_pidfile_process(&paths.dockerd_pid_file(), &["dockerd"], DOCKERD_SHUTDOWN_GRACE);
+        stop_pidfile_process(
+            &paths.pid_file,
+            &["rootlesskit", "dockerd"],
+            Duration::from_secs(5),
+        );
         let _ = fs::remove_file(&paths.pid_file);
         let _ = fs::remove_file(paths.dockerd_pid_file());
         Ok(())
@@ -3401,6 +3408,33 @@ pub async fn check_compose_update(paths: &EnginePaths) -> Result<ComposeUpdateIn
     })
 }
 
+/// A release version that ends up in a download URL and a staging file name.
+/// Only the characters a release tag uses are allowed, so a hand-passed
+/// `../x` (MCP, a command argument) cannot reach outside the versions dir.
+fn check_release_version(version: &str) -> Result<()> {
+    let ok = version.len() <= 40
+        && version.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        && !version.contains("..");
+    if !ok {
+        bail!("'{version}' is not a valid release version");
+    }
+    Ok(())
+}
+
+/// Removes a staged download when the install ends without moving it into
+/// place (a failed checksum, a binary that will not run, a cancelled
+/// future). After a successful rename the path no longer exists.
+struct StagingFile(PathBuf);
+
+impl Drop for StagingFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 /// Download a newer compose plugin and drop it in front of Docker.
 ///
 /// No daemon stop: the plugin is a file we load per-invocation, so replacing
@@ -3417,6 +3451,7 @@ where
     if version.is_empty() {
         bail!("no compose version given");
     }
+    check_release_version(&version)?;
     // The plugin lives inside the engine tree (`current/docker-config/...`).
     // Installing it without an engine would materialize `current` as a real
     // directory, and the engine installer's atomic `current` symlink swap can
@@ -3435,6 +3470,7 @@ where
     if staging.exists() {
         fs::remove_file(&staging).ok();
     }
+    let _staged = StagingFile(staging.clone());
 
     let plan = step_plan(COMPOSE_UPDATE_STEPS);
     on_progress(InstallProgress::stage(
@@ -3464,11 +3500,6 @@ where
         ));
     })
     .await?;
-    // The downloaded file is created 0644; the self-check below executes it,
-    // so make it runnable *before* probing (this is what used to fail every
-    // compose update at "Verify binary").
-    set_executable(&staging).context("make staged compose executable")?;
-
     on_progress(InstallProgress::stage(
         "compose",
         &version,
@@ -3485,6 +3516,10 @@ where
         anyhow::anyhow!("no {file_name} entry in compose {version} checksums.txt")
     })?;
     verify(&staging, &expected).context("verifying compose")?;
+    // The download is created 0644 and the self-check below executes it. It
+    // only becomes runnable once the checksum matched, so a file that failed
+    // verification is never an executable (and is removed by `_staged`).
+    set_executable(&staging).context("make staged compose executable")?;
 
     on_progress(InstallProgress::stage(
         "compose",
@@ -3601,6 +3636,7 @@ where
     if version.is_empty() {
         bail!("no buildx version given");
     }
+    check_release_version(&version)?;
     // Same rule as compose: the plugin dir sits inside the engine tree.
     if !paths.bin_dir().is_dir() {
         bail!("no bundled engine installed yet — install the engine first");
@@ -3611,6 +3647,7 @@ where
     if staging.exists() {
         fs::remove_file(&staging).ok();
     }
+    let _staged = StagingFile(staging.clone());
     let asset = buildx_asset(&version);
     let plan = step_plan(BUILDX_UPDATE_STEPS);
 
@@ -3634,7 +3671,6 @@ where
         ));
     })
     .await?;
-    set_executable(&staging).context("make staged buildx executable")?;
 
     on_progress(InstallProgress::stage("buildx", &version, &plan, 1, Some(0.55)));
     let sums = http_get(&format!("{BUILDX_BASE}/v{version}/checksums.txt"))
@@ -3644,10 +3680,10 @@ where
         .context("read buildx checksums.txt")?;
     let expected = parse_checksums(&sums, &asset)
         .ok_or_else(|| anyhow::anyhow!("no {asset} entry in buildx {version} checksums.txt"))?;
-    if let Err(e) = verify(&staging, &expected) {
-        fs::remove_file(&staging).ok();
-        return Err(e.context("verifying buildx"));
-    }
+    verify(&staging, &expected).context("verifying buildx")?;
+    // Runnable only after the checksum matched; `_staged` removes the file on
+    // any early exit.
+    set_executable(&staging).context("make staged buildx executable")?;
 
     on_progress(InstallProgress::stage("buildx", &version, &plan, 2, Some(0.7)));
     let reported = buildx_plugin_version(&staging).ok_or_else(|| {
@@ -3735,6 +3771,7 @@ where
     if version.is_empty() {
         bail!("no Trivy version given");
     }
+    check_release_version(&version)?;
     let dest = trivy_bin(paths);
     let tools = dest.parent().map(Path::to_path_buf).unwrap_or_default();
     fs::create_dir_all(&tools)?;
@@ -3865,6 +3902,7 @@ where
     if version.is_empty() {
         bail!("no CLI version given");
     }
+    check_release_version(&version)?;
     let bin_dir = paths.bin_dir();
     if !bin_dir.is_dir() {
         bail!("no bundled engine installed yet — install the engine first");
@@ -3971,6 +4009,29 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn release_versions_cannot_escape_the_versions_dir() {
+        for ok in ["2.29.1", "0.17.0", "1.0.0-rc.1", "0.45.0+build_3"] {
+            assert!(check_release_version(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "../x", "1/../2", "v1", "1.0 0", "1;rm", "1..2", &"1".repeat(41)] {
+            assert!(check_release_version(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_staged_download_is_removed_when_the_install_gives_up() {
+        let dir = std::env::temp_dir().join(format!("hsx2dock-staging-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(".x.staging");
+        fs::write(&file, b"half").unwrap();
+        drop(StagingFile(file.clone()));
+        assert!(!file.exists());
+        // Already moved into place: dropping the guard is a no-op.
+        drop(StagingFile(file));
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn only_systemd_run_errors_fall_back_from_the_scope() {
         assert!(scope_error_in_log(

@@ -291,6 +291,9 @@ fn preserve_owned_fields(incoming: &mut AppConfig, live: &AppConfig) {
     incoming.gateway_http_port = live.gateway_http_port;
     incoming.gateway_https_port = live.gateway_https_port;
     incoming.mcp_read_only = live.mcp_read_only; // mcp_set_read_only
+    // Written by `apply_cli_bridge` on take-over; a settings page that loaded
+    // the config earlier must not put an old value back.
+    incoming.cli_bridge_prev_context = live.cli_bridge_prev_context.clone();
 }
 
 /// Reads the configured engine caps and, when our engine is running, pushes
@@ -362,6 +365,13 @@ pub async fn toggle_cli_bridge(
 /// Runs reconcile using the current daemon state so enabling the bridge when
 /// the engine comes up auto-links without needing the user to toggle it again.
 pub async fn apply_cli_bridge(state: &AppState) -> Option<bool> {
+    // The monitor loop, engine start/restart and endpoint changes can all
+    // land here at once (it happens on every launch). Unserialised, two of
+    // them both saw "no context yet" and both ran `docker context create`;
+    // the loser failed with "already exists" and the other's symlink and
+    // default-context writes interleaved with it.
+    static APPLY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _serial = APPLY_LOCK.lock().await;
     let engine_socket = state.engine.paths().socket.clone();
     let is_live = state.daemon_state() == DaemonState::Running;
     // Copy what reconcile needs and release the config lock first: reconcile
@@ -377,13 +387,39 @@ pub async fn apply_cli_bridge(state: &AppState) -> Option<bool> {
     };
     let socket = engine_socket.clone();
     let job = tokio::task::spawn_blocking(move || {
-        let _ = reconcile(&socket, enabled, set_default, is_live, &prev_context);
+        reconcile(&socket, enabled, set_default, is_live, &prev_context)
     });
-    if tokio::time::timeout(std::time::Duration::from_secs(10), job)
-        .await
-        .is_err()
-    {
-        tracing::warn!("applying the CLI bridge timed out");
+    match tokio::time::timeout(std::time::Duration::from_secs(10), job).await {
+        Err(_) => tracing::warn!("applying the CLI bridge timed out"),
+        Ok(Err(e)) => tracing::warn!("applying the CLI bridge failed: {e}"),
+        Ok(Ok(Err(e))) => tracing::warn!("applying the CLI bridge failed: {e:#}"),
+        Ok(Ok(Ok(applied))) => {
+            // The context the user was on is remembered on the first take-over
+            // so tearing the bridge down puts it back (and forgotten once it
+            // has been). It used to be dropped here, so a teardown always fell
+            // back to "default".
+            let next_prev = if let Some(saved) = applied.prev_context_saved {
+                Some(saved)
+            } else if applied.torn_down {
+                Some(String::new())
+            } else {
+                None
+            };
+            if let Some(value) = next_prev {
+                let changed = state.config.read().await.cli_bridge_prev_context != value;
+                if changed {
+                    if let Err(e) = state
+                        .update_config(move |c| {
+                            c.cli_bridge_prev_context = value;
+                            Ok(())
+                        })
+                        .await
+                    {
+                        tracing::warn!("could not remember the previous docker context: {e}");
+                    }
+                }
+            }
+        }
     }
     xdg_symlink_state(&engine_socket)
 }

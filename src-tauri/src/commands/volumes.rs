@@ -127,12 +127,17 @@ pub async fn create_volume(
     state: State<'_, Arc<AppState>>,
     name: String,
     driver: String,
-    driver_opts: HashMap<String, String>,
-    labels: HashMap<String, String>,
+    driver_opts: Option<HashMap<String, String>>,
+    labels: Option<HashMap<String, String>>,
 ) -> Result<(), String> {
     let client = state.get_client().await?;
     client
-        .create_volume(&name, &driver, driver_opts, labels)
+        .create_volume(
+            &name,
+            &driver,
+            driver_opts.unwrap_or_default(),
+            labels.unwrap_or_default(),
+        )
         .await
         .map_err(|e| e.to_string())
 }

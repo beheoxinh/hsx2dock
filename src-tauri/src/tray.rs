@@ -67,7 +67,6 @@ enum Signal {
 struct TrayParts {
     tray: Option<TrayIcon<Wry>>,
     menu: Menu<Wry>,
-    title_row: MenuItem<Wry>,
     stats_row: MenuItem<Wry>,
     toggle: MenuItem<Wry>,
     restart: MenuItem<Wry>,
@@ -141,7 +140,6 @@ struct MonitorCtx {
 /// The freshly built menu plus the handles `refresh` mutates in place.
 struct MenuParts {
     menu: Menu<Wry>,
-    title_row: MenuItem<Wry>,
     stats_row: MenuItem<Wry>,
     toggle: MenuItem<Wry>,
     restart: MenuItem<Wry>,
@@ -221,13 +219,6 @@ fn populate_menu(
         }
     }
 
-    let title_row = MenuItem::with_id(
-        app,
-        "app-title",
-        format!("Hsx2Dock {}", env!("CARGO_PKG_VERSION")),
-        false,
-        None::<&str>,
-    )?;
     let stats_row = MenuItem::with_id(
         app,
         "tray-status",
@@ -267,7 +258,6 @@ fn populate_menu(
     )?;
     let quit = MenuItem::with_id(app, ID_QUIT, "Quit", true, None::<&str>)?;
 
-    menu.append(&title_row)?;
     menu.append(&stats_row)?;
 
     let mut group_items: Vec<(String, Submenu<Wry>)> = Vec::new();
@@ -410,7 +400,6 @@ fn populate_menu(
 
     Ok(MenuParts {
         menu: menu.clone(),
-        title_row,
         stats_row,
         toggle,
         restart,
@@ -478,7 +467,6 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
         parts: Mutex::new(TrayParts {
             tray: Some(tray),
             menu: built.menu,
-            title_row: built.title_row,
             stats_row: built.stats_row,
             toggle: built.toggle,
             restart: built.restart,
@@ -1017,7 +1005,6 @@ fn apply_tray_update(app: &AppHandle, daemon: &DaemonState, stats: Option<&TrayS
     if guard.menu_sig != sig {
         let menu = guard.menu.clone();
         if let Ok(built) = populate_menu(&menu, app, daemon, stats) {
-            guard.title_row = built.title_row;
             guard.stats_row = built.stats_row;
             guard.toggle = built.toggle;
             guard.restart = built.restart;
@@ -1415,10 +1402,11 @@ fn state_icon(rgb: [u8; 3]) -> Image<'static> {
     img
 }
 
-/// The docker-whale glyph, rasterized once from `icons/tray/folder-docker-symbolic.svg`
-/// (the system theme's symbolic icon) as a white 64x64 mask. Only its alpha is used;
-/// the colour comes from the daemon state.
-const GLYPH_PNG: &[u8] = include_bytes!("../icons/tray/docker-glyph.png");
+/// The VirtualBox-style hexagon glyph, rasterized once from
+/// `icons/tray/folder-vbox-symbolic.svg` (the system theme's symbolic icon) as a
+/// white 64x64 mask. It already fills its square, so it is shown as large as the
+/// panel slot allows. Only its alpha is used; the colour comes from the daemon state.
+const GLYPH_PNG: &[u8] = include_bytes!("../icons/tray/tray-glyph.png");
 
 /// A 64x64 symbolic tray icon: the glyph mask tinted with `rgb`. Flat and
 /// monochrome on purpose, like every other symbolic icon in the panel.
@@ -1482,9 +1470,9 @@ mod tests {
         let img = badge_icon(rgb).expect("glyph icon must render");
         assert_eq!((img.width(), img.height()), (64, 64));
         let visible: Vec<&[u8]> = img.rgba().chunks(4).filter(|p| p[3] > 200).collect();
-        // A whale silhouette fills roughly a third of the square, not a full badge.
+        // The hexagon fills most of the square but not all of it, not a full badge.
         assert!(visible.len() > 600, "glyph must be visible, got {}", visible.len());
-        assert!(visible.len() < 2200, "glyph must not be a filled badge, got {}", visible.len());
+        assert!(visible.len() < 3200, "glyph must not be a filled badge, got {}", visible.len());
         assert!(visible.iter().all(|p| p[..3] == rgb), "every pixel carries the state colour");
         let rgba = img.rgba();
         assert_eq!(rgba[3], 0, "corner stays transparent");

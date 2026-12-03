@@ -536,6 +536,13 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
       setLogLines([{ action: "delete", name, line: `Deleting cluster ${name}…` }]);
       await api.deleteKindCluster(name);
       setLogLines((prev) => prev.filter((l) => l.name !== name));
+      // A new cluster with the same name must not inherit these.
+      const without = <T,>(m: Record<string, T>): Record<string, T> => {
+        const { [name]: _gone, ...rest } = m;
+        return rest;
+      };
+      setAlertsByCluster(without);
+      setPrefsByName(without);
       toast.success("Cluster deleted", `kind cluster '${name}' removed.`);
       await loadAll();
     } catch (err) {

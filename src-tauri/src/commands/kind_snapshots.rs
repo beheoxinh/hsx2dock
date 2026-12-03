@@ -338,6 +338,12 @@ fn load_meta(cluster: &str, id: &str) -> Result<(PathBuf, SnapshotMeta), String>
     let dir = snapshot_dir(cluster, id)?;
     let text = std::fs::read_to_string(dir.join("meta.json")).map_err(|_| format!("snapshot {cluster}/{id} not found"))?;
     let meta: SnapshotMeta = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    // meta.cluster reaches a shell script when cloning; it must be the
+    // cluster whose directory this file was read from, and a valid name.
+    check_cluster_name(&meta.cluster)?;
+    if meta.cluster != cluster {
+        return Err(format!("snapshot {cluster}/{id} belongs to another cluster"));
+    }
     Ok((dir, meta))
 }
 
@@ -347,6 +353,13 @@ fn busy() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     B.get_or_init(Default::default)
 }
 struct Busy(String);
+
+/// Claims the snapshot/restore/clone lock of a cluster name. Create, delete
+/// and node changes take it too, so they cannot run in the middle of one.
+pub(crate) fn claim_busy(cluster: &str) -> Result<impl Drop, String> {
+    Busy::claim(cluster)
+}
+
 impl Busy {
     fn claim(key: &str) -> Result<Self, String> {
         let mut b = busy().lock().unwrap_or_else(|e| e.into_inner());
@@ -398,9 +411,18 @@ pub(crate) async fn create_cluster_snapshot_core(
         super::kind::set_cluster_power(app, state, cluster, false).await?;
     }
     let id = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let dir = snapshot_dir(cluster, &id)?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dir = match snapshot_dir(cluster, &id) {
+        Ok(d) => d,
+        Err(e) => {
+            if was_running {
+                let _ = super::kind::set_cluster_power(app, state, cluster, true).await;
+            }
+            return Err(e);
+        }
+    };
     let result = async {
+        // Inside the block: a failure here must still start the cluster again.
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let mut metas = Vec::new();
         let mut node_image = String::new();
         for n in &nodes {
@@ -451,8 +473,12 @@ pub(crate) async fn create_cluster_snapshot_core(
             node_image,
             nodes: metas,
         };
-        std::fs::write(dir.join("meta.json"), serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())
+        // Written then renamed: a cut-off meta.json would hide a complete
+        // snapshot (its images and tars) from the list.
+        let tmp = dir.join("meta.json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, dir.join("meta.json")).map_err(|e| e.to_string())
     }
     .await;
     if let Err(e) = &result {
@@ -464,7 +490,9 @@ pub(crate) async fn create_cluster_snapshot_core(
     }
     if was_running {
         progress(app, cluster, "Starting the cluster again…", false, None);
-        super::kind::set_cluster_power(app, state, cluster, true).await?;
+        super::kind::set_cluster_power(app, state, cluster, true)
+            .await
+            .map_err(|e| format!("Snapshot {id} was saved, but the cluster did not start again: {e}"))?;
     }
     Ok(id)
 }
@@ -569,6 +597,18 @@ pub(crate) async fn restore_cluster_snapshot_core(
         let tar = dir.join(format!("{}.tar", node_suffix(&meta.cluster, &n.name)?));
         if !tar.is_file() {
             return Err(format!("snapshot is incomplete: {} is missing", tar.display()));
+        }
+        // An empty tar is a cut-off archive, not a cluster with an empty /var.
+        if std::fs::metadata(&tar).map(|m| m.len() == 0).unwrap_or(true) {
+            return Err(format!("snapshot is damaged: {} is empty", tar.display()));
+        }
+        // The node is created from this image after the current ones are
+        // gone; find out it is missing while the cluster is still intact.
+        if docker.inspect_image(&n.image).await.is_err() {
+            return Err(format!(
+                "snapshot is incomplete: image {} of {} no longer exists",
+                n.image, n.name
+            ));
         }
     }
     if !cloning {

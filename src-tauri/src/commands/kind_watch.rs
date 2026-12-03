@@ -632,6 +632,7 @@ pub(crate) fn forget_cluster(cluster: &str) {
     // A deleted cluster must not keep its API-failure streak (the next cluster
     // with this name would start one failure from the alert threshold).
     w.api_failures.remove(cluster);
+    w.restarts.remove(cluster);
 }
 
 #[cfg(test)]

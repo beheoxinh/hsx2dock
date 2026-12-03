@@ -537,8 +537,13 @@ pub async fn volume_restore(
     if !running.is_empty() {
         return Err(format!("stop the containers using {volume} first: {}", running.join(", ")));
     }
+    // The archive is read through once before anything is deleted: a file
+    // that is cut short or is not a gzip tar must fail while the volume is
+    // still intact, not after it has been emptied.
     let script = format!(
-        "find /data -mindepth 1 -maxdepth 1 -exec rm -rf {{}} + && tar xzf '/backup/{name}' -C /data"
+        "tar tzf '/backup/{name}' >/dev/null && \
+         find /data -mindepth 1 -maxdepth 1 -exec rm -rf {{}} + && \
+         tar xzf '/backup/{name}' -C /data"
     );
     let args: Vec<String> = vec![
         "run".into(),

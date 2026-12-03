@@ -544,18 +544,26 @@ impl CaddySupervisor {
     pub async fn stop(&self) -> Result<()> {
         let _op = self.ops.lock().await;
         let mut guard = self.child.lock().await;
-        if let Some(mut child) = guard.take() {
-            let _ = child.kill().await;
+        let child = guard.take();
+        // Ask Caddy to stop itself first (it closes listeners and finishes
+        // in-flight requests), and only kill it when that does not work. The
+        // request goes out for our own child, or for a Caddy adopted after a
+        // crash that carries our gateway config, never for someone else's
+        // Caddy that happens to own :2019.
+        if child.is_some() || is_gateway_live().await {
+            if let Ok(client) = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(3))
+                .build()
+            {
+                let _ = client.post("http://127.0.0.1:2019/stop").send().await;
+            }
         }
-
-        // Try graceful stop via admin API
-        if let Ok(client) = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(3))
-            .build()
-        {
-            let _ = client.post("http://127.0.0.1:2019/stop").send().await;
+        if let Some(mut child) = child {
+            let exited = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
+            if exited.is_err() {
+                let _ = child.kill().await;
+            }
         }
-
         Ok(())
     }
 

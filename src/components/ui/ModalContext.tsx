@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useMemo, useRef, useState, ReactNode } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, ReactNode } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { AlertTriangle, Info, HelpCircle, CheckCircle2, X } from "lucide-react";
 import { Button } from "./Button";
@@ -114,6 +114,54 @@ export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     }
   };
 
+  // Keyboard and focus: Escape dismisses, Tab stays inside the dialog, and
+  // focus goes back to what had it before the dialog opened. `handleClose`
+  // changes every render, so the listener reads it through a ref.
+  const closeRef = useRef(handleClose);
+  closeRef.current = handleClose;
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const isOpen = Boolean(modalState?.isOpen);
+  useEffect(() => {
+    if (!isOpen) return;
+    const previous = document.activeElement as HTMLElement | null;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        const o = modalState?.options;
+        closeRef.current(o?.type === "prompt" || o?.choices ? null : false);
+        return;
+      }
+      if (e.key !== "Tab" || !dialogRef.current) return;
+      const focusable = Array.from(
+        dialogRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
+        )
+      );
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (!dialogRef.current.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      } else if (e.shiftKey && active === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      previous?.focus?.();
+    };
+    // Re-bound per dialog, not per render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, modalState?.resolve]);
+
   // Stable value: every `useModal()` consumer used to re-render with the
   // provider, and callbacks depending on `modal` were rebuilt each time.
   const value = useMemo(
@@ -164,6 +212,10 @@ export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) =
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95, y: 10 }}
               transition={{ duration: 0.15, ease: "easeOut" }}
+              ref={dialogRef}
+              role="dialog"
+              aria-modal="true"
+              aria-label={currentOptions?.title}
               className="relative w-full max-w-md bg-zinc-900 border border-zinc-800 rounded-2xl shadow-2xl overflow-hidden z-10 flex flex-col"
             >
               {/* Header */}

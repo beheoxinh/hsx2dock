@@ -267,9 +267,13 @@ export function primeDashboardStore(force = false): Promise<void> {
  */
 export function refreshDashboardClusters(): Promise<void> {
   if (clustersInflight) return clustersInflight;
+  const startedEpoch = epoch;
   const run = api
     .listKindClusters()
     .then((clusters) => {
+      // The engine stopped while this was in flight: its answer is stale and
+      // must not bring the old clusters back after the reset.
+      if (startedEpoch !== epoch) return;
       const changed = changedDashboardFields(snapshot, { clusters });
       if (Object.keys(changed).length === 0) return;
       commit({ ...changed, ready: true });

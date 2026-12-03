@@ -617,7 +617,10 @@ async fn write_atomic(path: &std::path::Path, bytes: Vec<u8>) -> anyhow::Result<
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let tmp = path.with_extension("toml.tmp");
+        // The in-process SAVE_LOCK does not cover the separate hsx2dock-mcp
+        // process, so the name is per process: two writers never share a temp
+        // file and rename each other's half-written one into place.
+        let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -627,7 +630,10 @@ async fn write_atomic(path: &std::path::Path, bytes: Vec<u8>) -> anyhow::Result<
         f.write_all(&bytes)?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, &path)?;
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         // An existing file keeps its old mode through `mode()`; tighten it.
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));

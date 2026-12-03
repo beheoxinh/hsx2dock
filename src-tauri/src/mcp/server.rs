@@ -112,6 +112,48 @@ fn done_unit(result: Result<(), String>) -> CallToolResult {
     }
 }
 
+/// Config fields `engine_set_config` refuses. Each has its own command or is
+/// part of the access policy itself: an agent must not widen its own rights
+/// (`mcp_*`), repoint the engine (`data_root`, endpoints), read or replace
+/// registry credentials, or rewrite state owned by other tools.
+const AGENT_LOCKED_CONFIG_KEYS: &[&str] = &[
+    "schema_version",
+    "data_root",
+    "endpoints",
+    "active_endpoint",
+    "registries",
+    "default_registry",
+    "container_groups",
+    "compose_projects",
+    "kind_cluster_prefs",
+    "gateway_routes",
+    "gateway_enabled",
+    "gateway_auto_start",
+    "gateway_auto_clear_orphans",
+    "gateway_http_port",
+    "gateway_https_port",
+    "mcp_enabled",
+    "mcp_port",
+    "mcp_read_only",
+    "cli_bridge_prev_context",
+];
+
+/// Most text one tool result may carry back into the model's context.
+const MAX_TOOL_TEXT: usize = 128 * 1024;
+
+/// Keeps the last `max` bytes of `text` (cut on a char boundary) behind a note
+/// saying how much was dropped. Logs and command output matter at the end.
+fn truncate_tail(text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut start = text.len() - max;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("[… {} earlier bytes truncated]\n{}", start, &text[start..])
+}
+
 /// Extracts the object a tool takes as one argument (a `RunConfig`,
 /// `BuildOptions`, `ResourceLimits`, …) and deserializes it.
 fn object_arg<T: serde::de::DeserializeOwned>(args: &Args, key: &str) -> Result<T, String> {
@@ -214,6 +256,63 @@ fn agent_build_paths_allowed(req: &BuildOptions) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// [`agent_path_allowed`] for everything a saved build project points at on
+/// the host: the context, the Dockerfile, `file` secrets and the compose
+/// file it patches. A project saved by an agent is built later by another
+/// call, so the check has to run on both the save and the start.
+fn agent_project_paths_allowed(p: &crate::commands::builder::BuildProject) -> Result<(), String> {
+    let context = p.context_dir.trim();
+    if !context.is_empty() && p.kind != "bake" {
+        agent_path_allowed(std::path::Path::new(context))?;
+        if !p.dockerfile.trim().is_empty() {
+            let df = std::path::Path::new(p.dockerfile.trim());
+            let full = if df.is_absolute() {
+                df.to_path_buf()
+            } else {
+                std::path::Path::new(context).join(df)
+            };
+            if full.exists() {
+                agent_path_allowed(&full)?;
+            }
+        }
+    } else if !context.is_empty() && std::path::Path::new(context).exists() {
+        agent_path_allowed(std::path::Path::new(context))?;
+    }
+    for secret in p.secrets.iter().filter(|s| s.source == "file") {
+        agent_path_allowed(std::path::Path::new(secret.value.trim()))?;
+    }
+    if !p.compose_file.trim().is_empty() {
+        agent_path_allowed(std::path::Path::new(p.compose_file.trim()))?;
+    }
+    Ok(())
+}
+
+/// Tools that take a host path in one of these arguments. The path is checked
+/// with [`agent_path_allowed`] before the tool runs, so a read-only tool such
+/// as `compose_read_file` cannot be used to pull `~/.ssh` into the model's
+/// context.
+const AGENT_PATH_ARGS: &[(&str, &[&str])] = &[
+    ("compose_up", &["file_path", "env_file"]),
+    ("compose_down", &["file_path"]),
+    ("compose_logs", &["file_path"]),
+    ("compose_service_action", &["file_path"]),
+    ("compose_config", &["file_path", "env_file"]),
+    ("compose_read_file", &["file_path"]),
+    ("compose_save_file", &["file_path"]),
+    ("compose_env_get", &["file_path"]),
+    ("compose_env_set", &["file_path"]),
+    ("compose_scan", &["dir"]),
+];
+
+/// The first argument of `tool` that names a path an agent may not touch.
+fn agent_path_args_refusal(tool: &str, args: &Args) -> Option<String> {
+    let keys = AGENT_PATH_ARGS.iter().find(|(t, _)| *t == tool)?.1;
+    keys.iter().find_map(|key| {
+        let path = args.opt_str(key).ok().flatten()?;
+        agent_path_allowed(std::path::Path::new(&path)).err()
+    })
 }
 
 impl ServerHandler for McpServer {
@@ -363,6 +462,9 @@ impl McpServer {
     /// contract it is: one arm per catalogue entry, in catalogue order.
     async fn call(&self, spec: &ToolSpec, args: &Args) -> CallToolResult {
         let state = &self.state;
+        if let Some(reason) = agent_path_args_refusal(spec.name, args) {
+            return fail(reason);
+        }
         match spec.name {
             // ------------------------------------------------ engine
             "engine_get_status" => ok(json!({ "state": state.daemon_state() })),
@@ -382,9 +484,10 @@ impl McpServer {
                 ok(json!(self.repair(ids)))
             }
             "engine_get_config" => ok(json!(self.app_config().await)),
-            "engine_set_config" => match object_arg::<AppConfig>(args, "config") {
-                Ok(config) => done_unit(self.save_config(config).await),
-                Err(e) => fail(e),
+            // Only the keys passed change; the rest keep their current value.
+            "engine_set_config" => match args.req_object("config") {
+                Ok(patch) => done_unit(self.patch_config(patch).await),
+                Err(e) => fail(e.to_string()),
             },
             "engine_get_cli_bridge_status" => ok(json!(self.cli_bridge_status().await)),
             "engine_set_cli_bridge" => match args.req_bool("enabled") {
@@ -671,6 +774,9 @@ impl McpServer {
                 done(r)
             }
             "builder_save_project" => match object_arg::<crate::commands::builder::BuildProject>(args, "project") {
+                Ok(p) if agent_project_paths_allowed(&p).is_err() => {
+                    fail(agent_project_paths_allowed(&p).unwrap_err())
+                }
                 Ok(p) => {
                     let r = tokio::task::spawn_blocking(move || crate::commands::builder::save_project_core(p))
                         .await
@@ -689,6 +795,9 @@ impl McpServer {
             "builder_start" => match args.req_str("project") {
                 Ok(key) => match crate::commands::builder::find_project(&key) {
                     None => fail(format!("No build project '{key}'")),
+                    Some(p) if agent_project_paths_allowed(&p).is_err() => {
+                        fail(agent_project_paths_allowed(&p).unwrap_err())
+                    }
                     Some(p) => {
                         let no_cache = args.opt_value("no_cache").and_then(|v| v.as_bool());
                         let pull = args.opt_value("pull").and_then(|v| v.as_bool());
@@ -763,6 +872,9 @@ impl McpServer {
             }
             "builder_context_size" => match args.req_str("project") {
                 Ok(k) => match crate::commands::builder::find_project(&k) {
+                    Some(p) if agent_project_paths_allowed(&p).is_err() => {
+                        fail(agent_project_paths_allowed(&p).unwrap_err())
+                    }
                     Some(p) => done(crate::commands::builder::builder_context_size(p.context_dir, p.dockerfile).await),
                     None => fail(format!("No build project '{k}'")),
                 },
@@ -1683,17 +1795,22 @@ impl McpServer {
     /// The MCP settings are the one exception: they are kept as they are. An
     /// agent must not be able to switch off read-only mode, move the listener
     /// or turn it off under its own feet — those stay the user's call in the app.
-    async fn save_config(&self, mut config: AppConfig) -> Result<(), String> {
-        // The stdio server's memory may predate a change made in the app; the
-        // save path copies these fields from memory, so refresh them first.
-        self.sync_mcp_settings_from_disk().await;
-        {
-            let current = self.state.config.read().await;
-            config.mcp_enabled = current.mcp_enabled;
-            config.mcp_port = current.mcp_port;
-            config.mcp_read_only = current.mcp_read_only;
+    /// Applies the keys of `patch` to the live config, under the config lock
+    /// (see `patch_app_config_core`). Fields that dedicated commands own, or
+    /// that decide what an agent may do, are refused, not silently dropped.
+    async fn patch_config(&self, patch: Value) -> Result<(), String> {
+        let Value::Object(map) = patch else {
+            return Err("argument 'config' must be an object".into());
+        };
+        if let Some(key) = AGENT_LOCKED_CONFIG_KEYS.iter().find(|k| map.contains_key(**k)) {
+            return Err(format!(
+                "'{key}' is managed by the app and cannot be changed through engine_set_config"
+            ));
         }
-        crate::commands::system::save_app_config_core(&self.state, config).await
+        // The stdio server is its own process; pick up what the user changed
+        // in the app before merging into its copy.
+        self.sync_mcp_settings_from_disk().await;
+        crate::commands::system::patch_app_config_core(&self.state, map).await
     }
 
     /// The user's MCP settings as saved on disk, copied into this process's
@@ -1777,6 +1894,7 @@ impl McpServer {
         client
             .container_logs(id, &tail.to_string(), false)
             .await
+            .map(|logs| truncate_tail(logs, MAX_TOOL_TEXT))
             .map_err(|e| e.to_string())
     }
 
@@ -1846,7 +1964,7 @@ impl McpServer {
             Err(e) => return fail(e),
         };
         match client.exec_capture(id, cmd).await {
-            Ok(out) => ok(json!({ "output": out })),
+            Ok(out) => ok(json!({ "output": truncate_tail(out, MAX_TOOL_TEXT) })),
             Err(e) => fail(format!("{e:#}")),
         }
     }
@@ -2126,6 +2244,46 @@ impl McpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncate_tail_keeps_the_end_and_says_what_was_dropped() {
+        let short = truncate_tail("abc".into(), 10);
+        assert_eq!(short, "abc");
+        let cut = truncate_tail("0123456789".into(), 4);
+        assert!(cut.ends_with("6789"), "{cut}");
+        assert!(cut.contains("6 earlier bytes truncated"), "{cut}");
+        // Never splits a multi-byte char: 'é' is two bytes.
+        let utf8 = truncate_tail("ééééé".into(), 3);
+        assert!(utf8.ends_with('é'), "{utf8}");
+    }
+
+    fn args_of(v: serde_json::Value) -> Args {
+        Args::new(v.as_object().cloned())
+    }
+
+    /// Compose tools take a host path; one that points into credentials must
+    /// be refused before the tool runs, even when the tool is read-only.
+    #[test]
+    fn path_arguments_of_compose_tools_are_guarded() {
+        let Some(home) = dirs::home_dir() else { return };
+        let ssh = home.join(".ssh");
+        if !ssh.exists() {
+            return;
+        }
+        let a = args_of(json!({ "file_path": ssh.to_string_lossy() }));
+        assert!(agent_path_args_refusal("compose_read_file", &a).is_some());
+        assert!(agent_path_args_refusal("compose_env_get", &a).is_some());
+        // A tool without a path argument is untouched.
+        assert!(agent_path_args_refusal("container_list", &a).is_none());
+    }
+
+    #[test]
+    fn the_config_patch_refuses_fields_the_agent_must_not_touch() {
+        for key in ["mcp_read_only", "registries", "data_root", "endpoints"] {
+            assert!(AGENT_LOCKED_CONFIG_KEYS.contains(&key), "{key} must stay locked");
+        }
+        assert!(!AGENT_LOCKED_CONFIG_KEYS.contains(&"kind_default_nodes"));
+    }
 
     /// A resource whose backing daemon is down must still resolve. Reporting
     /// "no resource at this URI" instead would read as a bad address to an

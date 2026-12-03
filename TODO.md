@@ -385,6 +385,24 @@ Quyết định của user:
   - Project lưu trước B2 thiếu field mới: form tự điền mặc định (`withProjectDefaults`).
   - Panel Emulation không còn coi `DOSWin` (wine) là emulator QEMU.
 
+## Rà soát ổn định, logic và bảo mật (2026-12-03, chưa commit)
+
+Đã sửa (Rust 416 test pass, clippy và tsc sạch):
+- **MCP (agent không tin cậy):** mọi tham số đường dẫn của tool đều qua `agent_path_args_refusal` (chặn `~/.ssh`, thư mục hệ thống…); `builder_save_project/start/context_size` kiểm tra path của project; `engine_set_config` đi qua `patch_config` (merge dưới khoá config, từ chối key lạ và key app quản lý như `registries`); output `container_logs`/`exec` bị cắt đuôi ở `MAX_TOOL_TEXT`. Đã smoke-test live qua stdio.
+- **Kind:** `ClusterBusy` và snapshot `Busy` được giữ cùng lúc khi tạo/xoá cluster và thêm/xoá node; xoá cluster chỉ bỏ qua lỗi 404 và dọn addon state, prefs, kubeconfig, restart counter; auto-start khôi phục lại port-forward; snapshot kiểm tra tên cluster trong `meta.json`, ghi `meta.json` atomic, restore kiểm tra tar rỗng và image trước khi xoá.
+- **Builder:** `write_json`/`save_state` trả lỗi thay vì nuốt; chặn build song song cùng project; trivy giới hạn report 64 MiB; file scan có hậu tố hash.
+- **Ghi file:** temp riêng theo pid, 0600 khi tạo, fsync, dọn tmp khi rename lỗi (`config.rs`, `kind_access.rs`, `k8s_tools.rs`, `cli_bridge.rs`); cài compose/buildx đặt quyền thực thi trước khi rename và dọn staging.
+- **Engine/Caddy:** `kill_stale` gửi đúng một SIGTERM cho dockerd (grace 45 giây); Caddy `stop()` gọi `/stop` rồi mới kill, có timeout.
+- **CLI bridge:** bug thật: `docker` trên PATH là shim tự export `DOCKER_CONFIG` của engine, nên `docker context create/use/rm` ghi vào config của engine còn app đọc `~/.docker`; bridge không bao giờ áp dụng được và lỗi bị nuốt im lặng. Giờ context và `currentContext` được ghi thẳng vào file (không cần binary `docker`), có test. `apply_cli_bridge` lưu/xoá `cli_bridge_prev_context`, ghi log lỗi và được tuần tự hoá bằng mutex.
+- **Frontend:** modal có Escape, focus trap, khôi phục focus, `role=dialog`; `refreshDashboardClusters` bỏ kết quả cũ; xoá cluster dọn alerts/prefs trong state trang; `create_volume` nhận `driver_opts`/`labels` tuỳ chọn.
+- **Compose:** restore volume kiểm tra tar trước khi xoá dữ liệu.
+
+Còn lại (ưu tiên trung bình/thấp, chưa làm):
+1. Dashboard: memo hoá re-render; `ClusterMonitor` vẫn poll khi cluster dừng; thứ tự response trong `containerStore`; gom focus-trap dialog thành hook dùng chung.
+2. Timer vẫn chạy khi cửa sổ ẩn ở vài trang; `StepTracker` chưa giới hạn buffer.
+3. `run_streaming`/`output_with_timeout` chưa có deadline tổng; compose chưa huỷ job khi thoát app; sweeper gateway có race và giữ config lock khi I/O; `EngineManager` Drop và timeout lúc thoát; `list_kind_clusters` chưa có timeout.
+4. Chưa kiểm tra bằng mắt các thay đổi UI (modal focus trap, xoá cluster) vì webview không đọc được qua agent-desktop.
+
 ## Ghi chú khác
 - Node kind dừng với exit 137 khi tắt engine. Nên xem lại tín hiệu dừng (SIGRTMIN+3) và grace period.
 - Follow-up: container publish port ngẫu nhiên hoặc ephemeral không tới được từ host (giới hạn của pasta).

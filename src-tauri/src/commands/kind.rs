@@ -959,6 +959,9 @@ pub(crate) async fn create_kind_cluster_core(
     }
 
     let _busy = ClusterBusy::claim(&name)?;
+    // Snapshot, restore and clone of this name use their own lock; both must
+    // be free, or the cleanup of one operation wipes the other's state.
+    let _snapshot_busy = super::kind_snapshots::claim_busy(&name)?;
     // A failed create cleans up after itself below; that must never touch a
     // cluster that already existed under this name.
     // An engine hiccup here must abort: treating "could not count" as zero
@@ -1099,8 +1102,9 @@ pub(crate) async fn create_kind_cluster_core(
         // kind removes its nodes on a clean failure, but not when it was
         // killed on timeout, and never the node state dirs (image layers,
         // often gigabytes) or the config file written above.
-        let _ = delete_cluster_containers(state, &name).await;
-        cleanup_cluster_state(&name, &[]);
+        if delete_cluster_containers(state, &name).await.is_ok() {
+            cleanup_cluster_state(&name, &[]);
+        }
         let _ = std::fs::remove_file(&config_path);
     }
     invalidate_kind_clusters_cache().await;
@@ -1127,7 +1131,7 @@ async fn count_cluster_nodes(state: &AppState, name: &str) -> Result<usize, Stri
 /// Per-cluster single flight: a create and a delete (or two creates) of one
 /// name used to interleave, and the failure cleanup of one could wipe the
 /// state of the other.
-struct ClusterBusy(String);
+pub(crate) struct ClusterBusy(String);
 
 fn busy_clusters() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     static BUSY: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
@@ -1136,7 +1140,7 @@ fn busy_clusters() -> &'static std::sync::Mutex<std::collections::HashSet<String
 }
 
 impl ClusterBusy {
-    fn claim(name: &str) -> Result<Self, String> {
+    pub(crate) fn claim(name: &str) -> Result<Self, String> {
         let mut set = busy_clusters().lock().map_err(|_| "kind state lock poisoned".to_string())?;
         if !set.insert(name.to_string()) {
             return Err(format!("Another operation on cluster '{name}' is still running"));
@@ -1187,6 +1191,7 @@ pub(crate) async fn delete_kind_cluster_core(
     let name = name.trim().to_string();
     check_cluster_name(&name)?;
     let _busy = ClusterBusy::claim(&name)?;
+    let _snapshot_busy = super::kind_snapshots::claim_busy(&name)?;
     super::kind_portforward::stop_cluster_forwards(&name);
     super::kind_watch::forget_cluster(&name);
     super::k8s_tools::forget_cluster_kubeconfig(state, &name);
@@ -1205,6 +1210,7 @@ pub(crate) async fn delete_kind_cluster_core(
                 crate::tray::notify_kind_event(app, false, &name);
             }
             cleanup_cluster_state(&name, &mounted);
+            forget_cluster_leftovers(state, &name).await;
             invalidate_kind_clusters_cache().await;
         }
         return result;
@@ -1220,9 +1226,31 @@ pub(crate) async fn delete_kind_cluster_core(
             crate::tray::notify_kind_event(app, false, &name);
         }
         cleanup_cluster_state(&name, &mounted);
+        forget_cluster_leftovers(state, &name).await;
         invalidate_kind_clusters_cache().await;
     }
     result
+}
+
+/// What the app keeps about a cluster outside the engine: add-on states and
+/// the saved prefs (auto-start, node caps, tags). Without this a deleted
+/// cluster stays on the auto-start list and a new one with the same name
+/// inherits its settings.
+async fn forget_cluster_leftovers(state: &AppState, name: &str) {
+    super::kind_addons::forget_cluster(name);
+    let had_prefs = state.config.read().await.kind_cluster_prefs.contains_key(name);
+    if had_prefs {
+        let name = name.to_string();
+        if let Err(e) = state
+            .update_config(move |c| {
+                c.kind_cluster_prefs.remove(&name);
+                Ok(())
+            })
+            .await
+        {
+            tracing::warn!("could not drop saved prefs of deleted cluster: {e}");
+        }
+    }
 }
 
 /// Cluster names reach `kind` arguments and filesystem paths, so they are
@@ -1506,9 +1534,10 @@ pub(crate) async fn delete_cluster_containers(state: &AppState, name: &str) -> R
         .list_containers(Some(opts))
         .await
         .map_err(|e| e.to_string())?;
+    let mut failed = Vec::new();
     for c in containers {
         if let Some(id) = c.id {
-            let _ = client
+            let removed = client
                 .docker()
                 .remove_container(
                     &id,
@@ -1519,9 +1548,21 @@ pub(crate) async fn delete_cluster_containers(state: &AppState, name: &str) -> R
                     ),
                 )
                 .await;
+            match removed {
+                Ok(()) => {}
+                // Already gone (a concurrent delete, or kind removed it first).
+                Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => {}
+                Err(e) => failed.push(format!("{}: {e}", &id[..id.len().min(12)])),
+            }
         }
     }
-    Ok(())
+    // Callers delete the node state dirs next: doing that while a node
+    // container still bind-mounts them would corrupt its containerd.
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("could not remove node container(s): {}", failed.join("; ")))
+    }
 }
 
 /// Starts every node container of a cluster. kind has no native start/stop —
@@ -3950,7 +3991,10 @@ fn auto_start_names(cfg: &crate::config::AppConfig) -> Vec<String> {
 /// Auto-starts every cluster flagged `auto_start` when the engine comes up.
 /// Starts are sequential with a configurable pause so N clusters don't hit
 /// the host at once; caps are applied before each start.
-pub async fn auto_start_kind_clusters(app: AppHandle, state: &AppState) -> Result<u32, String> {
+pub async fn auto_start_kind_clusters(
+    app: AppHandle,
+    state: &Arc<AppState>,
+) -> Result<u32, String> {
     let (names, delay) = {
         let cfg = state.config.read().await;
         (auto_start_names(&cfg), cfg.kind_auto_start_delay)
@@ -3974,7 +4018,11 @@ pub async fn auto_start_kind_clusters(app: AppHandle, state: &AppState) -> Resul
             continue;
         }
         match set_cluster_power(Some(&app), state, name, true).await {
-            Ok(()) => started += 1,
+            Ok(()) => {
+                started += 1;
+                // Same as a manual Start: forwards saved for this cluster come back.
+                super::kind_portforward::restore_cluster_forwards(state.clone(), name.clone());
+            }
             Err(e) => tracing::warn!("auto-start cluster '{name}' failed: {e}"),
         }
     }
@@ -4031,7 +4079,7 @@ fn should_stop_restored(eligible: bool, started_at: i64, restored_since: i64) ->
 ///  * marked clusters are started staggered, as before.
 pub async fn reconcile_kind_auto_start(
     app: AppHandle,
-    state: &AppState,
+    state: &Arc<AppState>,
     restored_since: i64,
 ) -> Result<u32, String> {
     let _ = enforce_kind_restart_policy(state).await;

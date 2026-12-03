@@ -510,7 +510,13 @@ fn scans_dir() -> PathBuf {
 
 fn scan_file(image: &str) -> PathBuf {
     let safe: String = image.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
-    scans_dir().join(format!("{safe}.json"))
+    // `a/b:1` and `a_b:1` clean to the same text; the hash of the real name
+    // keeps their reports apart (FNV-1a, stable across runs unlike DefaultHasher).
+    let hash = image
+        .bytes()
+        .fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+    let safe: String = safe.chars().take(80).collect();
+    scans_dir().join(format!("{safe}-{hash:016x}.json"))
 }
 
 /// Images being scanned right now (one scan per image at a time).
@@ -605,17 +611,39 @@ pub(crate) async fn scan_core(
         tail
     });
     let mut stdout = child.stdout.take().expect("stdout piped");
+    // The JSON report of a big image can reach hundreds of MB; it is held in
+    // memory to parse, so it is capped rather than trusted to be small.
+    const MAX_REPORT_BYTES: usize = 64 * 1024 * 1024;
     let read = async {
         let mut buf = Vec::new();
-        tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut buf).await.map(|_| buf)
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let n = tokio::io::AsyncReadExt::read(&mut stdout, &mut chunk).await?;
+            if n == 0 {
+                return Ok(buf);
+            }
+            if buf.len() + n > MAX_REPORT_BYTES {
+                return Err(std::io::Error::other(
+                    "The scan report is larger than 64 MiB; scan with a severity filter",
+                ));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
     };
     let (out, status) = tokio::time::timeout(Duration::from_secs(1800), async {
-        let out = read.await;
+        let out: std::io::Result<Vec<u8>> = read.await;
+        if out.is_err() {
+            // Stop trivy, or it blocks on the full pipe and wait() never ends.
+            let _ = child.start_kill();
+        }
         (out, child.wait().await)
     })
     .await
     .map_err(|_| "The scan took longer than 30 minutes".to_string())?;
     let tail = err_task.await.unwrap_or_default();
+    if let Err(e) = &out {
+        return Err(e.to_string());
+    }
     let ok = status.as_ref().is_ok_and(|s| s.success());
     if !ok {
         let msg = tail
@@ -690,6 +718,15 @@ pub(crate) async fn sbom_core(state: &AppState, image: &str, format: &str, dest:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scan_reports_of_similar_image_names_do_not_share_a_file() {
+        // Both clean to "a_b_1" but are different images.
+        assert_ne!(scan_file("a/b:1"), scan_file("a_b:1"));
+        assert_eq!(scan_file("a/b:1"), scan_file("a/b:1"));
+        let name = scan_file("registry.io/team/app:v1").file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.ends_with(".json") && !name.contains('/'), "{name}");
+    }
+
     use super::*;
 
     #[test]

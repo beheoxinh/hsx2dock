@@ -19,7 +19,6 @@
 //! cheap and safe on the main loop.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Context name this app owns. Namespaced, so it never collides by accident.
 pub const CONTEXT_NAME: &str = "hsx2dock-engine";
@@ -152,21 +151,41 @@ pub fn has_our_context(engine_socket: &Path) -> bool {
 }
 
 /// Create the app context when missing/stale. Does not select it as default.
+///
+/// Written straight into `<DOCKER_CONFIG>/contexts` rather than through
+/// `docker context create`. The `docker` on `PATH` is usually the app's own
+/// shim, which exports its own `DOCKER_CONFIG` (the engine's private one), so
+/// the context landed there while this module reads the user's config dir:
+/// the bridge then re-ran the create on every apply and failed with "already
+/// exists". Going to the files keeps read and write on the same directory and
+/// needs no `docker` binary at all.
 pub fn ensure_context(engine_socket: &Path) -> anyhow::Result<()> {
     if has_our_context(engine_socket) {
         return Ok(());
     }
-    if our_context_host().is_some() {
-        let _ = Command::new("docker")
-            .args(["context", "rm", "-f", CONTEXT_NAME])
-            .status();
-    }
-    let ok = Command::new("docker")
-        .args(["context", "create", CONTEXT_NAME, "--docker"])
-        .arg(format!("host={}", engine_host(engine_socket)))
-        .status()?
-        .success();
-    anyhow::ensure!(ok, "docker context create {CONTEXT_NAME} failed");
+    // A stale context of ours (old socket) is replaced, not duplicated.
+    remove_context_named(CONTEXT_NAME);
+    let id = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(CONTEXT_NAME.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let dir = contexts_meta_dir().join(id);
+    std::fs::create_dir_all(&dir)?;
+    let meta = serde_json::json!({
+        "Name": CONTEXT_NAME,
+        "Metadata": {},
+        "Endpoints": {
+            "docker": { "Host": engine_host(engine_socket), "SkipTLSVerify": false }
+        }
+    });
+    write_replacing(&dir.join("meta.json"), serde_json::to_string(&meta)?.as_bytes())?;
+    anyhow::ensure!(
+        has_our_context(engine_socket),
+        "could not create docker context {CONTEXT_NAME}"
+    );
     Ok(())
 }
 
@@ -190,14 +209,35 @@ pub fn set_context_default() -> anyhow::Result<()> {
     set_context_default_named(CONTEXT_NAME)
 }
 
-/// `docker context use <name>`. Centralises the only place the app spawns
-/// `context use`, so both the take-over and the restore go through one path.
+/// `docker context use <name>`, done on `config.json` directly (see
+/// `ensure_context` for why the `docker` binary is not involved). Centralises
+/// the only place the current context is written, so the take-over and the
+/// restore go through one path. Every other key of the config is kept.
 pub fn set_context_default_named(name: &str) -> anyhow::Result<()> {
-    let ok = Command::new("docker")
-        .args(["context", "use", name])
-        .status()?
-        .success();
-    anyhow::ensure!(ok, "docker context use {name} failed");
+    let is_default = name.is_empty() || name == "default";
+    anyhow::ensure!(
+        is_default || available_context_names().iter().any(|n| n == name),
+        "docker context {name} does not exist"
+    );
+    let path = docker_config_dir().join("config.json");
+    let mut json = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
+            .map_err(|e| anyhow::anyhow!("{} is not valid JSON: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(e.into()),
+    };
+    let obj = json
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("{} is not a JSON object", path.display()))?;
+    if is_default {
+        obj.remove("currentContext");
+    } else {
+        obj.insert("currentContext".into(), name.into());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_replacing(&path, serde_json::to_string_pretty(&json)?.as_bytes())?;
     Ok(())
 }
 
@@ -250,6 +290,26 @@ fn remove_context_named(name: &str) -> bool {
     removed
 }
 
+/// Replaces `path` through a temp file in the same directory, keeping the
+/// original's permissions. The user's docker config.json holds registry
+/// logins; a plain write cut short by a crash or a full disk would lose them.
+fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // A symlinked config (dotfiles setups) must stay a link to its target.
+    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let result = (|| {
+        std::fs::write(&tmp, bytes)?;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Reset `currentContext` in `<DOCKER_CONFIG>/config.json` when it names
 /// `name`, leaving every other key of the user's config untouched.
 fn clear_current_context_if(name: &str) -> bool {
@@ -265,7 +325,7 @@ fn clear_current_context_if(name: &str) -> bool {
     }
     json["currentContext"] = serde_json::Value::String(String::new());
     match serde_json::to_string_pretty(&json) {
-        Ok(out) => std::fs::write(&path, out).is_ok(),
+        Ok(out) => write_replacing(&path, out.as_bytes()).is_ok(),
         Err(_) => false,
     }
 }
@@ -466,9 +526,7 @@ fn teardown_at(link: &Path, engine_socket: &Path, restore_to: &str) -> anyhow::R
     // Remove our context if it exists under our name (whether it currently
     // points at this engine socket or is stale from a previous install).
     if our_context_host().is_some() {
-        let _ = Command::new("docker")
-            .args(["context", "rm", "-f", CONTEXT_NAME])
-            .status();
+        remove_context_named(CONTEXT_NAME);
         torn = true;
     }
     Ok(torn)
@@ -678,5 +736,48 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
                 .unwrap();
         assert_eq!(cfg["currentContext"], "desktop-linux");
+    }
+
+    #[test]
+    fn context_is_created_selected_and_removed_without_docker_binary() {
+        let dir = tmpdir("ctx-files");
+        let _g = isolate_docker_config(&dir);
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"auths":{"r.io":{"auth":"x"}},"currentContext":"other"}"#,
+        )
+        .unwrap();
+        let sock = dir.join("engine.sock");
+
+        ensure_context(&sock).unwrap();
+        assert!(has_our_context(&sock));
+        // Idempotent: a second apply must not fail or duplicate the entry.
+        ensure_context(&sock).unwrap();
+        assert_eq!(
+            available_context_names()
+                .iter()
+                .filter(|n| *n == CONTEXT_NAME)
+                .count(),
+            1
+        );
+
+        set_context_default_named(CONTEXT_NAME).unwrap();
+        assert_eq!(current_context_name().as_deref(), Some(CONTEXT_NAME));
+        // The user's registry logins survive the rewrite.
+        let cfg = std::fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(cfg.contains("r.io"));
+
+        // A moved socket replaces the stale entry instead of keeping it.
+        let moved = dir.join("moved.sock");
+        ensure_context(&moved).unwrap();
+        assert!(has_our_context(&moved) && !has_our_context(&sock));
+
+        assert!(set_context_default_named("no-such-context").is_err());
+        set_context_default_named("default").unwrap();
+        assert_eq!(current_context_name(), None);
+
+        assert!(remove_context_named(CONTEXT_NAME));
+        assert!(!has_our_context(&moved));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

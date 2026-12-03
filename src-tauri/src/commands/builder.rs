@@ -345,31 +345,39 @@ fn load_into(g: &mut Inner, dir: &Path) {
         .unwrap_or_default();
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) {
+/// Writes `value` next to `path` and renames it into place. The failure is
+/// logged here and returned, so a caller that must not report success for an
+/// unsaved change (saving a project) can pass it on.
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("json.tmp");
-    match serde_json::to_vec_pretty(value) {
-        Ok(bytes) => {
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
+    let result = (|| {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        Err(e) => tracing::warn!("builder: could not encode {}: {e}", path.display()),
+        let tmp = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
+    })();
+    if let Err(e) = &result {
+        tracing::warn!("builder: could not write {}: {e}", path.display());
     }
+    result.map_err(|e| format!("could not save {}: {e}", path.display()))
 }
 
-fn save_state(g: &Inner) {
+fn save_state(g: &Inner) -> Result<(), String> {
     let file = StateFile { max_parallel: g.max_parallel, projects: g.projects.clone() };
     let path = root().join("state.json");
     // Small file; written off the async runtime by the callers that can.
-    write_json(&path, &file);
+    write_json(&path, &file)
 }
 
 fn save_history(history: Vec<BuildRun>) {
-    write_json(&root().join("runs.json"), &history);
+    // Failure is logged by `write_json`; history is not worth failing a run for.
+    let _ = write_json(&root().join("runs.json"), &history);
 }
 
 fn detail_path(run_id: &str) -> PathBuf {
@@ -649,7 +657,7 @@ pub(crate) fn save_project_core(mut project: BuildProject) -> Result<BuildProjec
         project.created_at = slot.created_at;
         *slot = project.clone();
     }
-    save_state(&g);
+    save_state(&g)?;
     Ok(project)
 }
 
@@ -673,14 +681,14 @@ pub async fn builder_delete_project(
         let (gone, kept): (Vec<BuildRun>, Vec<BuildRun>) =
             std::mem::take(&mut g.history).into_iter().partition(|r| r.project_id == id);
         g.history = kept;
-        save_state(&g);
+        let saved = save_state(&g);
         let history = g.history.clone();
         drop(g);
         save_history(history);
         for r in gone {
             let _ = std::fs::remove_file(detail_path(&r.id));
         }
-        Ok(())
+        saved
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -789,7 +797,7 @@ pub async fn builder_set_max_parallel(
     {
         let mut g = lock();
         g.max_parallel = v;
-        save_state(&g);
+        save_state(&g)?;
     }
     pump(&Sink::new(Some(&app)), state.inner());
     Ok(v)
@@ -955,6 +963,16 @@ pub(crate) async fn start_core(
     };
     {
         let mut g = lock();
+        // Checked under the same lock that inserts the run: two clicks, or a
+        // watch trigger racing a manual start, must not both get through.
+        // Two runs of one project would write the same output file and push
+        // the same tag at the same time.
+        if g.active.values().any(|a| a.run.project_id == project.id) {
+            return Err(format!(
+                "'{}' is already building; wait for it to finish or cancel it first",
+                project.name
+            ));
+        }
         g.active.insert(
             run.id.clone(),
             Active {
@@ -1527,7 +1545,7 @@ async fn finish(sink: &Sink, state: &Arc<AppState>, run: BuildRun, steps: Vec<Bu
     };
     let detail = BuildRunDetail { run: run.clone(), steps, logs };
     let _ = tokio::task::spawn_blocking(move || {
-        write_json(&detail_path(&detail.run.id), &detail);
+        let _ = write_json(&detail_path(&detail.run.id), &detail);
         save_history(history);
         for id in dropped {
             let _ = std::fs::remove_file(detail_path(&id));
@@ -2153,8 +2171,8 @@ mod tests {
             max_parallel: 3,
             projects: vec![BuildProject { id: "p1".into(), name: "App".into(), ..Default::default() }],
         };
-        write_json(&dir.join("state.json"), &file);
-        write_json(&dir.join("runs.json"), &vec![run("r1", "p1")]);
+        write_json(&dir.join("state.json"), &file).unwrap();
+        write_json(&dir.join("runs.json"), &vec![run("r1", "p1")]).unwrap();
         let mut g = Inner::default();
         load_into(&mut g, &dir);
         assert_eq!(g.max_parallel, 3);
