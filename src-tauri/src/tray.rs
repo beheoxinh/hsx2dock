@@ -25,6 +25,13 @@ const NOTIFY_COOLDOWN: Duration = Duration::from_secs(15);
 /// Menu + tooltip refresh cadence when nothing else is happening.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
+/// Tray id. The tray-icon crate also names the icon files it writes under
+/// `$XDG_RUNTIME_DIR/tray-icon/` after it, and deletes the previous file on
+/// every icon change, so it must be unique per app: with Hsx2 Agent Desk also
+/// using "main-tray", each app deleted the other's icon and the panel showed a
+/// placeholder.
+const TRAY_ID: &str = "hsx2dock";
+
 // Menu ids — matched in the tray's `on_menu_event` handler.
 const ID_TOGGLE: &str = "engine-toggle";
 const ID_RESTART: &str = "engine-restart";
@@ -450,7 +457,7 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
     let initial_color = state_color(&daemon);
     let initial_tooltip = format_tooltip(&state_label(&daemon), None);
     let tx_menu = tx.clone();
-    let tray = TrayIconBuilder::with_id("main-tray")
+    let tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(state_icon(initial_color))
         .icon_as_template(false)
         .tooltip(&initial_tooltip)
