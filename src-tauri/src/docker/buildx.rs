@@ -864,15 +864,42 @@ pub fn classify_step(name: &str) -> (Option<String>, bool) {
 
 /// Folds rawjson lines into step state. `take_changes` drains what changed
 /// since the last call, which is what the progress event carries.
+///
+/// Every buffer is bounded: a chatty or misbehaving build (a progress bar that
+/// never prints a newline, a script that logs without end while the consumer
+/// is slow) must cost a capped amount of memory, not the whole machine's.
 #[derive(Debug, Default)]
 pub struct StepTracker {
     steps: HashMap<String, BuildStepState>,
     order: Vec<String>,
     dirty: Vec<String>,
     new_logs: Vec<BuildLogLine>,
+    /// Lines refused because `new_logs` was full since the last drain.
+    dropped_logs: u64,
     /// Partial log text per vertex (logs arrive in arbitrary chunks).
     partial: HashMap<String, String>,
     pub warnings: Vec<String>,
+}
+
+/// Log lines held between two `take_changes` calls.
+const MAX_PENDING_LOGS: usize = 20_000;
+/// One log line is cut here, and a newline-less tail is flushed at this size.
+const MAX_LOG_LINE: usize = 16 * 1024;
+/// Warnings kept for the run summary.
+const MAX_WARNINGS: usize = 200;
+
+/// `text` cut to `max` bytes on a char boundary, with a marker when it was.
+fn clip_line(mut text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut cut = max;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    text.push_str(" …[line truncated]");
+    text
 }
 
 fn ms(t: Option<chrono::DateTime<chrono::Utc>>) -> Option<i64> {
@@ -896,11 +923,11 @@ impl StepTracker {
             return;
         }
         if !line.starts_with('{') {
-            self.new_logs.push(BuildLogLine { step: None, text: line.to_string() });
+            self.push_log(None, line.to_string());
             return;
         }
         let Ok(status) = serde_json::from_str::<SolveStatus>(line) else {
-            self.new_logs.push(BuildLogLine { step: None, text: line.to_string() });
+            self.push_log(None, line.to_string());
             return;
         };
         for v in status.vertexes {
@@ -917,20 +944,39 @@ impl StepTracker {
             let text = decode_b64(&l.data);
             let buf = self.partial.entry(l.vertex.clone()).or_default();
             buf.push_str(&text);
+            let mut pieces = Vec::new();
             while let Some(nl) = buf.find('\n') {
                 let piece: String = buf.drain(..=nl).collect();
-                let piece = piece.trim_end_matches(['\n', '\r']).to_string();
-                self.new_logs.push(BuildLogLine { step: Some(l.vertex.clone()), text: piece });
+                pieces.push(piece.trim_end_matches(['\n', '\r']).to_string());
+            }
+            // A tail that never sees a newline would otherwise grow for the
+            // life of the build: emit it as a line once it is long enough.
+            if buf.len() > MAX_LOG_LINE {
+                pieces.push(std::mem::take(buf));
+            }
+            for piece in pieces {
+                self.push_log(Some(l.vertex.clone()), piece);
             }
         }
         for w in status.warnings {
             let text = decode_b64(&w.short);
             if !text.is_empty() {
-                self.warnings.push(text.clone());
+                if self.warnings.len() < MAX_WARNINGS {
+                    self.warnings.push(clip_line(text.clone(), MAX_LOG_LINE));
+                }
                 let step = (!w.vertex.is_empty()).then_some(w.vertex);
-                self.new_logs.push(BuildLogLine { step, text: format!("WARNING: {text}") });
+                self.push_log(step, format!("WARNING: {text}"));
             }
         }
+    }
+
+    /// Queue one log line for the next drain, within the caps.
+    fn push_log(&mut self, step: Option<String>, text: String) {
+        if self.new_logs.len() >= MAX_PENDING_LOGS {
+            self.dropped_logs += 1;
+            return;
+        }
+        self.new_logs.push(BuildLogLine { step, text: clip_line(text, MAX_LOG_LINE) });
     }
 
     fn mark(dirty: &mut Vec<String>, id: &str) {
@@ -991,7 +1037,15 @@ impl StepTracker {
             .into_iter()
             .filter_map(|id| self.steps.get(&id).cloned())
             .collect();
-        (steps, std::mem::take(&mut self.new_logs))
+        let mut logs = std::mem::take(&mut self.new_logs);
+        if self.dropped_logs > 0 {
+            logs.push(BuildLogLine {
+                step: None,
+                text: format!("[{} log lines were dropped: output outpaced the viewer]", self.dropped_logs),
+            });
+            self.dropped_logs = 0;
+        }
+        (steps, logs)
     }
 
     /// Flush partial (newline-less) log tails at the end of a build.
@@ -999,7 +1053,7 @@ impl StepTracker {
         for (vertex, buf) in std::mem::take(&mut self.partial) {
             let t = buf.trim_end();
             if !t.is_empty() {
-                self.new_logs.push(BuildLogLine { step: Some(vertex), text: t.to_string() });
+                self.push_log(Some(vertex), t.to_string());
             }
         }
     }
@@ -1227,6 +1281,47 @@ mod tests {
         // Nothing new since the last drain.
         let (s2, l2) = t.take_changes();
         assert!(s2.is_empty() && l2.is_empty());
+    }
+
+    fn log_line(vertex: &str, text: &str) -> String {
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(text);
+        format!(r#"{{"logs":[{{"vertex":"{vertex}","stream":1,"data":"{data}"}}]}}"#)
+    }
+
+    #[test]
+    fn newline_less_output_is_flushed_instead_of_growing() {
+        let mut t = StepTracker::default();
+        let chunk = "x".repeat(10_000);
+        for _ in 0..10 {
+            t.feed_line(&log_line("sha256:a", &chunk));
+        }
+        assert!(t.partial.values().all(|b| b.len() <= MAX_LOG_LINE));
+        let (_, logs) = t.take_changes();
+        assert!(!logs.is_empty());
+        assert!(logs.iter().all(|l| l.text.len() <= MAX_LOG_LINE + 32));
+    }
+
+    #[test]
+    fn pending_logs_are_capped_and_the_drop_is_reported() {
+        let mut t = StepTracker::default();
+        for i in 0..(MAX_PENDING_LOGS + 50) {
+            t.feed_line(&format!("plain line {i}"));
+        }
+        let (_, logs) = t.take_changes();
+        assert_eq!(logs.len(), MAX_PENDING_LOGS + 1);
+        assert!(logs.last().unwrap().text.contains("50 log lines were dropped"));
+        // The counter resets with the drain.
+        t.feed_line("next");
+        let (_, logs) = t.take_changes();
+        assert_eq!(logs.len(), 1);
+    }
+
+    #[test]
+    fn clip_line_keeps_char_boundaries() {
+        let out = clip_line("é".repeat(10), 5);
+        assert!(out.starts_with("éé"));
+        assert!(out.ends_with("[line truncated]"));
     }
 
     #[test]

@@ -336,7 +336,13 @@ export const ClusterMonitor: React.FC<{
     setPodForwardBusy(null);
   }, [cluster]);
 
+  // A stopped cluster has nothing to query: every tick would spend three
+  // `docker exec kubectl` calls just to fail. `null` stats = not known yet, so
+  // poll as before; the effects re-arm the moment the cluster comes back.
+  const live = clusterStats ? clusterStats.running : true;
+
   useEffect(() => {
+    if (!live) return;
     let alive = true;
     // Each tick is three `docker exec kubectl` calls; a slow API server must
     // not let ticks pile up behind it.
@@ -373,11 +379,12 @@ export const ClusterMonitor: React.FC<{
       alive = false;
       window.clearInterval(t1);
     };
-  }, [cluster]);
+  }, [cluster, live]);
 
   // Tab-scoped slow poll (15s): only query the kubectl resources needed by the
   // active tab instead of spawning 9 concurrent `docker exec kubectl` calls.
   useEffect(() => {
+    if (!live) return;
     let alive = true;
 
     // A slow API server (or a cluster still booting) made 15s ticks stack up
@@ -431,7 +438,7 @@ export const ClusterMonitor: React.FC<{
       alive = false;
       window.clearInterval(t2);
     };
-  }, [cluster, tab]);
+  }, [cluster, tab, live]);
 
   // Metrics-server is a *post-start* check. A freshly started cluster needs
   // roughly a minute before the addon has had a chance to become ready; probing

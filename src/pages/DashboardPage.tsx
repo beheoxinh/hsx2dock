@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Boxes,
   HardDrive,
@@ -116,8 +116,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
   // Kind node containers live on the Kubernetes tab — exclude them so the
   // dashboard reflects the user's own containers.
-  const appContainers = containers.filter((c) => !c.kind_cluster);
-  const runningCount = appContainers.filter((c) => c.state === "running").length;
+  const appContainers = useMemo(() => containers.filter((c) => !c.kind_cluster), [containers]);
+  const runningCount = useMemo(
+    () => appContainers.filter((c) => c.state === "running").length,
+    [appContainers]
+  );
   const isRunning = daemonState === "Running";
 
   // Keep the Kind container id set current so their stats never reach the
@@ -242,10 +245,15 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
   const totalMem = engineInfo?.memory_total ?? 0;
   const last = samples.length ? samples[samples.length - 1] : undefined;
-  const cpuSeries = samples.map((s) => s.cpu);
-  const memSeries = samples.map((s) => s.mem);
-  const rxSeries = samples.map((s) => s.rxRate);
-  const txSeries = samples.map((s) => s.txRate);
+  const { cpuSeries, memSeries, rxSeries, txSeries } = useMemo(
+    () => ({
+      cpuSeries: samples.map((s) => s.cpu),
+      memSeries: samples.map((s) => s.mem),
+      rxSeries: samples.map((s) => s.rxRate),
+      txSeries: samples.map((s) => s.txRate),
+    }),
+    [samples]
+  );
 
   const runningClusters = clusters.filter((c) => c.running).length;
 
@@ -313,15 +321,23 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     },
   ];
 
-  const storageSegments = diskUsage
-    ? [
-        { label: "Images", value: diskUsage.images_size ?? 0, color: "#a855f7" },
-        { label: "Containers", value: diskUsage.containers_size ?? 0, color: "#3b82f6" },
-        { label: "Volumes", value: diskUsage.volumes_size ?? 0, color: "#f59e0b" },
-        { label: "Build cache", value: diskUsage.build_cache_size ?? 0, color: "#f43f5e" },
-      ]
-    : [];
-  const storageTotal = storageSegments.reduce((a, s) => a + s.value, 0);
+  // Stable identity: the donut is memoised and must not repaint on every CPU sample.
+  const storageSegments = useMemo(
+    () =>
+      diskUsage
+        ? [
+            { label: "Images", value: diskUsage.images_size ?? 0, color: "#a855f7" },
+            { label: "Containers", value: diskUsage.containers_size ?? 0, color: "#3b82f6" },
+            { label: "Volumes", value: diskUsage.volumes_size ?? 0, color: "#f59e0b" },
+            { label: "Build cache", value: diskUsage.build_cache_size ?? 0, color: "#f43f5e" },
+          ]
+        : [],
+    [diskUsage]
+  );
+  const storageTotal = useMemo(
+    () => storageSegments.reduce((a, s) => a + s.value, 0),
+    [storageSegments]
+  );
 
   const dockerSpecRows: [string, string][] = [
     ["Docker Engine", engineInfo?.version ?? "—"],

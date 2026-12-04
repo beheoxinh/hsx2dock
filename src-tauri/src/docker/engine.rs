@@ -931,7 +931,9 @@ impl Drop for EngineManager {
         let child = self.inner_lock().child.take();
         if let Some(mut child) = child {
             signal(child.id(), libc::SIGTERM);
-            let deadline = Instant::now() + Duration::from_secs(5);
+            // The same grace as the normal stop: a 5s cut-off SIGKILLed
+            // rootlesskit while dockerd was still stopping containers.
+            let deadline = Instant::now() + DOCKERD_SHUTDOWN_GRACE;
             loop {
                 match child.try_wait() {
                     Ok(Some(_)) => break,

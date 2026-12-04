@@ -397,11 +397,21 @@ Quyết định của user:
 - **Frontend:** modal có Escape, focus trap, khôi phục focus, `role=dialog`; `refreshDashboardClusters` bỏ kết quả cũ; xoá cluster dọn alerts/prefs trong state trang; `create_volume` nhận `driver_opts`/`labels` tuỳ chọn.
 - **Compose:** restore volume kiểm tra tar trước khi xoá dữ liệu.
 
-Còn lại (ưu tiên trung bình/thấp, chưa làm):
-1. Dashboard: memo hoá re-render; `ClusterMonitor` vẫn poll khi cluster dừng; thứ tự response trong `containerStore`; gom focus-trap dialog thành hook dùng chung.
-2. Timer vẫn chạy khi cửa sổ ẩn ở vài trang; `StepTracker` chưa giới hạn buffer.
-3. `run_streaming`/`output_with_timeout` chưa có deadline tổng; compose chưa huỷ job khi thoát app; sweeper gateway có race và giữ config lock khi I/O; `EngineManager` Drop và timeout lúc thoát; `list_kind_clusters` chưa có timeout.
-4. Chưa kiểm tra bằng mắt các thay đổi UI (modal focus trap, xoá cluster) vì webview không đọc được qua agent-desktop.
+Đợt 2 (2026-12-04, chưa commit) — các mục "còn lại" của đợt trên đã xử lý:
+- **Timer khi cửa sổ ẩn:** hook mới `src/lib/useVisibleInterval.ts` (dừng khi ẩn, chạy bù ngay khi hiện lại) cho 4 timer đếm giờ (`BuildRunView`, `ComposeProgressPanel`, `BuildImageModal`, `BinaryUpdatePanel`). Các poll còn lại đã có guard `document.hidden` từ trước.
+- **`ClusterMonitor`:** ngừng poll `kubectl` (3 lệnh mỗi 12s và poll theo tab mỗi 15s) khi cluster đang dừng; tự chạy lại khi cluster lên.
+- **Dashboard:** `useMemo` cho danh sách container, chuỗi biểu đồ, segment disk; `DonutChart` là `React.memo`, nên không vẽ lại theo mỗi mẫu CPU 2 giây.
+- **`containerStore`:** response `listContainers` gửi trước một tick và về sau tick không còn ghi đè danh sách mới hơn (`tickEpoch`).
+- **`procutil::output_with_timeout`:** thread đọc pipe không còn bị `join` vô hạn khi process cháu giữ pipe sau khi lệnh đã thoát (grace 2s, giữ phần output đã đọc). Test mới.
+- **`list_kind_clusters`:** cả lượt liệt kê có timeout 40s, không còn giữ lock chung vô hạn khi daemon treo.
+- **`StepTracker`:** giới hạn mọi buffer (log chờ 20.000 dòng và báo số dòng bị bỏ, mỗi dòng 16 KiB, tail không có newline được flush, tối đa 200 warning). 3 test mới.
+- **Thoát app:** process con đang chạy (`docker compose`, probe) được ghi nhận qua `procutil::track` và bị `terminate_tracked` (SIGTERM, rồi SIGKILL sau 3s) trước khi dừng engine. `EngineManager::drop` dùng cùng grace 45s như đường dừng chuẩn thay vì cắt ở 5s.
+- **Gateway:** `update_gateway_routes` làm read-modify-write dưới config lock và tuần tự hoá cả bước reload Caddy. Sweeper xoá route mồ côi và `expose_ingress_host` không còn ghi đè route người dùng vừa lưu.
+
+Chưa làm (thấp):
+1. Gom focus-trap dialog thành hook dùng chung (hiện chỉ `ModalContext` có).
+2. `ClusterMonitor` vẫn poll khi `clusterStats` chưa có (chưa biết trạng thái) — cố ý.
+3. Chưa kiểm tra bằng mắt các thay đổi UI vì webview không đọc được qua agent-desktop.
 
 ## Ghi chú khác
 - Node kind dừng với exit 137 khi tắt engine. Nên xem lại tín hiệu dừng (SIGRTMIN+3) và grace period.

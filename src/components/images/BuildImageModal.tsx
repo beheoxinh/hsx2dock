@@ -28,6 +28,7 @@ import type {
   BuildProgressPayload,
   BuildRequest,
 } from "../../types";
+import { useVisibleInterval } from "../../lib/useVisibleInterval";
 
 interface BuildImageModalProps {
   isOpen: boolean;
@@ -233,11 +234,12 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
   }, [isOpen]);
 
   // Elapsed timer while a build runs.
-  useEffect(() => {
-    if (!running || startedAt === null) return;
-    const id = window.setInterval(() => setElapsed(Date.now() - startedAt), 1000);
-    return () => window.clearInterval(id);
-  }, [running, startedAt]);
+  useVisibleInterval(
+    () => {
+      if (startedAt !== null) setElapsed(Date.now() - startedAt);
+    },
+    running && startedAt !== null ? 1000 : null
+  );
 
   // Keep the log pinned to the bottom unless the user scrolled up.
   useEffect(() => {

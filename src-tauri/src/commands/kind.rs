@@ -216,7 +216,17 @@ pub(crate) async fn list_kind_clusters_core(state: &AppState) -> Result<Vec<Kind
             return Ok(cached.clone());
         }
     }
-    let list = list_kind_clusters_uncached(state).await?;
+    // The pass holds the shared list lock, so a wedged daemon must not hold
+    // every poller behind it forever: the per-card budgets bound the kubectl
+    // work, this bounds the rest (list, kubeconfig probe, engine client).
+    let list = tokio::time::timeout(LIST_PASS_BUDGET, list_kind_clusters_uncached(state))
+        .await
+        .map_err(|_| {
+            format!(
+                "listing kind clusters took longer than {}s; the engine may be busy",
+                LIST_PASS_BUDGET.as_secs()
+            )
+        })??;
     // A mutation during the pass may have made this list stale: hand it to
     // this caller but don't let it serve the next one.
     if KIND_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) == gen {
@@ -313,6 +323,8 @@ async fn list_kind_clusters_uncached(state: &AppState) -> Result<Vec<KindCluster
     Ok(list)
 }
 
+/// Upper bound for one whole cluster-list pass (see `list_kind_clusters_core`).
+const LIST_PASS_BUDGET: std::time::Duration = std::time::Duration::from_secs(40);
 /// How long a card's kubectl probe may take. The card is a glance: a slow
 /// API server reports "not ready" instead of holding every poller (Header,
 /// Dashboard, this page) behind the shared list lock for the 30s exec budget.

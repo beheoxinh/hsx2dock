@@ -12,6 +12,7 @@ import {
 } from "../../lib/binaryUpdateModel";
 import { checkBinary, dismissBinaryRun, installBinary, useBinaryUpdate } from "../../lib/binaryUpdates";
 import type { UpdateTarget } from "../../types";
+import { useVisibleInterval } from "../../lib/useVisibleInterval";
 
 const BADGE: Record<BinaryStatusKind, string> = {
   updating: "border-sky-500/40 bg-sky-500/10 text-sky-300",
@@ -69,10 +70,7 @@ export const BinaryUpdatePanel: React.FC<BinaryUpdatePanelProps> = ({
   }, [autoCheck, target]);
 
   // Keeps "checked 3 min ago" and the run's elapsed time moving.
-  useEffect(() => {
-    const t = window.setInterval(() => tick((n) => n + 1), busy ? 1000 : 30_000);
-    return () => window.clearInterval(t);
-  }, [busy]);
+  useVisibleInterval(() => tick((n) => n + 1), busy ? 1000 : 30_000);
 
   const installed = bareVersion(s.info?.installed);
   const latest = bareVersion(s.info?.latest);

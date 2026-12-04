@@ -82,16 +82,34 @@ pub(crate) async fn save_gateway_routes_core(
     state: &AppState,
     routes: Vec<GatewayRoute>,
 ) -> Result<(), String> {
-    crate::docker::caddy::validate_routes(&routes).map_err(|e| e.to_string())?;
-    let (http_port, https_port) = {
+    update_gateway_routes(state, move |_| Ok(routes)).await.map(|_| ())
+}
+
+/// Orders route changes end to end. Without it two saves could write in one
+/// order and reach Caddy in the other (the older list winning), and a sweep
+/// that read the routes, then saved its filtered copy, wiped a route the user
+/// added in between.
+static ROUTES_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Read-modify-write of the route list: `edit` receives the list as it is now
+/// (under the config lock) and returns the one to keep. Validated, persisted,
+/// synced to `/etc/hosts` and applied to Caddy; returns the saved list.
+pub(crate) async fn update_gateway_routes(
+    state: &AppState,
+    edit: impl FnOnce(Vec<GatewayRoute>) -> Result<Vec<GatewayRoute>, String>,
+) -> Result<Vec<GatewayRoute>, String> {
+    let _serial = ROUTES_SERIAL.lock().await;
+    let (routes, http_port, https_port) = {
         // Save a copy, then swap: a failed write left memory holding routes
         // the disk never got, which the next unrelated save then persisted.
         let mut config = state.config.write().await;
+        let routes = edit(config.gateway_routes.clone())?;
+        crate::docker::caddy::validate_routes(&routes).map_err(|e| e.to_string())?;
         let mut next = config.clone();
         next.gateway_routes = routes.clone();
         next.save().await.map_err(|e| e.to_string())?;
         *config = next;
-        (config.gateway_http_port, config.gateway_https_port)
+        (routes, config.gateway_http_port, config.gateway_https_port)
     };
 
     // The hosts sync goes first and off the async workers: it may wait on the
@@ -113,7 +131,7 @@ pub(crate) async fn save_gateway_routes_core(
             .map_err(|e| format!("Routes saved, but reloading the gateway failed: {e}"))?;
     }
 
-    Ok(())
+    Ok(routes)
 }
 
 #[tauri::command]
@@ -375,18 +393,31 @@ pub struct PrunedRoutes {
 /// Removes the routes with these ids (re-read under the lock, so a route
 /// saved meanwhile is kept) and applies the new list like a normal save.
 async fn remove_routes(state: &AppState, ids: &HashSet<String>) -> Result<PrunedRoutes, String> {
-    let current = state.config.read().await.gateway_routes.clone();
-    let (removed, kept): (Vec<_>, Vec<_>) = current.into_iter().partition(|r| ids.contains(&r.id));
-    if removed.is_empty() {
-        return Ok(PrunedRoutes { removed, routes: kept });
+    // Nothing to remove: skip the save and the Caddy reload.
+    {
+        let config = state.config.read().await;
+        if !config.gateway_routes.iter().any(|r| ids.contains(&r.id)) {
+            return Ok(PrunedRoutes { removed: Vec::new(), routes: config.gateway_routes.clone() });
+        }
     }
-    match save_gateway_routes_core(state, kept.clone()).await {
-        Ok(()) => {}
+    // The split happens on the list as the save sees it, so a route saved a
+    // moment ago is kept instead of being overwritten with a stale copy.
+    let mut removed = Vec::new();
+    let mut kept_out = Vec::new();
+    let result = update_gateway_routes(state, |current| {
+        let (gone, kept): (Vec<_>, Vec<_>) = current.into_iter().partition(|r| ids.contains(&r.id));
+        removed = gone;
+        kept_out = kept.clone();
+        Ok(kept)
+    })
+    .await;
+    match result {
+        Ok(_) => {}
         // Saved; only the Caddy reload failed. The routes are gone either way.
         Err(e) if e.starts_with("Routes saved") => tracing::warn!("{e}"),
         Err(e) => return Err(e),
     }
-    Ok(PrunedRoutes { removed, routes: kept })
+    Ok(PrunedRoutes { removed, routes: kept_out })
 }
 
 /// Removes every mapped route whose container is gone right now (the

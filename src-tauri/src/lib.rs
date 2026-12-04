@@ -916,6 +916,12 @@ pub fn run() {
                     commands::compose_watch::stop_all_watches();
                     commands::builder::cancel_all();
                     commands::builder::stop_watches();
+                    // In-flight compose/helper processes would keep talking to
+                    // a daemon that is about to stop; end them first.
+                    let ended = procutil::terminate_tracked(std::time::Duration::from_secs(3));
+                    if ended > 0 {
+                        tracing::info!("ended {ended} running helper process(es) before exit");
+                    }
                     let supervisor = state.caddy.clone();
                     let engine = state.engine.clone();
                     crate::runtime::runtime().block_on(async move {

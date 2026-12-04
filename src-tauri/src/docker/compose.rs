@@ -383,6 +383,7 @@ fn run_streaming(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().context("failed to run `docker compose`")?;
+    let _tracked = crate::procutil::track(child.id());
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
         std::thread::spawn(move || {
             let _ = pipe.write_all(text.as_bytes());

@@ -733,28 +733,39 @@ pub(crate) async fn expose_ingress_host_core(
         return Err("A concrete host name is required (wildcards cannot go in the hosts file)".into());
     }
     let group = route_group(cluster);
-    let mut routes = state.config.read().await.gateway_routes.clone();
-    routes.retain(|r| !(r.domain == host && r.group_name.as_deref() == Some(&group)));
-    if expose {
-        let port = ingress_http_port(state, cluster)
-            .await
-            .ok_or("This cluster maps no host port to 80; create it with Ingress enabled")?;
-        if routes.iter().any(|r| r.domain == host && r.path.as_deref().unwrap_or("").is_empty()) {
-            return Err(format!("{host} already has a gateway route"));
+    // The slow lookup happens first; the edit itself runs on the list as the
+    // save sees it, so a route added meanwhile is not overwritten.
+    let port = if expose {
+        Some(
+            ingress_http_port(state, cluster)
+                .await
+                .ok_or("This cluster maps no host port to 80; create it with Ingress enabled")?,
+        )
+    } else {
+        None
+    };
+    super::gateway::update_gateway_routes(state, |mut routes| {
+        routes.retain(|r| !(r.domain == host && r.group_name.as_deref() == Some(&group)));
+        if let Some(port) = port {
+            if routes.iter().any(|r| r.domain == host && r.path.as_deref().unwrap_or("").is_empty()) {
+                return Err(format!("{host} already has a gateway route"));
+            }
+            routes.push(crate::docker::caddy::GatewayRoute {
+                id: format!("k8s-{cluster}-{host}"),
+                domain: host.clone(),
+                target: format!("127.0.0.1:{port}"),
+                path: None,
+                strip_prefix: None,
+                container_name: None,
+                group_name: Some(group.clone()),
+                enabled: true,
+                auto_detected: false,
+            });
         }
-        routes.push(crate::docker::caddy::GatewayRoute {
-            id: format!("k8s-{cluster}-{host}"),
-            domain: host.clone(),
-            target: format!("127.0.0.1:{port}"),
-            path: None,
-            strip_prefix: None,
-            container_name: None,
-            group_name: Some(group),
-            enabled: true,
-            auto_detected: false,
-        });
-    }
-    super::gateway::save_gateway_routes_core(state, routes).await
+        Ok(routes)
+    })
+    .await
+    .map(|_| ())
 }
 
 #[cfg(test)]

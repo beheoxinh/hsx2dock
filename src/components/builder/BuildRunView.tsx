@@ -27,6 +27,7 @@ import {
   shortImageId,
 } from "./builderUi";
 import { PostBuildActions } from "./PostBuildActions";
+import { useVisibleInterval } from "../../lib/useVisibleInterval";
 
 const NO_STEPS: BuildStepState[] = [];
 const NO_LOGS: BuildLogLine[] = [];
@@ -60,11 +61,9 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
 
   // Elapsed time ticks only while the run is active.
   useEffect(() => {
-    if (!active) return;
-    setNow(Date.now());
-    const t = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(t);
+    if (active) setNow(Date.now());
   }, [active]);
+  useVisibleInterval(() => setNow(Date.now()), active ? 1000 : null);
 
   const groups = useMemo(() => groupStepsByStage(steps), [steps]);
   const errorStep = useMemo(() => firstErrorStep(steps), [steps]);

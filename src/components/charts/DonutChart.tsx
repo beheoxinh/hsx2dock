@@ -14,7 +14,7 @@ interface DonutChartProps {
 
 const STROKE_W = 12;
 
-export const DonutChart: React.FC<DonutChartProps> = ({
+const DonutChartImpl: React.FC<DonutChartProps> = ({
   segments,
   total,
   centerLabel,
@@ -128,3 +128,6 @@ export const DonutChart: React.FC<DonutChartProps> = ({
     </div>
   );
 };
+
+/** Props change only with the disk figures, not with every CPU sample the page re-renders for. */
+export const DonutChart = React.memo(DonutChartImpl);

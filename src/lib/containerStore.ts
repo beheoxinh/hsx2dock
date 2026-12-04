@@ -68,11 +68,20 @@ function getSnapshot(): ContainerStoreSnapshot {
 }
 
 /** The backend broadcasts the whole list on a timer; mirror it into the cache. */
+/**
+ * Bumped whenever a backend tick lands. A request sent before a tick and
+ * answered after it carries older data than the tick did, so it must not
+ * overwrite the list (the screen would flicker back to a stale state until the
+ * next tick).
+ */
+let tickEpoch = 0;
+
 function attachTicks() {
   if (ticksAttached) return;
   ticksAttached = true;
   events
     .onContainersTick((containers) => {
+      tickEpoch += 1;
       if (snapshot.ready && containersEqual(snapshot.containers, containers)) {
         return;
       }
@@ -131,6 +140,7 @@ export function primeContainerStore(force = false): Promise<void> {
     // inspect pass. Paint the list as soon as it arrives and let the DISK
     // figures fill in afterwards instead of holding the whole page back.
     const seqAtStart = groupsSeq;
+    const epochAtStart = tickEpoch;
     const [containers, groups, routes] = await Promise.allSettled([
       api.listContainers(true),
       api.listContainerGroups(),
@@ -142,8 +152,11 @@ export function primeContainerStore(force = false): Promise<void> {
     const groupsFresh =
       groups.status === "fulfilled" && pendingGroupSaves === 0 && groupsSeq === seqAtStart;
 
+    // A tick that landed meanwhile is newer than this answer: keep its list.
+    const containersFresh = containersOk && tickEpoch === epochAtStart;
+
     emit({
-      containers: containersOk
+      containers: containersFresh
         ? reconcileContainers(snapshot.containers, containers.value)
         : snapshot.containers,
       groups: groupsFresh ? groups.value : snapshot.groups,
@@ -175,8 +188,9 @@ export function refreshContainers(): Promise<void> {
   if (inflight) return inflight;
   const run = (async () => {
     try {
+      const epochAtStart = tickEpoch;
       const containers = await api.listContainers(true);
-      if (!containersEqual(snapshot.containers, containers)) {
+      if (epochAtStart === tickEpoch && !containersEqual(snapshot.containers, containers)) {
         emit({ containers: reconcileContainers(snapshot.containers, containers), ready: true });
       }
     } catch {

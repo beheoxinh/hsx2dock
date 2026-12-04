@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { CheckCircle2, ChevronDown, ChevronUp, Loader2, X, XCircle } from "lucide-react";
 import { cn } from "../../lib/utils";
+import { useVisibleInterval } from "../../lib/useVisibleInterval";
 
 export interface ComposeOp {
   id: string;
@@ -97,11 +98,7 @@ export const ComposeProgressPanel: React.FC<{
   const running = ops.filter((o) => o.status === "running").length;
 
   // Keep the elapsed time moving while something runs.
-  useEffect(() => {
-    if (!running) return;
-    const t = window.setInterval(() => tick((n) => n + 1), 1000);
-    return () => window.clearInterval(t);
-  }, [running]);
+  useVisibleInterval(() => tick((n) => n + 1), running ? 1000 : null);
 
   if (ops.length === 0) return null;
   const failed = ops.filter((o) => o.status === "error").length;
