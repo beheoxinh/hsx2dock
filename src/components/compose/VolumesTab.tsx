@@ -7,6 +7,7 @@ import { cn, formatBytes } from "../../lib/utils";
 import type { ComposeProjectVolume } from "../../types";
 import { IconAction, inputClass } from "./composeUi";
 import type { DrawerRunResult } from "./useDrawerOps";
+import { useTranslation } from "../../i18n";
 
 export interface VolumesTabProps {
   project: string;
@@ -22,6 +23,7 @@ export interface VolumesTabProps {
 export const VolumesTab: React.FC<VolumesTabProps> = ({ project, busy, run }) => {
   const modal = useModal();
   const toast = useToast();
+  const { t } = useTranslation();
   const [volumes, setVolumes] = useState<ComposeProjectVolume[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -46,22 +48,22 @@ export const VolumesTab: React.FC<VolumesTabProps> = ({ project, busy, run }) =>
   }, [load]);
 
   const backup = async (v: ComposeProjectVolume) => {
-    const r = await run(`Backup ${v.name}`, (opId) => api.volumeBackup(v.name, undefined, opId));
-    if (r.ok) toast.success("Volume backed up", r.value);
+    const r = await run(t("compose.volumes.backup", { name: v.name }), (opId) => api.volumeBackup(v.name, undefined, opId));
+    if (r.ok) toast.success(t("compose.volumes.backedUpToast"), r.value);
   };
 
   const restore = async (v: ComposeProjectVolume) => {
     const path = archive.trim();
     if (!path) return;
     const ok = await modal.showConfirm(
-      `Replace all content of volume "${v.name}" with ${path}? The current content is overwritten and this cannot be undone.`,
-      "Restore volume",
+      t("compose.volumes.restoreConfirmBody", { name: v.name, path }),
+      t("compose.volumes.restoreConfirmTitle"),
       "warning"
     );
     if (!ok) return;
-    const r = await run(`Restore ${v.name}`, (opId) => api.volumeRestore(v.name, path, opId));
+    const r = await run(t("compose.volumes.restore", { name: v.name }), (opId) => api.volumeRestore(v.name, path, opId));
     if (r.ok) {
-      toast.success("Volume restored", v.name);
+      toast.success(t("compose.volumes.restoredToast"), v.name);
       setRestoreFor(null);
       setArchive("");
       void load();
@@ -72,9 +74,10 @@ export const VolumesTab: React.FC<VolumesTabProps> = ({ project, busy, run }) =>
     <div className="flex h-full min-h-0 flex-col gap-3">
       <div className="flex items-center gap-2">
         <p className="min-w-0 flex-1 text-[11px] text-zinc-500">
-          Backups go to <span className="font-mono text-zinc-400">~/hsx2dock-backups/volumes</span>.
+          {t("compose.volumes.backupHintBefore")}
+          <span className="font-mono text-zinc-400">~/hsx2dock-backups/volumes</span>.
         </p>
-        <IconAction title="Refresh volumes" onClick={() => void load()} disabled={loading}>
+        <IconAction title={t("compose.volumes.refreshTitle")} onClick={() => void load()} disabled={loading}>
           {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
         </IconAction>
       </div>
@@ -87,18 +90,18 @@ export const VolumesTab: React.FC<VolumesTabProps> = ({ project, busy, run }) =>
       )}
 
       {volumes === null && !error ? (
-        <p className="p-6 text-center text-sm text-zinc-500">Loading volumes…</p>
+        <p className="p-6 text-center text-sm text-zinc-500">{t("compose.volumes.loading")}</p>
       ) : volumes && volumes.length === 0 ? (
-        <p className="p-6 text-center text-sm text-zinc-500">This project has no named volumes.</p>
+        <p className="p-6 text-center text-sm text-zinc-500">{t("compose.volumes.empty")}</p>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="divide-y divide-zinc-800 border border-zinc-800">
             <div className="hidden grid-cols-[minmax(0,1.6fr)_6rem_5rem_minmax(0,1fr)_auto] gap-3 bg-zinc-900/60 px-3 py-1.5 text-[10px] uppercase tracking-wider text-zinc-500 lg:grid">
-              <span>Volume</span>
-              <span>Driver</span>
-              <span>Size</span>
-              <span>Used by</span>
-              <span className="text-right">Actions</span>
+              <span>{t("compose.volumes.col.volume")}</span>
+              <span>{t("compose.volumes.col.driver")}</span>
+              <span>{t("compose.volumes.col.size")}</span>
+              <span>{t("compose.volumes.col.usedBy")}</span>
+              <span className="text-right">{t("compose.volumes.col.actions")}</span>
             </div>
             {(volumes ?? []).map((v) => {
               const inUse = v.running_users.length > 0;
@@ -113,13 +116,13 @@ export const VolumesTab: React.FC<VolumesTabProps> = ({ project, busy, run }) =>
                     <span className="font-mono text-zinc-300">{v.size == null ? "—" : formatBytes(v.size)}</span>
                     <span
                       className={cn("truncate", inUse ? "text-amber-300" : "text-zinc-500")}
-                      title={v.used_by.length ? v.used_by.join(", ") : "Not used by any container"}
+                      title={v.used_by.length ? v.used_by.join(", ") : t("compose.volumes.notUsed")}
                     >
                       {v.used_by.length ? v.used_by.join(", ") : "—"}
                     </span>
                     <div className="flex items-center justify-end gap-1">
                       <IconAction
-                        title={`Backup ${v.name} to ~/hsx2dock-backups/volumes`}
+                        title={t("compose.volumes.backupTitle", { name: v.name })}
                         onClick={() => void backup(v)}
                         disabled={busy}
                       >
@@ -128,8 +131,8 @@ export const VolumesTab: React.FC<VolumesTabProps> = ({ project, busy, run }) =>
                       <IconAction
                         title={
                           inUse
-                            ? `Stop ${v.running_users.join(", ")} first`
-                            : `Restore ${v.name} from an archive`
+                            ? t("compose.volumes.restoreStopFirst", { users: v.running_users.join(", ") })
+                            : t("compose.volumes.restoreTitle", { name: v.name })
                         }
                         onClick={() => {
                           setRestoreFor(open ? null : v.name);
@@ -144,7 +147,7 @@ export const VolumesTab: React.FC<VolumesTabProps> = ({ project, busy, run }) =>
                   {open && (
                     <div className="flex flex-col gap-2 border-t border-zinc-800 bg-zinc-900/40 px-3 py-2 sm:flex-row sm:items-center">
                       <label htmlFor={`restore-${v.name}`} className="shrink-0 text-[11px] text-zinc-400">
-                        Archive path
+                        {t("compose.volumes.archiveLabel")}
                       </label>
                       <input
                         id={`restore-${v.name}`}
@@ -159,7 +162,7 @@ export const VolumesTab: React.FC<VolumesTabProps> = ({ project, busy, run }) =>
                             setRestoreFor(null);
                           }
                         }}
-                        placeholder="/home/you/hsx2dock-backups/volumes/….tar.gz"
+                        placeholder={t("compose.volumes.archivePlaceholder")}
                         className={cn(inputClass, "min-w-0 flex-1 rounded-none font-mono")}
                       />
                       <div className="flex shrink-0 items-center gap-1">
@@ -169,9 +172,9 @@ export const VolumesTab: React.FC<VolumesTabProps> = ({ project, busy, run }) =>
                           disabled={busy || !archive.trim()}
                           className="h-8 rounded-none border border-amber-500/50 px-3 text-xs text-amber-200 hover:bg-amber-500/10 disabled:cursor-not-allowed disabled:opacity-40"
                         >
-                          Restore
+                          {t("compose.volumes.restoreButton")}
                         </button>
-                        <IconAction title="Cancel restore" onClick={() => setRestoreFor(null)}>
+                        <IconAction title={t("compose.volumes.cancelRestoreTitle")} onClick={() => setRestoreFor(null)}>
                           <X className="h-4 w-4" />
                         </IconAction>
                       </div>

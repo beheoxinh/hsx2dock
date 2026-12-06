@@ -1,4 +1,5 @@
 import React from "react";
+import { useTranslation } from "../../i18n";
 
 interface Item {
   key: string;
@@ -20,8 +21,10 @@ const safeVal = (v: number): number => (Number.isFinite(v) && v > 0 ? v : 0);
 export const BarList: React.FC<BarListProps> = ({
   items,
   max,
-  emptyHint = "No data",
+  emptyHint,
 }) => {
+  const { t } = useTranslation();
+  const resolvedEmptyHint = emptyHint ?? t("dashboard.charts.noData");
   const data = items
     .map((i) => ({ ...i, value: safeVal(i.value) }))
     .filter((i) => i.value > 0 || i.display)
@@ -66,7 +69,7 @@ export const BarList: React.FC<BarListProps> = ({
         );
       })}
       {data.length === 0 && (
-        <div className="text-xs text-zinc-600">{emptyHint}</div>
+        <div className="text-xs text-zinc-600">{resolvedEmptyHint}</div>
       )}
     </div>
   );

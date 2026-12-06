@@ -2,27 +2,27 @@ import React from "react";
 import { Loader2, Play, Search, Square, X } from "lucide-react";
 import { cn } from "../../lib/utils";
 import {
-  HEALTH_LABEL,
   SORT_KEYS,
   STATUS_FILTERS,
   type SortKey,
   type StatusFilter,
 } from "../../lib/k8sClusterList";
 import { Button } from "../ui/Button";
+import { useTranslation, type TranslationKey } from "../../i18n";
 
-const STATUS_CHIP_LABEL: Record<StatusFilter, string> = {
-  all: "All",
-  running: "Running",
-  stopped: "Stopped",
-  degraded: HEALTH_LABEL.degraded,
+const STATUS_CHIP_KEYS: Record<StatusFilter, TranslationKey> = {
+  all: "kubernetes.toolbar.filterAll",
+  running: "common.status.running",
+  stopped: "common.status.stopped",
+  degraded: "kubernetes.health.degraded",
 };
 
-const SORT_LABEL: Record<SortKey, string> = {
-  name: "Name",
-  status: "Status",
-  created: "Created",
-  cpu: "CPU",
-  memory: "Memory",
+const SORT_KEYS_LABEL: Record<SortKey, TranslationKey> = {
+  name: "kubernetes.toolbar.sort.name",
+  status: "kubernetes.toolbar.sort.status",
+  created: "kubernetes.toolbar.sort.created",
+  cpu: "kubernetes.toolbar.sort.cpu",
+  memory: "kubernetes.toolbar.sort.memory",
 };
 
 export interface BulkProgress {
@@ -68,6 +68,7 @@ const chipClass = (active: boolean) =>
  * Start all / Stop all and sort.
  */
 export const ClusterToolbar: React.FC<ClusterToolbarProps> = (p) => {
+  const { t } = useTranslation();
   const running = p.bulkProgress !== null;
 
   return (
@@ -76,8 +77,8 @@ export const ClusterToolbar: React.FC<ClusterToolbarProps> = (p) => {
         <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400 pointer-events-none" />
         <input
           type="text"
-          aria-label="Search clusters by name or tag"
-          placeholder="Search by name or tag…"
+          aria-label={t("kubernetes.toolbar.searchAria")}
+          placeholder={t("kubernetes.toolbar.searchPlaceholder")}
           value={p.query}
           onChange={(e) => p.onQuery(e.target.value)}
           onKeyDown={(e) => {
@@ -88,8 +89,8 @@ export const ClusterToolbar: React.FC<ClusterToolbarProps> = (p) => {
         {p.query && (
           <button
             type="button"
-            aria-label="Clear search"
-            title="Clear search"
+            aria-label={t("kubernetes.toolbar.clearSearch")}
+            title={t("kubernetes.toolbar.clearSearch")}
             onClick={() => p.onQuery("")}
             className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-none text-zinc-500 hover:text-white outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
           >
@@ -98,7 +99,7 @@ export const ClusterToolbar: React.FC<ClusterToolbarProps> = (p) => {
         )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter clusters by status">
+      <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("kubernetes.toolbar.filterAria")}>
         {STATUS_FILTERS.map((s) => (
           <button
             key={s}
@@ -107,7 +108,7 @@ export const ClusterToolbar: React.FC<ClusterToolbarProps> = (p) => {
             onClick={() => p.onStatus(s)}
             className={chipClass(p.status === s)}
           >
-            <span>{STATUS_CHIP_LABEL[s]}</span>
+            <span>{t(STATUS_CHIP_KEYS[s])}</span>
             <span className="font-mono text-[10px] text-zinc-500">{p.counts[s]}</span>
           </button>
         ))}
@@ -116,17 +117,17 @@ export const ClusterToolbar: React.FC<ClusterToolbarProps> = (p) => {
       {p.tags.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="mx-1 h-4 w-px bg-zinc-800" aria-hidden="true" />
-          <span className="text-[11px] text-zinc-500">Tags</span>
-          {p.tags.map((t) => (
+          <span className="text-[11px] text-zinc-500">{t("kubernetes.toolbar.tags")}</span>
+          {p.tags.map((tag) => (
             <button
-              key={t}
+              key={tag}
               type="button"
-              aria-pressed={p.tag === t}
-              title={`Show clusters tagged ${t}`}
-              onClick={() => p.onTag(p.tag === t ? null : t)}
-              className={chipClass(p.tag === t)}
+              aria-pressed={p.tag === tag}
+              title={t("kubernetes.toolbar.tagTitle", { tag })}
+              onClick={() => p.onTag(p.tag === tag ? null : tag)}
+              className={chipClass(p.tag === tag)}
             >
-              {t}
+              {tag}
             </button>
           ))}
         </div>
@@ -140,13 +141,15 @@ export const ClusterToolbar: React.FC<ClusterToolbarProps> = (p) => {
           disabled={p.disabled || running || p.startableCount === 0}
           title={
             p.startableCount === 0
-              ? "Every cluster is already running"
-              : `Start ${p.startableCount} stopped cluster${p.startableCount === 1 ? "" : "s"}`
+              ? t("kubernetes.toolbar.startAllDisabledTitle")
+              : p.startableCount === 1
+                ? t("kubernetes.toolbar.startAllOneTitle")
+                : t("kubernetes.toolbar.startAllManyTitle", { count: p.startableCount })
           }
           className="gap-1.5 h-7 rounded-none"
         >
           <Play className="w-3.5 h-3.5" />
-          <span>Start all</span>
+          <span>{t("kubernetes.toolbar.startAll")}</span>
         </Button>
         <Button
           variant="outline"
@@ -155,13 +158,15 @@ export const ClusterToolbar: React.FC<ClusterToolbarProps> = (p) => {
           disabled={p.disabled || running || p.stoppableCount === 0}
           title={
             p.stoppableCount === 0
-              ? "No cluster is running"
-              : `Stop ${p.stoppableCount} running cluster${p.stoppableCount === 1 ? "" : "s"} (data is kept)`
+              ? t("kubernetes.toolbar.stopAllDisabledTitle")
+              : p.stoppableCount === 1
+                ? t("kubernetes.toolbar.stopAllOneTitle")
+                : t("kubernetes.toolbar.stopAllManyTitle", { count: p.stoppableCount })
           }
           className="gap-1.5 h-7 rounded-none"
         >
           <Square className="w-3.5 h-3.5" />
-          <span>Stop all</span>
+          <span>{t("kubernetes.toolbar.stopAll")}</span>
         </Button>
 
         {p.bulkProgress && (
@@ -171,17 +176,18 @@ export const ClusterToolbar: React.FC<ClusterToolbarProps> = (p) => {
             className="inline-flex items-center gap-1.5 font-mono text-[11px] text-zinc-300"
           >
             <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-            {p.bulkProgress.action === "start" ? "Starting" : "Stopping"} {p.bulkProgress.done}/
-            {p.bulkProgress.total}
+            {p.bulkProgress.action === "start"
+              ? t("kubernetes.toolbar.bulkStarting", { done: p.bulkProgress.done, total: p.bulkProgress.total })
+              : t("kubernetes.toolbar.bulkStopping", { done: p.bulkProgress.done, total: p.bulkProgress.total })}
             {p.bulkProgress.failed > 0 && (
-              <span className="text-rose-400"> · {p.bulkProgress.failed} failed</span>
+              <span className="text-rose-400"> · {t("kubernetes.toolbar.bulkFailed", { failed: p.bulkProgress.failed })}</span>
             )}
           </span>
         )}
 
         <div className="flex items-center gap-1.5">
           <label htmlFor="cluster-sort" className="text-[11px] text-zinc-500">
-            Sort
+            {t("common.sort.label")}
           </label>
           <select
             id="cluster-sort"
@@ -191,7 +197,7 @@ export const ClusterToolbar: React.FC<ClusterToolbarProps> = (p) => {
           >
             {SORT_KEYS.map((k) => (
               <option key={k} value={k}>
-                {SORT_LABEL[k]}
+                {t(SORT_KEYS_LABEL[k])}
               </option>
             ))}
           </select>

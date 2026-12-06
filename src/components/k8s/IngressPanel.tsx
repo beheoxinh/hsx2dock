@@ -4,6 +4,7 @@ import { INGRESS_ADDON_ID } from "../../lib/addons";
 import type { IngressInfo, IngressUrl } from "../../types";
 import { Button } from "../ui/Button";
 import { useToast } from "../ui/Toast";
+import { useTranslation } from "../../i18n";
 
 const POLL_MS = 15000;
 
@@ -12,6 +13,7 @@ export const IngressPanel: React.FC<{
   onOpenAddons: () => void;
   refreshKey?: number;
 }> = ({ cluster, onOpenAddons, refreshKey }) => {
+  const { t } = useTranslation();
   const toast = useToast();
   const activeClusterRef = useRef(cluster);
   activeClusterRef.current = cluster;
@@ -96,7 +98,10 @@ export const IngressPanel: React.FC<{
       await refresh();
     } catch (e) {
       if (activeClusterRef.current === target) {
-        toast.error(u.exposed ? "Unexpose failed" : "Expose failed", String(e));
+        toast.error(
+          u.exposed ? t("kubernetes.ingress.unexposeFailed") : t("kubernetes.ingress.exposeFailed"),
+          String(e)
+        );
       }
     } finally {
       if (activeClusterRef.current === target) {
@@ -109,7 +114,7 @@ export const IngressPanel: React.FC<{
     try {
       await openExternalUrl(url);
     } catch (e) {
-      toast.error("Could not open the URL", String(e));
+      toast.error(t("kubernetes.ingress.openFailed"), String(e));
     }
   };
 
@@ -119,7 +124,7 @@ export const IngressPanel: React.FC<{
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-3">
-        <p className="text-xs text-zinc-500">Hosts served by Ingress objects in this cluster.</p>
+        <p className="text-xs text-zinc-500">{t("kubernetes.ingress.subtitle")}</p>
         <Button
           size="sm"
           variant="outline"
@@ -127,32 +132,32 @@ export const IngressPanel: React.FC<{
           isLoading={refreshing}
           onClick={() => void refresh()}
         >
-          Refresh
+          {t("common.app.refresh")}
         </Button>
       </div>
 
       {ingressReady === false && (
         <div className="flex flex-col gap-2 rounded-none border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-300 sm:flex-row sm:items-center sm:justify-between">
-          <span>The ingress-nginx addon is not ready, so hosts cannot be routed yet.</span>
+          <span>{t("kubernetes.ingress.addonNotReady")}</span>
           <Button size="sm" variant="outline" className="shrink-0 rounded-none" onClick={onOpenAddons}>
-            Open Addons
+            {t("kubernetes.ingress.openAddons")}
           </Button>
         </div>
       )}
 
       {loadError && (
         <div className="rounded-none border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300 break-words">
-          Could not load ingresses: {loadError}
+          {t("kubernetes.ingress.loadFailed", { error: loadError })}
         </div>
       )}
 
       {ingresses === null && !loadError && (
-        <p className="text-sm text-zinc-500">Loading ingresses…</p>
+        <p className="text-sm text-zinc-500">{t("kubernetes.ingress.loading")}</p>
       )}
 
       {ingresses !== null && rows.length === 0 && (
         <p className="rounded-none border border-zinc-800 px-4 py-6 text-center text-sm text-zinc-500">
-          No ingresses in this cluster.
+          {t("kubernetes.ingress.empty")}
         </p>
       )}
 
@@ -178,12 +183,12 @@ export const IngressPanel: React.FC<{
                     )}
                     {ing.tls && (
                       <span className="rounded-none border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] text-emerald-400">
-                        TLS
+                        {t("kubernetes.ingress.tls")}
                       </span>
                     )}
                     {u.exposed && (
                       <span className="rounded-none border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[11px] text-sky-400">
-                        Exposed
+                        {t("kubernetes.ingress.exposed")}
                       </span>
                     )}
                   </div>
@@ -203,7 +208,7 @@ export const IngressPanel: React.FC<{
                       className="rounded-none"
                       onClick={() => void openUrl(url)}
                     >
-                      Open
+                      {t("kubernetes.ingress.open")}
                     </Button>
                   )}
                   <Button
@@ -214,7 +219,7 @@ export const IngressPanel: React.FC<{
                     isLoading={busy}
                     onClick={() => void toggleExpose(u)}
                   >
-                    {u.exposed ? "Unexpose" : "Expose via gateway"}
+                    {u.exposed ? t("kubernetes.ingress.unexpose") : t("kubernetes.ingress.exposeViaGateway")}
                   </Button>
                 </div>
               </div>

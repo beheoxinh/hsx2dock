@@ -1,4 +1,5 @@
 import React from "react";
+import { t } from "../i18n/core.ts";
 
 interface Props {
   children: React.ReactNode;
@@ -53,7 +54,9 @@ export class ErrorBoundary extends React.Component<Props, State> {
       >
         <div className="max-w-md w-full rounded-none border border-rose-500/30 bg-zinc-900/95 p-5 text-sm shadow-2xl">
           <p className="font-semibold text-rose-400">
-            {this.props.label ? `${this.props.label} failed to load` : "Something went wrong"}
+            {this.props.label
+              ? t("common.errorBoundary.failedToLoad", { label: this.props.label })
+              : t("common.errorBoundary.somethingWrong")}
           </p>
           <p className="mt-2 text-zinc-400 break-words">{error.message || String(error)}</p>
           <div className="mt-4 flex items-center gap-2">
@@ -62,7 +65,7 @@ export class ErrorBoundary extends React.Component<Props, State> {
               onClick={this.retry}
               className="px-3 py-1.5 rounded-none bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-medium"
             >
-              Retry
+              {t("common.app.retry")}
             </button>
             {this.props.onDismiss && (
               <button
@@ -73,7 +76,7 @@ export class ErrorBoundary extends React.Component<Props, State> {
                 }}
                 className="px-3 py-1.5 rounded-none border border-zinc-700 hover:bg-zinc-800 text-zinc-300 text-xs font-medium"
               >
-                Close
+                {t("common.app.close")}
               </button>
             )}
           </div>

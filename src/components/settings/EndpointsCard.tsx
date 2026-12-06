@@ -16,12 +16,7 @@ import { useToast } from "../ui/Toast";
 import { useModal } from "../ui/ModalContext";
 import { api } from "../../lib/api";
 import type { EndpointInput, EndpointStatus } from "../../types";
-
-const KIND_LABEL: Record<string, string> = {
-  local: "Bundled",
-  tcp: "TCP",
-  ssh: "SSH",
-};
+import { useTranslation } from "../../i18n";
 
 const KIND_PLACEHOLDER: Record<string, string> = {
   tcp: "host:2375",
@@ -45,6 +40,10 @@ const EMPTY_DRAFT: DraftState = { id: null, name: "", kind: "tcp", uri: "" };
 export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0 }) => {
   const toast = useToast();
   const modal = useModal();
+  const { t } = useTranslation();
+
+  const kindLabel = (kind: string) =>
+    kind === "local" ? t("settings.endpoints.kindLocal") : kind === "tcp" ? "TCP" : kind === "ssh" ? "SSH" : kind;
 
   const [endpoints, setEndpoints] = useState<EndpointStatus[]>([]);
   const [loading, setLoading] = useState(true);
@@ -58,7 +57,7 @@ export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 
       setLoading(true);
       setEndpoints(await api.listEndpoints());
     } catch (e) {
-      toast.error("Could not list endpoints", String(e));
+      toast.error(t("settings.endpoints.listError"), String(e));
     } finally {
       setLoading(false);
     }
@@ -93,7 +92,7 @@ export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 
       setTested(null);
       const res = await api.testEndpoint(payload(draft));
       setTested(res);
-      toast.success("Endpoint reachable", `Docker ${res.version ?? "unknown"}`);
+      toast.success(t("settings.endpoints.reachableToast"), `Docker ${res.version ?? t("common.app.unknown")}`);
     } catch (e) {
       setTested({
         id: "",
@@ -106,7 +105,7 @@ export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 
         latency_ms: null,
         error: String(e),
       });
-      toast.error("Endpoint unreachable", String(e));
+      toast.error(t("settings.endpoints.unreachableToast"), String(e));
     } finally {
       setTesting(false);
     }
@@ -115,33 +114,33 @@ export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 
   const handleSave = async () => {
     if (!draft) return;
     if (!draft.name.trim()) {
-      toast.error("Name is required");
+      toast.error(t("settings.endpoints.nameRequired"));
       return;
     }
     try {
       await api.saveEndpoint(payload(draft));
-      toast.success("Endpoint saved", draft.name.trim());
+      toast.success(t("settings.endpoints.savedToast"), draft.name.trim());
       setDraft(null);
       setTested(null);
       await load();
     } catch (e) {
-      toast.error("Could not save endpoint", String(e));
+      toast.error(t("settings.endpoints.saveError"), String(e));
     }
   };
 
   const handleRemove = async (ep: EndpointStatus) => {
     const ok = await modal.showConfirm(
-      `Remove the endpoint "${ep.name}"?\n\nThe daemon itself is not touched.`,
-      "Remove Endpoint",
+      t("settings.endpoints.removeConfirmBody", { name: ep.name }),
+      t("settings.endpoints.removeConfirmTitle"),
       "danger"
     );
     if (!ok) return;
     try {
       await api.removeEndpoint(ep.id);
-      toast.success("Endpoint removed", ep.name);
+      toast.success(t("settings.endpoints.removedToast"), ep.name);
       await load();
     } catch (e) {
-      toast.error("Could not remove endpoint", String(e));
+      toast.error(t("settings.endpoints.removeError"), String(e));
     }
   };
 
@@ -150,13 +149,13 @@ export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 
       setSwitching(ep.id);
       await api.setActiveEndpoint(ep.id);
       toast.success(
-        "Endpoint active",
-        ep.kind === "local" ? "Using the bundled engine" : ep.name
+        t("settings.endpoints.activatedToast"),
+        ep.kind === "local" ? t("settings.endpoints.usingBundled") : ep.name
       );
       await load();
     } catch (e) {
       // Never fall back silently: the previous endpoint stays active.
-      toast.error("Could not switch endpoint", String(e));
+      toast.error(t("settings.endpoints.switchError"), String(e));
     } finally {
       setSwitching(null);
     }
@@ -177,23 +176,22 @@ export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 
         <div>
           <h4 className="text-sm font-semibold text-white flex items-center gap-2">
             <Server className="w-4 h-4 text-indigo-400" />
-            Engine Endpoints
+            {t("settings.endpoints.title")}
           </h4>
           <p className="text-xs text-zinc-500 mt-1">
-            Manage the bundled engine and remote Docker daemons (TCP or SSH).
-            Engine lifecycle controls stay disabled while a remote is active.
+            {t("settings.endpoints.subtitle")}
           </p>
         </div>
         <Button variant="secondary" size="sm" onClick={openNew} className="shrink-0 whitespace-nowrap">
           <Plus className="w-4 h-4" />
-          Add endpoint
+          {t("settings.endpoints.addButton")}
         </Button>
       </div>
 
       {loading ? (
         <div className="flex items-center gap-2 py-3 text-xs text-zinc-500">
           <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          Checking endpoints…
+          {t("settings.endpoints.loading")}
         </div>
       ) : (
         <div className="space-y-2">
@@ -224,11 +222,11 @@ export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 
                     <div className="flex items-center gap-2">
                       <span className="truncate text-sm text-zinc-100">{ep.name}</span>
                       <span className="shrink-0 rounded-none border border-zinc-700/70 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-zinc-400">
-                        {KIND_LABEL[ep.kind] ?? ep.kind}
+                        {kindLabel(ep.kind)}
                       </span>
                       {ep.is_active && (
                         <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wide text-cyan-400">
-                          active
+                          {t("settings.endpoints.activeBadge")}
                         </span>
                       )}
                     </div>
@@ -245,14 +243,14 @@ export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 
                         <>
                           <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
                           <span className="text-emerald-400">
-                            {ep.version ?? "up"}
+                            {ep.version ?? t("settings.endpoints.upFallback")}
                             {ep.latency_ms !== null ? ` · ${ep.latency_ms}ms` : ""}
                           </span>
                         </>
                       ) : (
                         <>
                           <XCircle className="h-3.5 w-3.5 text-rose-400" />
-                          <span className="text-rose-400">unreachable</span>
+                          <span className="text-rose-400">{t("settings.endpoints.unreachable")}</span>
                         </>
                       )}
                     </span>
@@ -270,7 +268,7 @@ export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 
                       ) : (
                         <Plug className="w-3.5 h-3.5" />
                       )}
-                      Use
+                      {t("settings.endpoints.use")}
                     </Button>
                   )}
 
@@ -280,7 +278,7 @@ export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 
                         variant="ghost"
                         size="icon"
                         onClick={() => openEdit(ep)}
-                        title="Edit"
+                        title={t("common.app.edit")}
                         className="text-zinc-500 hover:text-zinc-100"
                       >
                         <Pencil className="w-3.5 h-3.5" />
@@ -289,7 +287,7 @@ export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 
                         variant="ghost"
                         size="icon"
                         onClick={() => handleRemove(ep)}
-                        title="Remove"
+                        title={t("common.app.remove")}
                         className="text-zinc-500 hover:text-rose-400"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -307,31 +305,31 @@ export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 
         <div className="space-y-3 rounded-none border border-zinc-800 bg-zinc-900/30 p-3">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-400">Name</label>
+              <label className="text-xs font-medium text-zinc-400">{t("settings.endpoints.form.nameLabel")}</label>
               <input
                 type="text"
                 autoFocus
                 value={draft.name}
                 onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                placeholder="Prod swarm"
+                placeholder={t("settings.endpoints.form.namePlaceholder")}
                 className="h-9 w-full rounded-none border border-zinc-800 bg-zinc-900/60 px-2.5 text-sm text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
               />
             </div>
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-400">Kind</label>
+              <label className="text-xs font-medium text-zinc-400">{t("settings.endpoints.form.kindLabel")}</label>
               <select
                 value={draft.kind}
                 onChange={(e) => setDraft({ ...draft, kind: e.target.value })}
                 className="h-9 w-full rounded-none border border-zinc-800 bg-zinc-900/60 px-2.5 text-sm text-white outline-none focus:border-zinc-700"
               >
-                <option value="tcp">TCP (unix socket over http)</option>
-                <option value="ssh">SSH</option>
+                <option value="tcp">{t("settings.endpoints.form.kindTcp")}</option>
+                <option value="ssh">{t("settings.endpoints.form.kindSsh")}</option>
               </select>
             </div>
           </div>
 
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-zinc-400">Address</label>
+            <label className="text-xs font-medium text-zinc-400">{t("settings.endpoints.form.addressLabel")}</label>
             <input
               type="text"
               value={draft.uri}
@@ -344,8 +342,8 @@ export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 
             />
             <p className="text-[11px] text-zinc-600">
               {draft.kind === "tcp"
-                ? "The daemon must expose its API. Port 2375 defaults in when omitted."
-                : "Uses your ssh agent and ~/.ssh keys; no password prompt."}
+                ? t("settings.endpoints.form.tcpHint")
+                : t("settings.endpoints.form.sshHint")}
             </p>
           </div>
 
@@ -358,7 +356,7 @@ export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 
               {tested.reachable ? (
                 <>
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  Docker {tested.version ?? "unknown"}
+                  Docker {tested.version ?? t("common.app.unknown")}
                   {tested.latency_ms !== null ? ` · ${tested.latency_ms}ms` : ""}
                 </>
               ) : (
@@ -379,7 +377,7 @@ export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 
                 setTested(null);
               }}
             >
-              Cancel
+              {t("common.app.cancel")}
             </Button>
             <Button variant="secondary" size="sm" onClick={handleTest} disabled={testing}>
               {testing ? (
@@ -387,16 +385,20 @@ export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 
               ) : (
                 <Plug className="w-3.5 h-3.5" />
               )}
-              Test
+              {t("settings.endpoints.form.test")}
             </Button>
             <Button
               variant="primary"
               size="sm"
               onClick={handleSave}
               disabled={!tested?.reachable}
-              title={tested?.reachable ? "Save this endpoint" : "Test the connection first"}
+              title={
+                tested?.reachable
+                  ? t("settings.endpoints.form.saveTitleReady")
+                  : t("settings.endpoints.form.saveTitleTestFirst")
+              }
             >
-              Save
+              {t("common.app.save")}
             </Button>
           </div>
         </div>

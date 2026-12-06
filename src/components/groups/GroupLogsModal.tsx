@@ -16,6 +16,7 @@ import { Button } from "../ui/Button";
 import { ModalShell } from "../ui/ModalShell";
 import { useToast } from "../ui/Toast";
 import { api } from "../../lib/api";
+import { t as translateGlobal, useTranslation } from "../../i18n";
 import type { ContainerItem } from "../../types";
 import { mergeLogChunk, nextSince, parseDockerTime, type LogBuffer } from "../../lib/logMerge";
 
@@ -49,7 +50,10 @@ const INCREMENTAL_TAIL = "1000";
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`timed out after ${ms / 1000}s`)), ms);
+    const timer = setTimeout(
+      () => reject(new Error(translateGlobal("containers.groupLogs.timedOut", { seconds: ms / 1000 }))),
+      ms
+    );
     promise.then(
       (value) => {
         clearTimeout(timer);
@@ -138,6 +142,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
   embedded = false,
 }) => {
   const toast = useToast();
+  const { t, lang } = useTranslation();
   // Filter chips: selected container IDs. Empty Set = "All"
   const [selectedContainerIds, setSelectedContainerIds] = useState<Set<string>>(new Set());
   const [tail, setTail] = useState<string>("100");
@@ -208,7 +213,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
           // between the previous view and this chunk: say so in the stream.
           let chunk = res.value;
           if (prev && chunk.split("\n").filter((l) => l.trim()).length >= Number(INCREMENTAL_TAIL)) {
-            chunk = `[… more than ${INCREMENTAL_TAIL} new lines since the last refresh; older ones skipped …]\n${chunk}`;
+            chunk = `${translateGlobal("containers.groupLogs.skippedLines", { count: INCREMENTAL_TAIL })}\n${chunk}`;
           }
           next[c.id] = mergeLogChunk(prev, chunk, MAX_BUFFERED_LINES);
         } else {
@@ -292,7 +297,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
       const rawLines = buffer
         ? buffer.lines
         : error
-        ? [`[Error loading logs: ${error}]`]
+        ? [t("containers.groupLogs.errorLine", { error })]
         : null;
       if (!rawLines) return;
 
@@ -356,7 +361,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
     });
 
     return lines;
-  }, [containers, logsByContainer, errorsByContainer, selectedContainerIds, containerColors]);
+  }, [containers, logsByContainer, errorsByContainer, selectedContainerIds, containerColors, lang]);
 
   // Filter lines by search term
   const filteredLines = useMemo(() => {
@@ -416,10 +421,10 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
-      toast.success("Group logs copied to clipboard");
+      toast.success(t("containers.groupLogs.copiedToast"));
       setTimeout(() => setCopied(false), 2000);
     } catch (err) {
-      toast.error("Could not copy logs", String(err));
+      toast.error(t("containers.details.logsCopyFailed"), String(err));
     }
   };
 
@@ -447,11 +452,13 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
                   {groupName}
                 </h2>
                 <span className="px-2 py-0.5 rounded-none text-[11px] font-medium bg-zinc-800 text-zinc-300 border border-zinc-700/50">
-                  {containers.length} {containers.length === 1 ? "container" : "containers"}
+                  {containers.length === 1
+                    ? t("containers.groupLogs.countOne")
+                    : t("containers.groupLogs.countMany", { count: containers.length })}
                 </span>
               </div>
               <p className="text-xs text-zinc-400 truncate">
-                Aggregated live log stream with interactive container filtering
+                {t("containers.groupLogs.subtitle")}
               </p>
             </div>
           </div>
@@ -463,17 +470,21 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
               size="sm"
               onClick={() => setAutoRefresh(!autoRefresh)}
               className="text-xs h-8 gap-1.5"
-              title={autoRefresh ? "Pause auto-refresh (4s)" : "Resume auto-refresh"}
+              title={
+                autoRefresh
+                  ? t("containers.groupLogs.pauseAutoRefresh")
+                  : t("containers.groupLogs.resumeAutoRefresh")
+              }
             >
               {autoRefresh ? (
                 <>
                   <Pause className="w-3.5 h-3.5 text-emerald-400" />
-                  <span className="text-emerald-300 font-medium">Live</span>
+                  <span className="text-emerald-300 font-medium">{t("containers.groupLogs.live")}</span>
                 </>
               ) : (
                 <>
                   <Play className="w-3.5 h-3.5 text-zinc-400" />
-                  <span>Paused</span>
+                  <span>{t("containers.groupLogs.paused")}</span>
                 </>
               )}
             </Button>
@@ -485,10 +496,10 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
               onClick={() => fetchAllLogs()}
               disabled={loading}
               className="text-xs h-8 gap-1.5"
-              title="Refresh logs now"
+              title={t("containers.groupLogs.refreshTitle")}
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin text-indigo-400" : ""}`} />
-              <span className="hidden sm:inline">Refresh</span>
+              <span className="hidden sm:inline">{t("common.app.refresh")}</span>
             </Button>
 
             {/* Copy button */}
@@ -497,17 +508,17 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
               size="sm"
               onClick={handleCopy}
               className="text-xs h-8 gap-1.5"
-              title="Copy visible logs"
+              title={t("containers.groupLogs.copyTitle")}
             >
               {copied ? (
                 <>
                   <Check className="w-3.5 h-3.5 text-emerald-400" />
-                  <span className="text-emerald-300">Copied</span>
+                  <span className="text-emerald-300">{t("common.app.copied")}</span>
                 </>
               ) : (
                 <>
                   <Copy className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Copy</span>
+                  <span className="hidden sm:inline">{t("common.app.copy")}</span>
                 </>
               )}
             </Button>
@@ -517,7 +528,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
               type="button"
               onClick={onClose}
               className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors ml-1 cursor-pointer"
-              aria-label="Close group logs modal"
+              aria-label={t("containers.groupLogs.closeAria")}
             >
               <X className="w-5 h-5" />
             </button>}
@@ -532,7 +543,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
               <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400 pointer-events-none" />
               <input
                 type="text"
-                placeholder="Filter logs by text..."
+                placeholder={t("containers.groupLogs.searchPlaceholder")}
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 className="w-full bg-zinc-950/80 border border-zinc-800 rounded-lg pl-8.5 pr-8 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-indigo-500/80 focus:ring-1 focus:ring-indigo-500/30"
@@ -551,7 +562,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
             {/* Tail lines selector & Auto-scroll toggle */}
             <div className="flex items-center gap-3">
               <div className="flex items-center gap-1.5 text-xs text-zinc-400">
-                <span className="text-zinc-500">Lines:</span>
+                <span className="text-zinc-500">{t("containers.groupLogs.linesLabel")}</span>
                 <select
                   value={tail}
                   onChange={(e) => setTail(e.target.value)}
@@ -578,10 +589,10 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
                     ? "bg-indigo-500/15 border-indigo-500/30 text-indigo-300"
                     : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200"
                 }`}
-                title="Automatically scroll down as new log entries arrive"
+                title={t("containers.groupLogs.autoScrollTitle")}
               >
                 <ArrowDown className="w-3 h-3" />
-                <span>Auto-scroll</span>
+                <span>{t("containers.groupLogs.autoScroll")}</span>
               </button>
             </div>
           </div>
@@ -590,7 +601,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
           <div className="flex items-center gap-2 overflow-x-auto py-1 scrollbar-thin">
             <div className="flex items-center gap-1 text-xs text-zinc-500 font-medium mr-1 shrink-0">
               <Filter className="w-3 h-3" />
-              <span>Filter:</span>
+              <span>{t("containers.groupLogs.filterLabel")}</span>
             </div>
 
             {/* "All" Tag Chip */}
@@ -603,7 +614,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
                   : "bg-zinc-900/90 text-zinc-400 border-zinc-800 hover:text-zinc-200 hover:border-zinc-700"
               }`}
             >
-              All Containers ({containers.length})
+              {t("containers.groupLogs.allContainers", { count: containers.length })}
             </button>
 
             {/* Individual Container Tags */}
@@ -649,10 +660,10 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
               <FileText className="w-8 h-8 opacity-40" />
               <p className="text-sm">
                 {loading
-                  ? "Fetching logs from containers..."
+                  ? t("containers.groupLogs.loading")
                   : searchTerm
-                  ? "No log entries match your filter query."
-                  : "No log output recorded for selected containers."}
+                  ? t("containers.groupLogs.noMatch")
+                  : t("containers.groupLogs.empty")}
               </p>
             </div>
           ) : (
@@ -670,7 +681,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
                       borderColor: `${line.color}40`,
                       backgroundColor: `${line.color}15`,
                     }}
-                    title={`Container: ${line.containerName}`}
+                    title={t("containers.groupLogs.containerTitle", { name: line.containerName })}
                   >
                     {line.containerName}
                   </span>
@@ -695,21 +706,24 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
         {/* Footer info bar */}
         <div className="px-6 py-2.5 border-t border-zinc-800/80 bg-zinc-950 flex items-center justify-between text-[11px] text-zinc-400 shrink-0">
           <div>
-            Showing <span className="font-semibold text-zinc-200">{visibleLines.length}</span>
+            {t("containers.groupLogs.showingPrefix")}{" "}
+            <span className="font-semibold text-zinc-200">{visibleLines.length}</span>
             {filteredLines.length > visibleLines.length && (
-              <span> of {filteredLines.length} (newest kept)</span>
+              <span>{" "}{t("containers.groupLogs.showingOfTotal", { total: filteredLines.length })}</span>
             )}{" "}
-            lines
+            {t("containers.groupLogs.showingLinesSuffix")}
             {selectedContainerIds.size > 0 && (
               <span>
                 {" "}
-                across <span className="font-semibold text-zinc-200">{selectedContainerIds.size}</span> filtered containers
+                {t("containers.groupLogs.acrossPrefix")}{" "}
+                <span className="font-semibold text-zinc-200">{selectedContainerIds.size}</span>{" "}
+                {t("containers.groupLogs.filteredContainers")}
               </span>
             )}
           </div>
           {!embedded && (
             <div className="flex items-center gap-3">
-              <span>Press Esc to close</span>
+              <span>{t("containers.groupLogs.pressEsc")}</span>
             </div>
           )}
         </div>
@@ -720,7 +734,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
     <ModalShell
       open={isOpen}
       onClose={onClose}
-      ariaLabel={`${groupName} group logs`}
+      ariaLabel={t("containers.groupLogs.ariaLabel", { name: groupName })}
       className="w-full max-w-6xl h-[88vh] flex flex-col bg-zinc-950 border border-zinc-800 rounded-none shadow-2xl overflow-hidden"
     >
       {panel}

@@ -33,14 +33,19 @@ import { ClusterOverflowMenu, type OverflowItem } from "./ClusterOverflowMenu";
 import { AlertBadge } from "./AlertsPanel";
 import { openExternalUrl } from "../../lib/api";
 import {
-  HEALTH_LABEL,
   accentFor,
-  accessWarning,
   clusterHealth,
-  hostTerminalBlocker,
   type ClusterHealthState,
 } from "../../lib/k8sClusterList";
 import { cn, formatBytes, formatDuration, formatRelativeTime } from "../../lib/utils";
+import { useTranslation, type TranslationKey } from "../../i18n";
+
+const HEALTH_KEYS: Record<ClusterHealthState, TranslationKey> = {
+  running: "kubernetes.health.running",
+  degraded: "kubernetes.health.degraded",
+  starting: "kubernetes.health.starting",
+  stopped: "kubernetes.health.stopped",
+};
 import type {
   ClusterAccess,
   ClusterAlert,
@@ -211,6 +216,7 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
     prefsLoaded,
     logLines,
   } = props;
+  const { t } = useTranslation();
   const toast = useToast();
 
   const state = clusterHealth(c);
@@ -219,31 +225,58 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
   const tags = prefs.tags ?? [];
   const running = c.running;
   const apiStarting = running && c.api_ready === false;
-  const hostBlocker = hostTerminalBlocker(running, access);
-  const warning = running && access ? accessWarning(access) : null;
+  const hostBlocker = !running
+    ? t("kubernetes.card.terminalBlocker.stopped")
+    : access === undefined
+      ? t("kubernetes.card.terminalBlocker.checking")
+      : access === null
+        ? t("kubernetes.card.terminalBlocker.unavailable")
+        : !access.apiReachable
+          ? t("kubernetes.card.terminalBlocker.unreachable")
+          : null;
+  const warning =
+    running && access
+      ? access.ephemeralPort
+        ? t("kubernetes.card.accessWarning.ephemeral")
+        : access.apiPort == null
+          ? t("kubernetes.card.accessWarning.noPort")
+          : !access.apiReachable
+            ? t("kubernetes.card.accessWarning.unreachable")
+            : null
+      : null;
   const shellBlocked = busy || !running || c.api_ready === false;
   const shellTitle = !running
-    ? "Start the cluster to use kubectl"
+    ? t("kubernetes.card.shellTitleStopped")
     : c.api_ready === false
-      ? "Waiting for the API server to become ready"
+      ? t("kubernetes.card.shellTitleApiNotReady")
       : undefined;
   const monitorTitle = !running
-    ? "Start the cluster to open monitoring"
+    ? t("kubernetes.card.monitorTitleStopped")
     : c.api_ready === false
-      ? "Waiting for the API server to become ready"
-      : "Open the full monitoring screen for this cluster";
+      ? t("kubernetes.card.shellTitleApiNotReady")
+      : t("kubernetes.card.monitorTitleReady");
 
+  const baseHealthLabel = t(HEALTH_KEYS[state]);
   const stateHint =
-    `${HEALTH_LABEL[state]}` +
-    (state === "degraded" ? ` — ${c.running_nodes}/${c.node_count} nodes running` : "") +
-    (apiStarting ? " — API server starting" : "");
+    (state === "degraded"
+      ? t("kubernetes.card.stateHintDegraded", {
+          label: baseHealthLabel,
+          running: c.running_nodes,
+          total: c.node_count,
+        })
+      : baseHealthLabel) +
+    (apiStarting ? ` — ${t("kubernetes.card.stateHintApiStarting")}` : "");
 
   const caps = [
     prefs.nodeCpuM > 0 ? `${(prefs.nodeCpuM / 1000).toFixed(1)} CPU` : null,
     prefs.nodeMemoryMb > 0 ? `${prefs.nodeMemoryMb} MB` : null,
   ].filter(Boolean);
 
-  const timeLabel = running ? "Uptime" : c.last_started_at ? "Last run" : "Age";
+  const timeLabel = running
+    ? t("kubernetes.card.uptime")
+    : c.last_started_at
+      ? t("kubernetes.card.lastRun")
+      : t("kubernetes.card.age");
   const timeValue = running
     ? formatDuration(c.uptime_seconds)
     : c.last_started_at
@@ -255,19 +288,19 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
   const apiValue = !running
     ? "—"
     : access === undefined
-      ? "checking…"
+      ? t("kubernetes.card.apiChecking")
       : access === null
-        ? "unavailable"
+        ? t("kubernetes.card.apiUnavailable")
         : access.apiPort != null
           ? `127.0.0.1:${access.apiPort}`
-          : "not published";
+          : t("kubernetes.card.apiNotPublished");
   const apiDot = !running || !access ? "bg-zinc-600" : access.apiReachable ? "bg-emerald-400" : "bg-amber-400";
   const apiHint = !running
-    ? "Host access is available while the cluster runs"
+    ? t("kubernetes.card.apiHintStopped")
     : access
       ? access.apiReachable
-        ? `${access.context} answers on the host`
-        : "No answer from the host on this port yet"
+        ? t("kubernetes.card.apiHintReachable", { context: access.context })
+        : t("kubernetes.card.apiHintUnreachable")
       : undefined;
 
   // The API port shows in its own row; only extra forwards are listed here.
@@ -278,87 +311,87 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
   const menuItems: OverflowItem[] = [
     {
       key: "copy-context",
-      label: "Copy context name",
+      label: t("kubernetes.card.menu.copyContext"),
       icon: <Hash className="w-3.5 h-3.5" />,
       onSelect: props.onCopyContext,
-      title: `Copy kind-${c.name} to the clipboard`,
+      title: t("kubernetes.card.menu.copyContextTitle", { name: c.name }),
     },
     {
       key: "copy-kubeconfig",
-      label: "Copy kubeconfig path",
+      label: t("kubernetes.card.menu.copyKubeconfig"),
       icon: <Copy className="w-3.5 h-3.5" />,
       onSelect: props.onCopyKubeconfig,
       disabled: busy || !kindInstalled || !c.has_kubeconfig,
       title: c.has_kubeconfig
-        ? "Copy the KUBECONFIG path for this cluster"
-        : "This cluster has no kubeconfig yet",
+        ? t("kubernetes.card.menu.copyKubeconfigTitle")
+        : t("kubernetes.card.menu.noKubeconfigTitle"),
     },
     {
       key: "host-add",
-      label: "Add to ~/.kube/config",
+      label: t("kubernetes.card.menu.hostAdd"),
       icon: <FilePlus className="w-3.5 h-3.5" />,
       onSelect: props.onAddHostKubeconfig,
       disabled: busy || !running,
       title: !running
-        ? "Start the cluster first"
-        : "Merge this cluster into your kubeconfig and make it the current context (a backup is kept)",
+        ? t("kubernetes.card.menu.startFirst")
+        : t("kubernetes.card.menu.hostAddTitle"),
       dividerBefore: true,
     },
     {
       key: "host-remove",
-      label: "Remove from ~/.kube/config",
+      label: t("kubernetes.card.menu.hostRemove"),
       icon: <FileMinus className="w-3.5 h-3.5" />,
       onSelect: props.onRemoveHostKubeconfig,
       danger: true,
       disabled: busy || !access?.inHostKubeconfig,
       title: access?.inHostKubeconfig
-        ? `Remove the kind-${c.name} entries from your kubeconfig (a backup is kept)`
-        : "This cluster is not in your kubeconfig",
+        ? t("kubernetes.card.menu.hostRemoveTitle", { name: c.name })
+        : t("kubernetes.card.menu.hostNotInKubeconfig"),
     },
     {
       key: "host-terminal",
-      label: "Open host terminal",
+      label: t("kubernetes.card.menu.hostTerminal"),
       icon: <Terminal className="w-3.5 h-3.5" />,
       onSelect: props.onOpenHostTerminal,
       disabled: busy || !!hostBlocker,
-      title: hostBlocker ?? "Open a terminal window on the host with KUBECONFIG set to this cluster",
+      title: hostBlocker ?? t("kubernetes.card.menu.hostTerminalTitle"),
       dividerBefore: true,
     },
     {
       key: "add-worker",
-      label: "Add worker node",
+      label: t("kubernetes.card.menu.addWorker"),
       icon: <Plus className="w-3.5 h-3.5" />,
       onSelect: props.onAddWorker,
       disabled: busy || !running,
       title: running
-        ? "Add a worker node to this cluster (takes about a minute)"
-        : "Start the cluster first",
+        ? t("kubernetes.card.menu.addWorkerTitle")
+        : t("kubernetes.card.menu.startFirst"),
     },
     {
       key: "snapshots",
-      label: "Snapshots…",
+      label: t("kubernetes.card.menu.snapshots"),
       icon: <Camera className="w-3.5 h-3.5" />,
       onSelect: props.onOpenSnapshots,
       disabled: busy,
-      title: "Take, restore and clone snapshots of this cluster",
+      title: t("kubernetes.card.menu.snapshotsTitle"),
     },
     {
       key: "prefs",
-      label: "Preferences",
+      label: t("kubernetes.card.menu.prefs"),
       icon: <Settings2 className="w-3.5 h-3.5" />,
       onSelect: props.onPrefs,
       disabled: busy,
-      title: "Colour, tags, auto-start and per-node caps",
+      title: t("kubernetes.card.menu.prefsTitle"),
       dividerBefore: true,
     },
     {
       key: "delete",
-      label: "Delete cluster",
+      label: t("kubernetes.card.menu.delete"),
       icon: <Trash2 className="w-3.5 h-3.5" />,
       onSelect: props.onDelete,
       danger: true,
       disabled: busy,
-      title: "Delete this cluster and its node containers",
+      title: t("kubernetes.card.menu.deleteTitle"),
       dividerBefore: true,
     },
   ];
@@ -369,11 +402,13 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
     try {
       await navigator.clipboard.writeText(text);
       toast.success(
-        "Kind output copied",
-        `${logLines.length} line${logLines.length === 1 ? "" : "s"} on the clipboard.`
+        t("kubernetes.page.kindOutputCopied"),
+        logLines.length === 1
+          ? t("kubernetes.page.kindOutputLinesOne")
+          : t("kubernetes.page.kindOutputLinesMany", { count: logLines.length })
       );
     } catch (e) {
-      toast.error("Copy failed", String(e));
+      toast.error(t("kubernetes.page.copyFailed"), String(e));
     }
   };
 
@@ -393,7 +428,7 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
     try {
       await openExternalUrl(url);
     } catch (e) {
-      toast.error("Could not open link", String(e));
+      toast.error(t("kubernetes.card.couldNotOpenLink"), String(e));
     }
   };
 
@@ -407,7 +442,7 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
       <div className="flex items-center gap-3 px-4 py-3 border-b border-zinc-800/80 min-w-0">
         <span
           role="img"
-          aria-label={`Status: ${stateHint}`}
+          aria-label={t("kubernetes.card.statusAria", { hint: stateHint })}
           title={stateHint}
           className={cn("relative flex h-8 w-8 shrink-0 items-center justify-center border", stateStyle.box)}
         >
@@ -421,12 +456,12 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
           <h3 className="font-semibold text-white truncate max-w-full" title={c.name}>
             {c.name}
           </h3>
-          {tags.map((t) => (
+          {tags.map((tag) => (
             <span
-              key={t}
+              key={tag}
               className="shrink-0 border border-zinc-700 bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-300"
             >
-              {t}
+              {tag}
             </span>
           ))}
         </div>
@@ -435,15 +470,15 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
             checked={prefs.autoStart}
             onChange={props.onToggleAutoStart}
             disabled={busy || !prefsLoaded}
-            label="Auto-start"
-            title="Start this cluster when the Docker engine comes up (the master Auto-start switch above must also be on)"
+            label={t("kubernetes.card.autoStart")}
+            title={t("kubernetes.card.autoStartTitle")}
             className="mr-2 shrink-0"
           />
           <AlertBadge alerts={props.alerts} />
           {apiStarting && (
             <IconBadge
               tone="warning"
-              hint="The API server is still starting — monitoring opens as soon as /readyz passes"
+              hint={t("kubernetes.card.apiStartingHint")}
             >
               <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
             </IconBadge>
@@ -454,7 +489,7 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
             </IconBadge>
           )}
           {c.has_kubeconfig && (
-            <IconBadge tone="neutral" hint="The app has a kubeconfig for this cluster">
+            <IconBadge tone="neutral" hint={t("kubernetes.card.hasKubeconfigHint")}>
               <FileKey2 className="w-3.5 h-3.5" aria-hidden="true" />
             </IconBadge>
           )}
@@ -463,8 +498,8 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
               tone={access.hostCurrent ? "info" : "neutral"}
               hint={
                 access.hostCurrent
-                  ? `${access.context} is the current context in ${access.hostKubeconfig}`
-                  : `${access.context} is in ${access.hostKubeconfig}`
+                  ? t("kubernetes.card.hostCurrentHint", { context: access.context, path: access.hostKubeconfig })
+                  : t("kubernetes.card.hostPresentHint", { context: access.context, path: access.hostKubeconfig })
               }
             >
               {access.hostCurrent ? (
@@ -475,12 +510,12 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
             </IconBadge>
           )}
           {running && access && !access.hostKubectl && (
-            <IconBadge tone="muted" hint="kubectl is not on the host PATH; the host terminal will say so">
+            <IconBadge tone="muted" hint={t("kubernetes.card.noHostKubectlHint")}>
               <TerminalSquare className="w-3.5 h-3.5" aria-hidden="true" />
             </IconBadge>
           )}
           {caps.length > 0 && (
-            <IconBadge tone="accent" hint={`Per-node resource caps: ${caps.join(" · ")}`}>
+            <IconBadge tone="accent" hint={t("kubernetes.card.capsHint", { caps: caps.join(" · ") })}>
               <Gauge className="w-3.5 h-3.5" aria-hidden="true" />
             </IconBadge>
           )}
@@ -494,25 +529,25 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
             <span className="block truncate">{timeValue}</span>
           </InfoCell>
           <InfoCell
-            label="Nodes"
+            label={t("kubernetes.card.nodes")}
             title={
               c.node_count > 1
-                ? `${c.running_nodes} of ${c.node_count} node containers running (control-plane + workers)`
-                : "Single-node cluster: the control-plane also runs workloads"
+                ? t("kubernetes.card.nodesMultiTitle", { running: c.running_nodes, total: c.node_count })
+                : t("kubernetes.card.nodesSingleTitle")
             }
           >
             <span className={c.running_nodes < c.node_count && running ? "text-amber-300" : undefined}>
               {c.running_nodes}/{c.node_count}
             </span>
           </InfoCell>
-          <InfoCell label="API server" title={apiHint} className="col-span-2 border-t border-zinc-800">
+          <InfoCell label={t("kubernetes.card.apiServer")} title={apiHint} className="col-span-2 border-t border-zinc-800">
             <span className="flex items-center gap-1.5 min-w-0">
               <span aria-hidden="true" className={cn("h-1.5 w-1.5 shrink-0 rounded-full", apiDot)} />
               <span className="truncate">{apiValue}</span>
             </span>
           </InfoCell>
           {forwards.length > 0 && (
-            <InfoCell label="Forwarded" className="col-span-2 border-t border-zinc-800">
+            <InfoCell label={t("kubernetes.card.forwarded")} className="col-span-2 border-t border-zinc-800">
               <span className="mt-0.5 flex flex-wrap gap-1">
                 {forwards.map((p, idx) => {
                   const hostPart = p.host_port
@@ -542,7 +577,7 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
                         chip,
                         "border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 hover:border-sky-500/50 transition-colors"
                       )}
-                      title={`Open ${url} (node :${p.container_port}/${p.protocol})`}
+                      title={t("kubernetes.card.openForwardTitle", { url, port: p.container_port, proto: p.protocol })}
                     >
                       {body}
                     </button>
@@ -550,7 +585,7 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
                     <span
                       key={idx}
                       className={cn(chip, "border-zinc-700 bg-zinc-800/80 text-zinc-300")}
-                      title={`Host port ${hostPart} forwards to node :${p.container_port}/${p.protocol}`}
+                      title={t("kubernetes.card.forwardHint", { host: hostPart, port: p.container_port, proto: p.protocol })}
                     >
                       {body}
                     </span>
@@ -563,31 +598,35 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
 
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
           <StatTile
-            label="Pods"
+            label={t("kubernetes.card.pods")}
             value={live ? String(c.running_pod_count ?? 0) : "—"}
-            sub={live ? `${c.running_pod_count ?? 0} of ${c.pod_count} running` : undefined}
+            sub={
+              live
+                ? t("kubernetes.card.podsSub", { running: c.running_pod_count ?? 0, total: c.pod_count ?? 0 })
+                : undefined
+            }
             color="#34d399"
             data={history?.pods ?? []}
             max={Math.max(1, c.pod_count ?? 1)}
             live={live}
           />
           <StatTile
-            label="CPU"
+            label={t("kubernetes.card.cpu")}
             value={running && c.cpu_percent != null ? `${c.cpu_percent.toFixed(1)}%` : "—"}
-            sub={running ? "of host CPU" : undefined}
-            title="Share of the host CPU used by the node containers"
+            sub={running ? t("kubernetes.card.cpuSub") : undefined}
+            title={t("kubernetes.card.cpuTitle")}
             color="#60a5fa"
             data={history?.cpu ?? []}
             live={running}
           />
           <StatTile
-            label="Memory"
+            label={t("kubernetes.card.memory")}
             value={running && c.mem_used_mb != null ? `${Math.round(c.mem_used_mb)} MiB` : "—"}
             sub={
               running && c.mem_limit_mb
-                ? `of ${Math.round(c.mem_limit_mb)} MiB cap`
+                ? t("kubernetes.card.memoryCapSub", { cap: Math.round(c.mem_limit_mb) })
                 : running && c.host_mem_total_mb
-                  ? `of ${(c.host_mem_total_mb / 1024).toFixed(0)} GiB host`
+                  ? t("kubernetes.card.memoryHostSub", { host: (c.host_mem_total_mb / 1024).toFixed(0) })
                   : undefined
             }
             color="#a78bfa"
@@ -595,10 +634,10 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
             live={running}
           />
           <StatTile
-            label="Disk"
+            label={t("kubernetes.card.disk")}
             value={disk != null && disk > 0 ? formatBytes(disk) : "—"}
-            sub={disk != null && disk > 0 ? "images + node state" : undefined}
-            title="Space used on the host by the node containers and their containerd state (refreshed every minute)"
+            sub={disk != null && disk > 0 ? t("kubernetes.card.diskSub") : undefined}
+            title={t("kubernetes.card.diskTitle")}
             color="#f59e0b"
             data={history?.disk ?? []}
             live={disk != null && disk > 0}
@@ -610,23 +649,25 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
       {activeForwards.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 border-t border-zinc-800/80 px-4 py-2 text-xs">
           <span className="text-zinc-400">
-            Port-forwards:{" "}
+            {t("kubernetes.card.portForwardsLabel")}{" "}
             <span className="font-mono tabular-nums text-zinc-200">{activeForwards.length}</span>{" "}
-            active
+            {t("kubernetes.card.portForwardsActive")}
           </span>
           {activeForwards.slice(0, 3).map((f) => (
             <button
               key={f.id}
               type="button"
               onClick={() => openForward(f.url)}
-              title={`Open ${f.url} in the browser`}
+              title={t("kubernetes.card.openUrlTitle", { url: f.url })}
               className="max-w-full truncate rounded-none border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-300 transition-colors hover:border-sky-500/50 hover:bg-sky-500/20 outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               {f.url}
             </button>
           ))}
           {activeForwards.length > 3 && (
-            <span className="text-[10px] text-zinc-500">+{activeForwards.length - 3} more</span>
+            <span className="text-[10px] text-zinc-500">
+              {t("kubernetes.card.moreForwards", { count: activeForwards.length - 3 })}
+            </span>
           )}
         </div>
       )}
@@ -642,7 +683,7 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
             <Activity className="w-3.5 h-3.5" />
           </IconAction>
           <IconAction
-            title={running ? "Stop all node containers (data is kept)" : "Start this cluster's node containers"}
+            title={running ? t("kubernetes.card.stopTitle") : t("kubernetes.card.startTitle")}
             onClick={props.onTogglePower}
             disabled={busy || !kindInstalled}
           >
@@ -655,28 +696,28 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
             )}
           </IconAction>
           <IconAction
-            title={shellTitle ?? "Open a kubectl shell inside the control-plane node"}
+            title={shellTitle ?? t("kubernetes.card.shellTitle")}
             onClick={props.onOpenShell}
             disabled={shellBlocked}
           >
             <Terminal className="w-3.5 h-3.5" />
           </IconAction>
           <IconAction
-            title={shellTitle ?? "Apply a YAML manifest to this cluster"}
+            title={shellTitle ?? t("kubernetes.card.applyTitle")}
             onClick={() => props.onApply("yaml")}
             disabled={shellBlocked}
           >
             <FileCode className="w-3.5 h-3.5" />
           </IconAction>
           <IconAction
-            title={shellTitle ?? "Quick deploy an image as a Deployment"}
+            title={shellTitle ?? t("kubernetes.card.quickDeployTitle")}
             onClick={() => props.onApply("quick")}
             disabled={shellBlocked}
           >
             <Rocket className="w-3.5 h-3.5" />
           </IconAction>
           <ClusterOverflowMenu
-            label={`More actions for ${c.name}`}
+            label={t("kubernetes.card.moreActionsAria", { name: c.name })}
             icon={<Ellipsis className="w-4 h-4" />}
             items={menuItems}
             disabled={false}
@@ -690,7 +731,7 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
         <div className="mx-4 mb-4 border border-zinc-800 bg-zinc-950 overflow-hidden">
           <div className="flex items-center justify-between px-3.5 py-2 border-b border-zinc-800/80 bg-zinc-900/50">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              kind output — {c.name}
+              {t("kubernetes.page.kindOutputHeader", { name: c.name })}
             </span>
             <div className="flex items-center gap-3">
               <button
@@ -698,14 +739,14 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
                 onClick={copyLog}
                 className="text-[11px] text-zinc-500 hover:text-zinc-300 outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
-                Copy
+                {t("common.app.copy")}
               </button>
               <button
                 type="button"
                 onClick={props.onClearLog}
                 className="text-[11px] text-zinc-500 hover:text-zinc-300 outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
-                Clear
+                {t("common.app.clear")}
               </button>
             </div>
           </div>

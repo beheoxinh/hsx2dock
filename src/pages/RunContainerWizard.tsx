@@ -20,6 +20,7 @@ import { ModalShell } from "../components/ui/ModalShell";
 import { useModal } from "../components/ui/ModalContext";
 import { useToast } from "../components/ui/Toast";
 import { api } from "../lib/api";
+import { useTranslation } from "../i18n";
 import type {
   RunConfig,
   PortMapping,
@@ -80,6 +81,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
 }) => {
   const toast = useToast();
   const modal = useModal();
+  const { t } = useTranslation();
   const isEdit = !!editTarget;
 
   // Hot fields (always visible)
@@ -297,7 +299,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
           setGatewayStripPrefix(false);
         }
       }).catch((err) => {
-        if (alive) toast.error("Failed to load gateway routes", String(err));
+        if (alive) toast.error(t("containers.wizard.loadRoutesFailed"), String(err));
       });
 
       // Default collapsed when opened
@@ -383,7 +385,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!image.trim()) {
-      toast.error("Validation Error", "Image name is required");
+      toast.error(t("containers.wizard.validationError"), t("containers.wizard.imageRequired"));
       return;
     }
 
@@ -395,15 +397,15 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
     if (enableGateway) {
       if (!cleanDomain) {
         toast.error(
-          "Validation Error",
-          "Enter a virtual domain name for the HTTPS Gateway Route."
+          t("containers.wizard.validationError"),
+          t("containers.wizard.domainRequired")
         );
         return;
       }
       if (!gatewayPort) {
         toast.error(
-          "Validation Error",
-          "HTTPS Gateway Route requires a valid published TCP host port (1–65535)."
+          t("containers.wizard.validationError"),
+          t("containers.wizard.gatewayPortRequired")
         );
         return;
       }
@@ -417,8 +419,10 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
       setConfirmingRecreate(true);
       try {
         const confirmed = await modal.showConfirm(
-          `Recreating "${finalContainerName || editTarget.id.slice(0, 12)}" will stop and replace the container to apply advanced changes (image, command, ports, environment, mounts, or network).\n\nNamed volumes and bind mounts are kept, while the container's writable layer is reset.`,
-          "Recreate Container?",
+          t("containers.wizard.recreateConfirmBody", {
+            name: finalContainerName || editTarget.id.slice(0, 12),
+          }),
+          t("containers.wizard.recreateConfirmTitle"),
           "warning"
         );
         if (!confirmed) return;
@@ -477,8 +481,8 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
           activeContainerId = await api.recreateContainer(editTarget.id, config);
           void primeContainerStore(true);
           toast.success(
-            "Container Recreated",
-            `Container ${name.trim() || origName} updated and recreated.`
+            t("containers.wizard.recreatedTitle"),
+            t("containers.wizard.recreatedDesc", { name: name.trim() || origName })
           );
         } else {
           // Only hot configurations changed -> In-place update without recreation
@@ -500,8 +504,8 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
 
           void primeContainerStore(true);
           toast.success(
-            "Changes Saved",
-            `Container ${name.trim() || origName} updated in-place.`
+            t("containers.wizard.savedTitle"),
+            t("containers.wizard.savedDesc", { name: name.trim() || origName })
           );
         }
 
@@ -581,7 +585,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
             await api.saveGatewayRoutes(updated);
             setGatewayRoutes(updated);
           } catch (gErr) {
-            toast.error("Gateway route update failed", String(gErr));
+            toast.error(t("containers.wizard.routeUpdateFailed"), String(gErr));
           }
         }
 
@@ -591,8 +595,8 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
         const newId = await api.runContainer(config);
         const effectiveName = finalContainerName || newId.slice(0, 12);
         toast.success(
-          "Container Launched",
-          `New container instance created: ${effectiveName}`
+          t("containers.wizard.launchedTitle"),
+          t("containers.wizard.launchedDesc", { name: effectiveName })
         );
 
         // Sync gateway route if configured
@@ -618,7 +622,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
             await api.saveGatewayRoutes(updated);
             setGatewayRoutes(updated);
           } catch (gErr) {
-            toast.error("Gateway route creation failed", String(gErr));
+            toast.error(t("containers.wizard.routeCreateFailed"), String(gErr));
           }
         }
 
@@ -630,7 +634,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
         void primeContainerStore(true);
       }
       toast.error(
-        isEdit ? "Failed to recreate container" : "Failed to run container",
+        isEdit ? t("containers.wizard.recreateFailed") : t("containers.wizard.runFailed"),
         String(err)
       );
     } finally {
@@ -644,7 +648,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
       onClose={onClose}
       busy={loading || confirmingRecreate}
       zIndexClass="z-[60]"
-      ariaLabel={isEdit ? "Edit Container" : "Run New Container"}
+      ariaLabel={isEdit ? t("containers.wizard.editAria") : t("containers.wizard.runAria")}
       className="w-full max-w-2xl bg-zinc-950 border border-zinc-800 rounded-none shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
     >
       {/* Header */}
@@ -666,20 +670,19 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
           <div>
             <h3 className="font-semibold text-white">
               {isEdit
-                ? `Edit Container: ${editTarget.details.name.replace(
-                    /^\//,
-                    ""
-                  )}`
-                : "Run New Container"}
+                ? t("containers.wizard.editTitle", {
+                    name: editTarget.details.name.replace(/^\//, ""),
+                  })
+                : t("containers.wizard.runTitle")}
             </h3>
             {isEdit && (
               <p className="text-[11px] text-zinc-400">
-                Modify settings and recreate the container automatically without losing volume data
+                {t("containers.wizard.editSubtitle")}
               </p>
             )}
           </div>
         </div>
-        <Button variant="ghost" size="icon" onClick={onClose} disabled={loading} title="Close">
+        <Button variant="ghost" size="icon" onClick={onClose} disabled={loading} title={t("common.app.close")}>
           <X className="w-5 h-5" />
         </Button>
       </div>
@@ -693,7 +696,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <h4 className="text-xs font-semibold text-zinc-300 uppercase tracking-wider flex items-center gap-2">
-                  <span>General & Resources</span>
+                  <span>{t("containers.wizard.generalResources")}</span>
                 </h4>
               </div>
 
@@ -701,11 +704,11 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-                    Docker Image *
+                    {t("containers.wizard.dockerImageLabel")}
                   </label>
                   <input
                     type="text"
-                    placeholder="e.g. nginx:latest, postgres:17"
+                    placeholder={t("containers.wizard.dockerImagePlaceholder")}
                     value={image}
                     onChange={(e) => setImage(e.target.value)}
                     required
@@ -715,11 +718,11 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
 
                 <div>
                   <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-                    Container Name
+                    {t("containers.wizard.containerNameLabel")}
                   </label>
                   <input
                     type="text"
-                    placeholder="Optional custom container name"
+                    placeholder={t("containers.wizard.containerNamePlaceholder")}
                     value={name}
                     onChange={(e) => setName(e.target.value)}
                     className="w-full h-10 px-3 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500 transition-colors"
@@ -731,7 +734,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-                    Restart Policy
+                    {t("containers.wizard.restartPolicyLabel")}
                   </label>
                   <select
                     value={restartPolicy}
@@ -739,27 +742,27 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                     className="w-full h-10 px-3 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-white dark:text-white dark:bg-zinc-900 focus:outline-none focus:border-blue-500 cursor-pointer [&>option]:bg-zinc-900 [&>option]:text-white"
                   >
                     <option value="unless-stopped" className="bg-zinc-900 text-white">
-                      Unless Stopped
+                      {t("containers.wizard.restart.unlessStopped")}
                     </option>
                     <option value="always" className="bg-zinc-900 text-white">
-                      Always
+                      {t("containers.wizard.restart.always")}
                     </option>
                     <option value="on-failure" className="bg-zinc-900 text-white">
-                      On Failure
+                      {t("containers.wizard.restart.onFailure")}
                     </option>
                     <option value="no" className="bg-zinc-900 text-white">
-                      Never (No)
+                      {t("containers.wizard.restart.no")}
                     </option>
                   </select>
                 </div>
 
                 <div>
                   <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-                    Memory Limit (MB)
+                    {t("containers.wizard.memoryLimitLabel")}
                   </label>
                   <input
                     type="number"
-                    placeholder="e.g. 512"
+                    placeholder={t("containers.wizard.memoryLimitPlaceholder")}
                     value={memoryMb}
                     onChange={(e) => setMemoryMb(e.target.value)}
                     className="w-full h-10 px-3 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500"
@@ -768,11 +771,11 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
 
                 <div>
                   <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-                    CPU Limit (Cores)
+                    {t("containers.wizard.cpuLimitLabel")}
                   </label>
                   <input
                     type="text"
-                    placeholder="e.g. 1.5"
+                    placeholder={t("containers.wizard.cpuLimitPlaceholder")}
                     value={cpus}
                     onChange={(e) => setCpus(e.target.value)}
                     className="w-full h-10 px-3 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500"
@@ -798,11 +801,11 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                     />
                     <span className="text-xs font-semibold text-violet-300 uppercase tracking-wider flex items-center gap-1.5">
                       <Globe className="w-3.5 h-3.5 text-violet-400" />
-                      HTTPS Gateway Route
+                      {t("containers.wizard.gatewayRouteTitle")}
                     </span>
                   </label>
                   <span className="text-[10px] font-mono text-violet-400 bg-violet-500/10 border border-violet-500/20 px-2 py-0.5 rounded">
-                    Caddy Native
+                    {t("containers.wizard.caddyNative")}
                   </span>
                 </div>
 
@@ -810,7 +813,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                   <div className="space-y-3 pt-2 border-t border-violet-500/20">
                     <div className="space-y-1.5">
                       <label className="text-[11px] font-medium text-zinc-300 block">
-                        Virtual Domain Name & Suffix
+                        {t("containers.wizard.virtualDomainLabel")}
                       </label>
                       <div className="flex items-center gap-2">
                         <div className="flex-1 relative">
@@ -818,7 +821,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                             type="text"
                             value={gatewaySubdomain}
                             onChange={(e) => setGatewaySubdomain(e.target.value)}
-                            placeholder="my-service"
+                            placeholder={t("containers.wizard.subdomainPlaceholder")}
                             className="w-full h-8 px-2.5 rounded-lg bg-zinc-900 border border-zinc-700 text-xs text-white font-mono focus:border-violet-500 focus:outline-none"
                           />
                         </div>
@@ -846,17 +849,19 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                                 : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200"
                             }`}
                           >
-                            custom
+                            {t("containers.wizard.suffixCustom")}
                           </button>
                         </div>
                       </div>
 
                       {gatewaySuffix === "custom" && (
                         <div className="flex items-center gap-2 pt-1">
-                          <span className="text-[11px] text-zinc-400">Custom Suffix / TLD:</span>
+                          <span className="text-[11px] text-zinc-400">
+                            {t("containers.wizard.customSuffixLabel")}
+                          </span>
                           <input
                             type="text"
-                            placeholder=".example.com or .orb.local"
+                            placeholder={t("containers.wizard.customSuffixPlaceholder")}
                             value={gatewayCustomSuffix}
                             onChange={(e) => setGatewayCustomSuffix(e.target.value)}
                             className="flex-1 h-7 px-2 rounded bg-zinc-900 border border-zinc-700 text-xs text-white font-mono focus:border-violet-500 focus:outline-none"
@@ -866,15 +871,15 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
 
                       <p className="text-[10px] text-zinc-500">
                         {gatewaySuffix === ".localhost"
-                          ? "RFC 6761 .localhost resolves automatically in all browsers without editing hosts."
-                          : "Non-.localhost domains will be automatically synchronized with /etc/hosts via Local DNS sync."}
+                          ? t("containers.wizard.localhostHint")
+                          : t("containers.wizard.customDomainHint")}
                       </p>
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                       <div>
                         <label className="text-[11px] font-medium text-zinc-300 block mb-1">
-                          Path Prefix (Optional)
+                          {t("containers.wizard.pathPrefixLabel")}
                         </label>
                         <input
                           type="text"
@@ -893,7 +898,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                             onChange={(e) => setGatewayStripPrefix(e.target.checked)}
                             className="rounded border-zinc-700 text-violet-600 focus:ring-violet-500 w-3.5 h-3.5"
                           />
-                          <span className="text-[11px]">Strip prefix before upstream</span>
+                          <span className="text-[11px]">{t("containers.wizard.stripPrefixLabel")}</span>
                         </label>
                       </div>
                     </div>
@@ -907,7 +912,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                     {!validGatewayTcpPort && (
                       <div className="p-2 rounded bg-amber-500/10 border border-amber-500/30 flex items-center gap-2 text-[11px] text-amber-300">
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                        <span>Publish a valid TCP host port (1–65535) in Advanced Configuration &rarr; Port Forwarding to route HTTPS traffic.</span>
+                        <span>{t("containers.wizard.gatewayPortWarning")}</span>
                       </div>
                     )}
                   </div>
@@ -923,11 +928,15 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
               >
                 <div className="flex items-center gap-2">
                   <h4 className="text-xs font-semibold text-amber-300 uppercase tracking-wider flex items-center gap-2">
-                    <span>{isEdit ? "Advanced Configuration (Requires Recreate)" : "Advanced Configuration"}</span>
+                    <span>
+                      {isEdit
+                        ? t("containers.wizard.advancedEditTitle")
+                        : t("containers.wizard.advancedTitle")}
+                    </span>
                   </h4>
                   {isEdit && (
                     <span className="text-[10px] font-mono px-2 py-0.5 rounded-none bg-amber-500/10 text-amber-400 border border-amber-500/20">
-                      recreate
+                      {t("containers.wizard.recreateBadge")}
                     </span>
                   )}
                 </div>
@@ -948,7 +957,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                   {/* Informational note for edit & recreate */}
                   {isEdit && (
                     <p className="text-xs text-zinc-300 leading-relaxed">
-                      Network mappings, environment variables, mounts, and command are fixed at container creation time. Saving changes here will automatically stop, remove, and recreate the container while preserving its name and volume data.
+                      {t("containers.wizard.advancedEditHint")}
                     </p>
                   )}
 
@@ -956,7 +965,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                   <div>
                     <div className="flex items-center justify-between mb-2">
                       <label className="text-xs font-semibold text-zinc-400 uppercase tracking-wider">
-                        Port Forwarding
+                        {t("containers.wizard.portForwardingLabel")}
                       </label>
                       <Button
                         type="button"
@@ -966,7 +975,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                         className="text-xs text-blue-400 gap-1 h-7"
                       >
                         <Plus className="w-3.5 h-3.5" />
-                        Add Port
+                        {t("containers.wizard.addPort")}
                       </Button>
                     </div>
 
@@ -975,9 +984,9 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                         <div key={idx} className="flex items-center gap-3">
                           <input
                             type="text"
-                            placeholder="Host IP"
-                            title="Bind address. 127.0.0.1 keeps the port on this machine; 0.0.0.0 exposes it on every interface."
-                            aria-label="Host IP to bind the port to"
+                            placeholder={t("containers.wizard.hostIpPlaceholder")}
+                            title={t("containers.wizard.hostIpTitle")}
+                            aria-label={t("containers.wizard.hostIpAria")}
                             value={p.host_ip ?? ""}
                             onChange={(e) => {
                               const copy = [...ports];
@@ -988,7 +997,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                           />
                           <input
                             type="text"
-                            placeholder="Host Port (e.g. 8080)"
+                            placeholder={t("containers.wizard.hostPortPlaceholder")}
                             value={p.host_port}
                             onChange={(e) => {
                               const copy = [...ports];
@@ -1000,7 +1009,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                           <ArrowRight className="w-4 h-4 text-zinc-600 shrink-0" />
                           <input
                             type="text"
-                            placeholder="Container Port (e.g. 80)"
+                            placeholder={t("containers.wizard.containerPortPlaceholder")}
                             value={p.container_port}
                             onChange={(e) => {
                               const copy = [...ports];
@@ -1014,7 +1023,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                             variant="ghost"
                             size="icon"
                             onClick={() => handleRemovePort(idx)}
-                            title="Remove port"
+                            title={t("containers.wizard.removePortTitle")}
                             className="text-zinc-500 hover:text-rose-400 h-9 w-9 shrink-0"
                           >
                             <Trash2 className="w-4 h-4" />
@@ -1023,29 +1032,26 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                       ))}
                       {ports.length === 0 && (
                         <span className="text-xs text-zinc-600 block italic">
-                          No ports exposed
+                          {t("containers.wizard.noPortsExposed")}
                         </span>
                       )}
                     </div>
                     <p className="text-[11px] leading-relaxed text-zinc-500 mt-2">
-                      <span className="font-mono">127.0.0.1</span> keeps the port
-                      on this machine. Use <span className="font-mono">0.0.0.0</span>{" "}
-                      only when another device must reach it.
+                      <span className="font-mono">127.0.0.1</span>{" "}
+                      {t("containers.wizard.portBindHintStart")}{" "}
+                      <span className="font-mono">0.0.0.0</span>{" "}
+                      {t("containers.wizard.portBindHintEnd")}
                     </p>
                     {portWarnings.hasEmptyHostPort && (
                       <p className="mt-2 flex items-start gap-1.5 text-[11px] text-amber-300">
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                        <span>
-                          Leaving Host Port empty lets Docker assign a random port, which on the local rootless (pasta) engine often falls in the ephemeral range (32768–60999) and may not be forwarded to the host.
-                        </span>
+                        <span>{t("containers.wizard.emptyHostPortWarning")}</span>
                       </p>
                     )}
                     {portWarnings.hasEphemeralHostPort && (
                       <p className="mt-1.5 flex items-start gap-1.5 text-[11px] text-amber-300">
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                        <span>
-                          Host ports in 32768–60999 are in the Linux ephemeral range and may not be forwarded from the host on the local rootless (pasta) engine. Pick a port below 32768.
-                        </span>
+                        <span>{t("containers.wizard.ephemeralHostPortWarning")}</span>
                       </p>
                     )}
                   </div>
@@ -1056,7 +1062,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                   <div>
                     <div className="flex items-center justify-between mb-2">
                       <label className="text-xs font-semibold text-zinc-400 uppercase tracking-wider">
-                        Environment Variables
+                        {t("containers.wizard.envVarsLabel")}
                       </label>
                       <Button
                         type="button"
@@ -1066,7 +1072,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                         className="text-xs text-blue-400 gap-1 h-7"
                       >
                         <Plus className="w-3.5 h-3.5" />
-                        Add Variable
+                        {t("containers.wizard.addEnv")}
                       </Button>
                     </div>
 
@@ -1075,7 +1081,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                         <div key={idx} className="flex items-center gap-3">
                           <input
                             type="text"
-                            placeholder="KEY (e.g. POSTGRES_PASSWORD)"
+                            placeholder={t("containers.wizard.envKeyPlaceholder")}
                             value={env.key}
                             onChange={(e) => {
                               const copy = [...envVars];
@@ -1087,7 +1093,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                           <span className="text-zinc-600">=</span>
                           <input
                             type="text"
-                            placeholder="VALUE"
+                            placeholder={t("containers.wizard.envValuePlaceholder")}
                             value={env.value}
                             onChange={(e) => {
                               const copy = [...envVars];
@@ -1101,7 +1107,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                             variant="ghost"
                             size="icon"
                             onClick={() => handleRemoveEnv(idx)}
-                            title="Remove env var"
+                            title={t("containers.wizard.removeEnvTitle")}
                             className="text-zinc-500 hover:text-rose-400 h-9 w-9 shrink-0"
                           >
                             <Trash2 className="w-4 h-4" />
@@ -1110,7 +1116,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                       ))}
                       {envVars.length === 0 && (
                         <span className="text-xs text-zinc-600 block italic">
-                          No environment variables set
+                          {t("containers.wizard.noEnvVars")}
                         </span>
                       )}
                     </div>
@@ -1120,7 +1126,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                   <div>
                     <div className="flex items-center justify-between mb-2">
                       <label className="text-xs font-semibold text-zinc-400 uppercase tracking-wider">
-                        Volume Mounts & Storage
+                        {t("containers.wizard.volumeMountsLabel")}
                       </label>
                       <Button
                         type="button"
@@ -1130,7 +1136,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                         className="text-xs text-blue-400 gap-1 h-7"
                       >
                         <Plus className="w-3.5 h-3.5" />
-                        Add Mount
+                        {t("containers.wizard.addMount")}
                       </Button>
                     </div>
 
@@ -1146,12 +1152,12 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                             }}
                             className="w-24 shrink-0 h-9 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-white focus:outline-none focus:border-blue-500"
                           >
-                            <option value="bind">Host Path</option>
-                            <option value="volume">Named Vol</option>
+                            <option value="bind">{t("containers.wizard.mountTypeBind")}</option>
+                            <option value="volume">{t("containers.wizard.mountTypeVolume")}</option>
                           </select>
                           <input
                             type="text"
-                            placeholder="Host path / Volume name"
+                            placeholder={t("containers.wizard.mountSourcePlaceholder")}
                             value={vol.source}
                             onChange={(e) => {
                               const copy = [...volumes];
@@ -1163,7 +1169,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                           <ArrowRight className="w-4 h-4 text-zinc-600 shrink-0" />
                           <input
                             type="text"
-                            placeholder="Container path (e.g. /app/data)"
+                            placeholder={t("containers.wizard.mountTargetPlaceholder")}
                             value={vol.target}
                             onChange={(e) => {
                               const copy = [...volumes];
@@ -1172,7 +1178,10 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                             }}
                             className="flex-1 min-w-0 h-9 px-3 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-white font-mono focus:outline-none focus:border-blue-500"
                           />
-                          <label className="flex items-center gap-1.5 text-xs text-zinc-400 cursor-pointer">
+                          <label
+                            className="flex items-center gap-1.5 text-xs text-zinc-400 cursor-pointer"
+                            title={t("containers.wizard.readOnlyTitle")}
+                          >
                             <input
                               type="checkbox"
                               checked={vol.read_only}
@@ -1183,14 +1192,14 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                               }}
                               className="rounded border-zinc-700 bg-zinc-900 text-blue-500 focus:ring-0"
                             />
-                            <span className="text-[11px]">RO</span>
+                            <span className="text-[11px]">{t("containers.wizard.readOnlyShort")}</span>
                           </label>
                           <Button
                             type="button"
                             variant="ghost"
                             size="icon"
                             onClick={() => handleRemoveVolume(idx)}
-                            title="Remove mount"
+                            title={t("containers.wizard.removeMountTitle")}
                             className="text-zinc-500 hover:text-rose-400 h-9 w-9 shrink-0"
                           >
                             <Trash2 className="w-4 h-4" />
@@ -1199,7 +1208,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                       ))}
                       {volumes.length === 0 && (
                         <span className="text-xs text-zinc-600 block italic">
-                          No custom volumes mounted
+                          {t("containers.wizard.noVolumesMounted")}
                         </span>
                       )}
                     </div>
@@ -1209,11 +1218,11 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
                       <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-                        Command Override
+                        {t("containers.wizard.commandOverrideLabel")}
                       </label>
                       <input
                         type="text"
-                        placeholder="e.g. sh -c 'sleep 1000'"
+                        placeholder={t("containers.wizard.commandOverridePlaceholder")}
                         value={command}
                         onChange={(e) => setCommand(e.target.value)}
                         className="w-full h-10 px-3 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-white font-mono focus:outline-none focus:border-blue-500"
@@ -1221,11 +1230,11 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                     </div>
                     <div>
                       <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-                        Network
+                        {t("containers.wizard.networkLabel")}
                       </label>
                       <input
                         type="text"
-                        placeholder="e.g. bridge, host, custom-net"
+                        placeholder={t("containers.wizard.networkPlaceholder")}
                         value={network}
                         onChange={(e) => setNetwork(e.target.value)}
                         className="w-full h-10 px-3 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-white focus:outline-none focus:border-blue-500"
@@ -1239,7 +1248,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
             {/* Footer Buttons */}
             <div className="pt-4 border-t border-zinc-800 flex items-center justify-end gap-3">
               <Button type="button" variant="ghost" onClick={onClose}>
-                Cancel
+                {t("common.app.cancel")}
               </Button>
               <Button
                 type="submit"
@@ -1255,9 +1264,9 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
               >
                 {isEdit
                   ? hasAdvancedChanged
-                    ? "Recreate"
-                    : "Save Changes"
-                  : "Run Container"}
+                    ? t("containers.wizard.submitRecreate")
+                    : t("containers.wizard.submitSave")
+                  : t("containers.wizard.submitRun")}
               </Button>
             </div>
           </form>

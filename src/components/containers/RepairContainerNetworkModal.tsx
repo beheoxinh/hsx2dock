@@ -4,6 +4,7 @@ import { Button } from "../ui/Button";
 import { ModalShell } from "../ui/ModalShell";
 import { useToast } from "../ui/Toast";
 import { api } from "../../lib/api";
+import { useTranslation } from "../../i18n";
 import type { ContainerItem, NetworkItem } from "../../types";
 
 interface RepairContainerNetworkModalProps {
@@ -20,6 +21,7 @@ export const RepairContainerNetworkModal: React.FC<RepairContainerNetworkModalPr
   onSuccess,
 }) => {
   const toast = useToast();
+  const { t } = useTranslation();
   const [loading, setLoading] = useState(false);
   const [availableNetworks, setAvailableNetworks] = useState<NetworkItem[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -63,7 +65,7 @@ export const RepairContainerNetworkModal: React.FC<RepairContainerNetworkModalPr
         if (cancelled) return;
         const msg = String(err);
         setLoadError(msg);
-        toast.error("Failed to load networks", msg);
+        toast.error(t("containers.repairNetwork.loadErrorToast"), msg);
       });
 
     return () => {
@@ -79,9 +81,9 @@ export const RepairContainerNetworkModal: React.FC<RepairContainerNetworkModalPr
   const handleRepair = async () => {
     const isRecreate = selectedOption === "recreate";
     if (!isRecreate && !targetNetwork.trim()) {
-      const msg = "Please select a target Docker network.";
+      const msg = t("containers.repairNetwork.selectTargetError");
       setRepairError(msg);
-      toast.error("Validation error", msg);
+      toast.error(t("containers.repairNetwork.validationError"), msg);
       return;
     }
 
@@ -110,7 +112,9 @@ export const RepairContainerNetworkModal: React.FC<RepairContainerNetworkModalPr
         const msg = failures.join("; ");
         setRepairError(msg);
         toast.error(
-          repairedCount > 0 ? "Partial network repair" : "Failed to repair network",
+          repairedCount > 0
+            ? t("containers.repairNetwork.partialError")
+            : t("containers.repairNetwork.failedError"),
           msg
         );
         if (repairedCount > 0) {
@@ -120,10 +124,16 @@ export const RepairContainerNetworkModal: React.FC<RepairContainerNetworkModalPr
       }
 
       toast.success(
-        "Network repaired",
+        t("containers.repairNetwork.successTitle"),
         isRecreate
-          ? `Container "${containerName}" reconnected to ${brokenSummary}.`
-          : `Container "${containerName}" switched to "${targetNetwork}".`
+          ? t("containers.repairNetwork.reconnectedDesc", {
+              name: containerName,
+              networks: brokenSummary,
+            })
+          : t("containers.repairNetwork.switchedDesc", {
+              name: containerName,
+              network: targetNetwork,
+            })
       );
       onSuccess();
       onClose();
@@ -137,7 +147,7 @@ export const RepairContainerNetworkModal: React.FC<RepairContainerNetworkModalPr
       open={isOpen}
       onClose={onClose}
       busy={loading}
-      ariaLabel={`Repair network connections for ${containerName}`}
+      ariaLabel={t("containers.repairNetwork.ariaLabel", { name: containerName })}
       className="w-full max-w-md rounded-none bg-zinc-900 border border-zinc-800 p-6 shadow-2xl space-y-5 text-white"
     >
       {/* Header */}
@@ -147,20 +157,23 @@ export const RepairContainerNetworkModal: React.FC<RepairContainerNetworkModalPr
         </div>
         <div className="space-y-1">
           <h3 className="text-base font-semibold text-white">
-            Repair Container Network
+            {t("containers.repairNetwork.title")}
           </h3>
           <p className="text-xs text-zinc-400">
-            Container <span className="text-zinc-200 font-medium font-mono">{containerName}</span>{" "}
-            {brokenNets.length > 1 ? "has missing networks" : "is missing network"}{" "}
+            {t("containers.repairNetwork.descPrefix")}{" "}
+            <span className="text-zinc-200 font-medium font-mono">{containerName}</span>{" "}
+            {brokenNets.length > 1
+              ? t("containers.repairNetwork.missingMany")
+              : t("containers.repairNetwork.missingOne")}{" "}
             <span className="text-amber-300 font-mono font-medium">"{brokenSummary}"</span>{" "}
-            (the previous network ID no longer exists on Docker).
+            {t("containers.repairNetwork.descSuffix")}
           </p>
         </div>
       </div>
 
       {loadError && (
         <div className="p-2.5 rounded-none border border-rose-500/30 bg-rose-500/10 text-xs text-rose-300 break-words">
-          Could not list Docker networks: {loadError}
+          {t("containers.repairNetwork.couldNotList", { error: loadError })}
         </div>
       )}
 
@@ -192,13 +205,15 @@ export const RepairContainerNetworkModal: React.FC<RepairContainerNetworkModalPr
             <div className="font-semibold text-zinc-200 flex items-center gap-1.5">
               <RefreshCw className="w-3.5 h-3.5 text-indigo-400" />
               <span>
-                Restore &amp; reattach to{" "}
-                {brokenNets.length > 1 ? "all broken networks" : `"${brokenNets[0]}"`}
+                {brokenNets.length > 1
+                  ? t("containers.repairNetwork.restoreMany")
+                  : t("containers.repairNetwork.restoreOne", { network: brokenNets[0] })}
               </span>
             </div>
             <p className="text-zinc-400 text-[11px] leading-relaxed">
-              Automatically recreate <code className="text-indigo-300">{brokenSummary}</code> if
-              missing and reattach the container to the current network ID.
+              {t("containers.repairNetwork.restoreDescBefore")}{" "}
+              <code className="text-indigo-300">{brokenSummary}</code>{" "}
+              {t("containers.repairNetwork.restoreDescAfter")}
             </p>
           </div>
         </label>
@@ -222,10 +237,10 @@ export const RepairContainerNetworkModal: React.FC<RepairContainerNetworkModalPr
           <div className="space-y-2 text-xs flex-1">
             <div className="font-semibold text-zinc-200 flex items-center gap-1.5">
               <Network className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Switch to another Docker network</span>
+              <span>{t("containers.repairNetwork.switchTitle")}</span>
             </div>
             <p className="text-zinc-400 text-[11px] leading-relaxed">
-              Disconnect the stale network endpoint(s) and attach the container to an active network.
+              {t("containers.repairNetwork.switchDesc")}
             </p>
 
             {selectedOption === "switch" && (
@@ -258,7 +273,7 @@ export const RepairContainerNetworkModal: React.FC<RepairContainerNetworkModalPr
           onClick={onClose}
           disabled={loading}
         >
-          Cancel
+          {t("common.app.cancel")}
         </Button>
         <Button
           type="button"
@@ -273,7 +288,7 @@ export const RepairContainerNetworkModal: React.FC<RepairContainerNetworkModalPr
           ) : (
             <Wrench className="w-3.5 h-3.5" />
           )}
-          <span>Repair Network</span>
+          <span>{t("containers.repairNetwork.submit")}</span>
         </Button>
       </div>
     </ModalShell>

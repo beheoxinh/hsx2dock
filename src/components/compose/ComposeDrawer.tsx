@@ -42,6 +42,7 @@ import type {
   ContainerStats,
   GatewayRoute,
 } from "../../types";
+import { useTranslation, type TranslationKey } from "../../i18n";
 
 export type DrawerTab = "services" | "logs" | "graph" | "volumes" | "config" | "merged" | "env" | "terminal";
 
@@ -61,15 +62,15 @@ export interface ComposeDrawerProps {
   onRefresh: () => void;
 }
 
-const TABS: { key: DrawerTab; label: string; icon: React.ReactNode; needsFile?: boolean }[] = [
-  { key: "services", label: "Services", icon: <ListTree className="h-3.5 w-3.5" /> },
-  { key: "logs", label: "Logs", icon: <ScrollText className="h-3.5 w-3.5" /> },
-  { key: "graph", label: "Graph", icon: <GitFork className="h-3.5 w-3.5" /> },
-  { key: "volumes", label: "Volumes", icon: <Database className="h-3.5 w-3.5" /> },
-  { key: "config", label: "Compose file", icon: <FileCode2 className="h-3.5 w-3.5" />, needsFile: true },
-  { key: "merged", label: "Merged config", icon: <Combine className="h-3.5 w-3.5" />, needsFile: true },
-  { key: "env", label: "Env", icon: <FileKey2 className="h-3.5 w-3.5" />, needsFile: true },
-  { key: "terminal", label: "Terminal", icon: <TerminalSquare className="h-3.5 w-3.5" /> },
+const TABS: { key: DrawerTab; labelKey: TranslationKey; icon: React.ReactNode; needsFile?: boolean }[] = [
+  { key: "services", labelKey: "compose.drawer.tab.services", icon: <ListTree className="h-3.5 w-3.5" /> },
+  { key: "logs", labelKey: "compose.drawer.tab.logs", icon: <ScrollText className="h-3.5 w-3.5" /> },
+  { key: "graph", labelKey: "compose.drawer.tab.graph", icon: <GitFork className="h-3.5 w-3.5" /> },
+  { key: "volumes", labelKey: "compose.drawer.tab.volumes", icon: <Database className="h-3.5 w-3.5" /> },
+  { key: "config", labelKey: "compose.drawer.tab.config", icon: <FileCode2 className="h-3.5 w-3.5" />, needsFile: true },
+  { key: "merged", labelKey: "compose.drawer.tab.merged", icon: <Combine className="h-3.5 w-3.5" />, needsFile: true },
+  { key: "env", labelKey: "compose.drawer.tab.env", icon: <FileKey2 className="h-3.5 w-3.5" />, needsFile: true },
+  { key: "terminal", labelKey: "compose.drawer.tab.terminal", icon: <TerminalSquare className="h-3.5 w-3.5" /> },
 ];
 
 /** Last path segment, for the file selector. */
@@ -102,6 +103,7 @@ function asContainerItems(rows: ComposeServiceRow[]): ContainerItem[] {
 export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
   const { project: p, stats, routes, busy, onClose } = props;
   const modal = useModal();
+  const { t } = useTranslation();
   const [tab, setTab] = useState<DrawerTab>(props.initialTab ?? "services");
   const [visited, setVisited] = useState<Set<DrawerTab>>(new Set([props.initialTab ?? "services"]));
   const [dirty, setDirty] = useState<{ config: boolean; env: boolean }>({ config: false, env: false });
@@ -134,15 +136,15 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
   const requestClose = useCallback(async () => {
     if (dirty.config || dirty.env) {
       const ok = await modal.showConfirm(
-        "The compose file or env file has unsaved changes. Close and discard them?",
-        "Unsaved changes",
+        t("compose.drawer.confirm.closeBody"),
+        t("compose.drawer.confirm.closeTitle"),
         "warning"
       );
       if (!ok) return;
       clearProjectEditorDrafts(p.path, p.override_file);
     }
     onClose();
-  }, [dirty, modal, onClose, p.path, p.override_file]);
+  }, [dirty, modal, onClose, p.path, p.override_file, t]);
 
   useEffect(() => {
     if (!dirty.config && !dirty.env) return;
@@ -168,8 +170,8 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
     if (next === activeCfg) return;
     if (dirty.config) {
       const ok = await modal.showConfirm(
-        "The open compose file has unsaved changes. Switch files and discard them?",
-        "Unsaved changes",
+        t("compose.drawer.confirm.switchBody"),
+        t("compose.drawer.confirm.closeTitle"),
         "warning"
       );
       if (!ok) return;
@@ -180,16 +182,20 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
 
   // The list is refreshed after each run, so the project card shows the new state too.
   const pullService = async (row: ComposeServiceRow): Promise<boolean> => {
-    const r = await ops.run(p.name, `Pull ${row.name}`, (opId) => api.composePull(p.path, { services: [row.name] }, opId));
+    const r = await ops.run(p.name, t("compose.page.op.pull", { name: row.name }), (opId) =>
+      api.composePull(p.path, { services: [row.name] }, opId)
+    );
     props.onRefresh();
-    if (r.ok) toast.info(`Pulled ${row.name}`, "Recreate the service to run the new image.");
+    if (r.ok) toast.info(t("compose.drawer.toast.pulled", { service: row.name }), t("compose.drawer.toast.recreateHint"));
     return r.ok;
   };
 
   const buildService = async (row: ComposeServiceRow): Promise<boolean> => {
-    const r = await ops.run(p.name, `Build ${row.name}`, (opId) => api.composeBuild(p.path, { services: [row.name] }, opId));
+    const r = await ops.run(p.name, t("compose.page.op.build", { name: row.name }), (opId) =>
+      api.composeBuild(p.path, { services: [row.name] }, opId)
+    );
     props.onRefresh();
-    if (r.ok) toast.info(`Built ${row.name}`, "Recreate the service to run the new image.");
+    if (r.ok) toast.info(t("compose.drawer.toast.built", { service: row.name }), t("compose.drawer.toast.recreateHint"));
     return r.ok;
   };
 
@@ -203,12 +209,13 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
   const logContainers = useMemo(() => asContainerItems(logRows), [logKey]);
 
   const anyRunning = running > 0;
+  const statusLabel = t(style.labelKey);
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={() => void requestClose()}>
       <aside
         role="dialog"
-        aria-label={`Compose project ${p.name}`}
+        aria-label={t("compose.drawer.ariaLabel", { name: p.name })}
         onClick={(e) => e.stopPropagation()}
         className="flex h-full w-[min(1120px,94vw)] flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl"
       >
@@ -217,8 +224,8 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
           <div className="flex items-center gap-3">
             <span
               role="img"
-              aria-label={`Status: ${style.label}`}
-              title={`${style.label} — ${running}/${total} services running`}
+              aria-label={t("compose.card.statusAria", { label: statusLabel })}
+              title={t("compose.card.statusTitle", { label: statusLabel, running, total })}
               className={cn("flex h-9 w-9 shrink-0 items-center justify-center border", style.box)}
             >
               {anyBusy ? (
@@ -230,22 +237,22 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
             <div className="min-w-0 flex-1">
               <h2 className="truncate text-lg font-semibold text-white">{p.name}</h2>
               <p className="truncate font-mono text-[11px] text-zinc-500" title={p.path}>
-                {p.path || "compose file unknown — found from container labels"}
+                {p.path || t("compose.drawer.fileUnknown")}
               </p>
             </div>
             <div className="flex shrink-0 items-center gap-1">
               {anyRunning ? (
-                <IconAction title="Restart all services" onClick={props.onRestart} disabled={anyBusy}>
+                <IconAction title={t("compose.card.action.restartAll")} onClick={props.onRestart} disabled={anyBusy}>
                   <RotateCw className="h-4 w-4" />
                 </IconAction>
               ) : null}
               <IconAction
                 title={
                   hasFile
-                    ? "Up (create and start everything)"
+                    ? t("compose.drawer.action.upAll")
                     : p.services.length > 0
-                      ? "Start existing services (by project name)"
-                      : "Needs a readable compose file"
+                      ? t("compose.drawer.action.startExisting")
+                      : t("compose.drawer.action.needsFile")
                 }
                 onClick={props.onUp}
                 disabled={anyBusy || (!hasFile && p.services.length === 0)}
@@ -253,29 +260,29 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
               >
                 <Play className="h-4 w-4" />
               </IconAction>
-              <IconAction title="Up with options…" onClick={props.onUpOptions} disabled={anyBusy || !hasFile}>
+              <IconAction title={t("compose.drawer.action.upOptions")} onClick={props.onUpOptions} disabled={anyBusy || !hasFile}>
                 <SlidersHorizontal className="h-4 w-4" />
               </IconAction>
-              <IconAction title="Stop all services" onClick={props.onStop} disabled={anyBusy || !anyRunning}>
+              <IconAction title={t("compose.drawer.action.stopAll")} onClick={props.onStop} disabled={anyBusy || !anyRunning}>
                 <Square className="h-4 w-4" />
               </IconAction>
-              <IconAction title="Down (remove containers and networks)…" onClick={props.onDown} disabled={anyBusy || p.services.length === 0} danger>
+              <IconAction title={t("compose.drawer.action.down")} onClick={props.onDown} disabled={anyBusy || p.services.length === 0} danger>
                 <Power className="h-4 w-4" />
               </IconAction>
               <span className="mx-1 h-6 w-px bg-zinc-800" aria-hidden="true" />
-              <IconAction title="Close (Esc)" onClick={() => void requestClose()}>
+              <IconAction title={t("compose.drawer.action.close")} onClick={() => void requestClose()}>
                 <X className="h-4 w-4" />
               </IconAction>
             </div>
           </div>
           <div className="mt-3 grid grid-cols-2 divide-zinc-800 border border-zinc-800 sm:grid-cols-5 sm:divide-x">
-            <InfoCell label="Services">
-              {running}/{total} running
+            <InfoCell label={t("compose.card.cell.services")}>
+              {t("compose.drawer.cell.running", { running, total })}
             </InfoCell>
-            <InfoCell label="Containers">{p.services.length}</InfoCell>
-            <InfoCell label="CPU">{usage.sampled ? `${usage.cpu.toFixed(1)}%` : "—"}</InfoCell>
-            <InfoCell label="Memory">{usage.sampled ? formatBytes(usage.mem) : "—"}</InfoCell>
-            <InfoCell label="Profiles" title={(p.profiles ?? []).join(", ")}>
+            <InfoCell label={t("compose.drawer.cell.containers")}>{p.services.length}</InfoCell>
+            <InfoCell label={t("compose.card.cell.cpu")}>{usage.sampled ? `${usage.cpu.toFixed(1)}%` : "—"}</InfoCell>
+            <InfoCell label={t("compose.card.cell.memory")}>{usage.sampled ? formatBytes(usage.mem) : "—"}</InfoCell>
+            <InfoCell label={t("compose.drawer.cell.profiles")} title={(p.profiles ?? []).join(", ")}>
               {(p.profiles ?? []).length ? p.profiles!.join(", ") : "—"}
             </InfoCell>
           </div>
@@ -288,27 +295,27 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
 
         {/* Tabs */}
         <div role="tablist" className="flex gap-0 overflow-x-auto border-b border-zinc-800 px-3">
-          {TABS.map((t) => {
-            const disabled = t.needsFile && !canEditFile;
-            const isDirty = (t.key === "config" && dirty.config) || (t.key === "env" && dirty.env);
+          {TABS.map((item) => {
+            const disabled = item.needsFile && !canEditFile;
+            const isDirty = (item.key === "config" && dirty.config) || (item.key === "env" && dirty.env);
             return (
               <button
-                key={t.key}
+                key={item.key}
                 type="button"
                 role="tab"
-                aria-selected={tab === t.key}
+                aria-selected={tab === item.key}
                 disabled={disabled}
-                title={disabled ? "This project has no known compose file" : undefined}
-                onClick={() => open(t.key)}
+                title={disabled ? t("compose.drawer.tab.noFileTitle") : undefined}
+                onClick={() => open(item.key)}
                 className={cn(
                   "flex items-center gap-1.5 whitespace-nowrap rounded-none border-b-2 px-3 py-2 text-xs",
-                  tab === t.key ? "border-indigo-500 text-white" : "border-transparent text-zinc-400 hover:text-zinc-200",
+                  tab === item.key ? "border-indigo-500 text-white" : "border-transparent text-zinc-400 hover:text-zinc-200",
                   disabled && "cursor-not-allowed opacity-40"
                 )}
               >
-                {t.icon}
-                {t.label}
-                {isDirty && <span className="h-1.5 w-1.5 rounded-full bg-amber-400" aria-label="unsaved" />}
+                {item.icon}
+                {t(item.labelKey)}
+                {isDirty && <span className="h-1.5 w-1.5 rounded-full bg-amber-400" aria-label={t("compose.drawer.tab.unsavedAria")} />}
               </button>
             );
           })}
@@ -357,7 +364,7 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
                         : "border-zinc-700 text-zinc-400 hover:text-zinc-200"
                     )}
                   >
-                    {name ?? "All services"}
+                    {name ?? t("compose.drawer.logs.allServices")}
                   </button>
                 ))}
               </div>
@@ -372,7 +379,7 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
                     containers={logContainers}
                   />
                 ) : (
-                  <p className="p-6 text-center text-sm text-zinc-500">No containers yet — bring the project up first.</p>
+                  <p className="p-6 text-center text-sm text-zinc-500">{t("compose.drawer.logs.empty")}</p>
                 )}
               </div>
             </div>
@@ -402,7 +409,7 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
           {canEditFile && visited.has("config") && (
             <div className={cn("flex h-full flex-col gap-2", tab !== "config" && "hidden")}>
               {p.override_file && (
-                <div role="group" aria-label="File to edit" className="flex shrink-0 items-center gap-3 text-xs">
+                <div role="group" aria-label={t("compose.drawer.config.fileGroupAria")} className="flex shrink-0 items-center gap-3 text-xs">
                   <div className="inline-flex border border-zinc-700">
                     {(["base", "override"] as const).map((k) => {
                       const path = k === "base" ? p.path : p.override_file!;
@@ -424,7 +431,7 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
                       );
                     })}
                   </div>
-                  <span className="text-[11px] text-zinc-500">The override file is merged onto the base file.</span>
+                  <span className="text-[11px] text-zinc-500">{t("compose.drawer.config.overrideNote")}</span>
                 </div>
               )}
               {/* Keyed by file so each editor starts with its own clean state. */}

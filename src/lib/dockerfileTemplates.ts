@@ -4,6 +4,8 @@
  * CMD/ENTRYPOINT, non-root USER, apt/pip hygiene, no secret-named ENV).
  */
 
+import { t } from "../i18n/core.ts";
+
 export interface DockerfileTemplate {
   id: string;
   label: string;
@@ -177,6 +179,24 @@ obj
 `,
   },
 ];
+
+/** Returns templates with localized label and description for UI rendering. */
+export function getDockerfileTemplates(): DockerfileTemplate[] {
+  const keyMap: Record<string, { label: Parameters<typeof t>[0]; desc: Parameters<typeof t>[0] }> = {
+    node: { label: "builder.templates.node.label", desc: "builder.templates.node.description" },
+    python: { label: "builder.templates.python.label", desc: "builder.templates.python.description" },
+    go: { label: "builder.templates.go.label", desc: "builder.templates.go.description" },
+    rust: { label: "builder.templates.rust.label", desc: "builder.templates.rust.description" },
+    java: { label: "builder.templates.java.label", desc: "builder.templates.java.description" },
+    static: { label: "builder.templates.static.label", desc: "builder.templates.static.description" },
+    dotnet: { label: "builder.templates.dotnet.label", desc: "builder.templates.dotnet.description" },
+  };
+  return DOCKERFILE_TEMPLATES.map((tpl) => {
+    const keys = keyMap[tpl.id];
+    if (!keys) return tpl;
+    return { ...tpl, label: t(keys.label), description: t(keys.desc) };
+  });
+}
 
 /** Lines of a .dockerignore that the quick-add chips offer. */
 export const DOCKERIGNORE_CHIPS: readonly string[] = ["node_modules", ".git", "target", "dist", "*.log", ".env"];

@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { t } from "../i18n/core.ts";
 import { api, events } from "./api";
 import {
   getContainerStore,
@@ -154,6 +155,25 @@ function settle(id: string, op: string, group?: string | null) {
   armSweep(SETTLE_MS);
 }
 
+function translateOpVerb(op: string): string {
+  switch (op) {
+    case "start":
+      return t("containers.ops.verb.start");
+    case "stop":
+      return t("containers.ops.verb.stop");
+    case "restart":
+      return t("containers.ops.verb.restart");
+    case "pause":
+      return t("containers.ops.verb.pause");
+    case "unpause":
+      return t("containers.ops.verb.unpause");
+    case "remove":
+      return t("containers.ops.verb.remove");
+    default:
+      return op;
+  }
+}
+
 function applyContainerOp(ev: ContainerOp) {
   switch (ev.phase) {
     case "queued":
@@ -171,8 +191,11 @@ function applyContainerOp(ev: ContainerOp) {
       if (!ev.group) {
         const c = getContainerStore().containers.find((x) => x.id === ev.id);
         notice({
-          title: `Could not ${ev.op} ${c?.name ?? ev.id.slice(0, 12)}`,
-          detail: ev.error ?? "Unknown error",
+          title: t("containers.ops.containerFailedTitle", {
+            action: translateOpVerb(ev.op),
+            target: c?.name ?? ev.id.slice(0, 12),
+          }),
+          detail: ev.error ?? t("containers.ops.unknownError"),
         });
       }
       break;
@@ -185,9 +208,9 @@ function applyGroupOp(ev: GroupOp) {
     // The boot stop pass has no card; only its summary matters.
     return;
   }
-  const t = requestTimers.get(ev.group);
-  if (t) {
-    clearTimeout(t);
+  const timer = requestTimers.get(ev.group);
+  if (timer) {
+    clearTimeout(timer);
     requestTimers.delete(ev.group);
   }
   if (ev.phase === "done" || ev.phase === "failed") {
@@ -205,8 +228,10 @@ function applyGroupOp(ev: GroupOp) {
     const failed = ev.phase === "failed" || (ev.summary ?? "").includes("failed:");
     if (failed) {
       notice({
-        title: `Could not ${ev.op} every container`,
-        detail: ev.summary ?? "Unknown error",
+        title: t("containers.ops.groupFailedTitle", {
+          action: translateOpVerb(ev.op),
+        }),
+        detail: ev.summary ?? t("containers.ops.unknownError"),
       });
     }
     return;

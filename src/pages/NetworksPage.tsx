@@ -1,6 +1,7 @@
 import { useModal } from "../components/ui/ModalContext";
 import { useToast } from "../components/ui/Toast";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
+import { useTranslation } from "../i18n";
 import { motion, AnimatePresence } from "framer-motion";
 import { Network, Plus, Trash2, Search, X } from "lucide-react";
 import { Card } from "../components/ui/Card";
@@ -17,12 +18,6 @@ import { SortControl } from "../components/ui/SortControl";
 import { sortItems } from "../lib/listSort";
 
 const NETWORK_SORT_KEYS = ["name", "driver", "subnet"] as const;
-type NetworkSortKey = (typeof NETWORK_SORT_KEYS)[number];
-const NETWORK_SORT_OPTIONS: { key: NetworkSortKey; label: string }[] = [
-  { key: "name", label: "name" },
-  { key: "driver", label: "driver" },
-  { key: "subnet", label: "subnet" },
-];
 const NETWORK_SORT_GETTERS = {
   name: (n: NetworkItem) => n.name,
   driver: (n: NetworkItem) => n.driver,
@@ -39,8 +34,17 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
   refreshKey,
   daemonState = "Running",
 }) => {
+  const { t } = useTranslation();
   const modal = useModal();
   const toast = useToast();
+  const networkSortOptions = useMemo(
+    () => [
+      { key: "name" as const, label: t("networks.sort.name") },
+      { key: "driver" as const, label: t("networks.sort.driver") },
+      { key: "subnet" as const, label: t("networks.sort.subnet") },
+    ],
+    [t]
+  );
   const [networks, setNetworks] = useState<NetworkItem[]>([]);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
@@ -63,7 +67,7 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
     } catch (e) {
       const msg = String(e);
       setLoadError(msg);
-      toast.error("Failed to load networks", msg);
+      toast.error(t("networks.loadError.toastTitle"), msg);
     } finally {
       setLoading(false);
     }
@@ -87,8 +91,8 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
     if (!name.trim()) return;
     if (gateway.trim() && !subnet.trim()) {
       toast.error(
-        "Validation Error",
-        "A subnet (e.g. 172.28.0.0/16) is required when specifying a gateway."
+        t("networks.validation.title"),
+        t("networks.validation.subnetRequired")
       );
       return;
     }
@@ -107,32 +111,40 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
       resetForm();
       await loadNetworks();
     } catch (err) {
-      toast.error("Create Network Failed", String(err));
+      toast.error(t("networks.create.failedTitle"), String(err));
     } finally {
       setCreating(false);
     }
   };
 
   const handleRemove = async (id: string, netName: string) => {
-    const confirmed = await modal.showConfirm(`Are you sure you want to remove network '${netName}'?`, "Remove Network", "danger");
+    const confirmed = await modal.showConfirm(
+      t("networks.remove.confirmBody", { name: netName }),
+      t("networks.remove.confirmTitle"),
+      "danger"
+    );
     if (!confirmed) return;
     try {
       await api.removeNetwork(id);
       await loadNetworks();
     } catch (err) {
-      toast.error("Remove Network Failed", String(err));
+      toast.error(t("networks.remove.failedTitle"), String(err));
     }
   };
 
   const handlePrune = async () => {
-    const confirmed = await modal.showConfirm("Are you sure you want to prune all unused Docker networks?", "Prune Networks", "warning");
+    const confirmed = await modal.showConfirm(
+      t("networks.prune.confirmBody"),
+      t("networks.prune.confirmTitle"),
+      "warning"
+    );
     if (!confirmed) return;
     try {
       const pruned = await api.pruneNetworks();
-      toast.success("Networks Pruned", `Pruned ${pruned} networks.`);
+      toast.success(t("networks.prune.doneTitle"), t("networks.prune.doneBody", { count: pruned }));
       await loadNetworks();
     } catch (err) {
-      toast.error("Prune Error", String(err));
+      toast.error(t("networks.prune.errorTitle"), String(err));
     }
   };
 
@@ -166,9 +178,9 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
     <div className="p-8 space-y-6 max-w-7xl mx-auto h-full flex flex-col">
       <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold tracking-tight text-white">Networks</h2>
+          <h2 className="text-2xl font-bold tracking-tight text-white">{t("networks.title")}</h2>
           <p className="text-sm text-zinc-400 mt-1">
-            Configure software bridges, subnets, and container network topologies
+            {t("networks.subtitle")}
           </p>
         </div>
 
@@ -177,18 +189,18 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
             <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
             <input
               type="text"
-              placeholder="Search networks..."
+              placeholder={t("networks.searchPlaceholder")}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="w-full h-9 pl-9 pr-4 rounded-none bg-zinc-900 border border-zinc-800 text-sm text-white placeholder-zinc-400 focus:outline-none focus:border-blue-500"
             />
           </div>
 
-          <SortControl value={sort} options={NETWORK_SORT_OPTIONS} onChange={setSort} label="Sort networks" />
+          <SortControl value={sort} options={networkSortOptions} onChange={setSort} label={t("networks.sort.label")} />
 
           <Button variant="outline" size="sm" onClick={handlePrune} className="gap-2">
             <Trash2 className="w-4 h-4 text-rose-400" />
-            <span>Prune</span>
+            <span>{t("networks.prune.button")}</span>
           </Button>
 
           <Button
@@ -201,7 +213,7 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
             className="gap-2"
           >
             <Plus className="w-4 h-4" />
-            <span>Create Network</span>
+            <span>{t("networks.create.button")}</span>
           </Button>
         </div>
       </div>
@@ -211,9 +223,9 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
         {loading && networks.length === 0 && <SkeletonList rows={4} actions={3} />}
         {loadError && (
           <div className="p-4 border border-rose-500/30 bg-rose-500/10 rounded-none flex items-center justify-between gap-3 text-xs text-rose-300">
-            <span className="truncate">Could not load networks: {loadError}</span>
+            <span className="truncate">{t("networks.loadError.inline", { error: loadError })}</span>
             <Button variant="outline" size="sm" onClick={loadNetworks} className="shrink-0">
-              Retry
+              {t("common.app.retry")}
             </Button>
           </div>
         )}
@@ -245,12 +257,12 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
                         </span>
                         {net.protected && (
                           <span className="px-1.5 py-0.5 rounded-none text-[10px] bg-sky-500/10 text-sky-300 border border-sky-500/30">
-                            kind
+                            {t("networks.badge.kind")}
                           </span>
                         )}
                         {isDefault && (
                           <span className="px-1.5 py-0.5 rounded-none text-[10px] bg-zinc-800/80 text-zinc-500">
-                            system
+                            {t("networks.badge.system")}
                           </span>
                         )}
                       </div>
@@ -259,13 +271,13 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
                         {net.subnet && (
                           <>
                             <span>•</span>
-                            <span>Subnet: {net.subnet}</span>
+                            <span>{t("networks.subnetPrefix", { subnet: net.subnet })}</span>
                           </>
                         )}
                         {net.gateway && (
                           <>
                             <span>•</span>
-                            <span>Gateway: {net.gateway}</span>
+                            <span>{t("networks.gatewayPrefix", { gateway: net.gateway })}</span>
                           </>
                         )}
                       </div>
@@ -277,7 +289,7 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
                       variant="ghost"
                       size="icon"
                       onClick={() => handleRemove(net.id, net.name)}
-                      title="Remove Network"
+                      title={t("networks.actions.removeTooltip")}
                       className="text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10"
                     >
                       <Trash2 className="w-4 h-4" />
@@ -293,7 +305,7 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
         {!loading && !loadError && filteredNetworks.length === 0 && (
           <div className="py-16 text-center text-zinc-400">
             <Network className="w-10 h-10 mx-auto text-zinc-400 mb-3" />
-            <p className="font-medium text-white">No networks found</p>
+            <p className="font-medium text-white">{t("networks.empty.title")}</p>
           </div>
         )}
       </div>
@@ -303,17 +315,17 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
         open={modalOpen}
         onClose={() => setModalOpen(false)}
         busy={creating}
-        ariaLabel="Create Network"
+        ariaLabel={t("networks.createModal.title")}
         className="w-full max-w-md bg-zinc-950 border border-zinc-800 rounded-none shadow-2xl p-6 space-y-5"
       >
         <div className="flex items-center justify-between">
-          <h3 className="font-semibold text-lg text-white">Create Network</h3>
+          <h3 className="font-semibold text-lg text-white">{t("networks.createModal.title")}</h3>
           <Button
             variant="ghost"
             size="icon"
             onClick={() => setModalOpen(false)}
             disabled={creating}
-            title="Close"
+            title={t("common.app.close")}
           >
             <X className="w-5 h-5" />
           </Button>
@@ -322,11 +334,11 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
         <form onSubmit={handleCreate} className="space-y-4">
           <div>
             <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-              Network Name *
+              {t("networks.createModal.nameLabel")}
             </label>
             <input
               type="text"
-              placeholder="e.g. app-tier, internal-db"
+              placeholder={t("networks.createModal.namePlaceholder")}
               value={name}
               onChange={(e) => setName(e.target.value)}
               required
@@ -336,27 +348,27 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
 
           <div>
             <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-              Driver
+              {t("networks.createModal.driverLabel")}
             </label>
             <select
               value={driver}
               onChange={(e) => setDriver(e.target.value)}
               className="w-full h-10 px-3 rounded-none bg-zinc-900 border border-zinc-800 text-xs text-white focus:outline-none focus:border-blue-500 cursor-pointer"
             >
-              <option value="bridge" className="bg-zinc-900 text-white">Bridge (Default)</option>
-              <option value="macvlan" className="bg-zinc-900 text-white">Macvlan</option>
-              <option value="ipvlan" className="bg-zinc-900 text-white">IPvlan</option>
-              <option value="overlay" className="bg-zinc-900 text-white">Overlay</option>
+              <option value="bridge" className="bg-zinc-900 text-white">{t("networks.createModal.driverBridge")}</option>
+              <option value="macvlan" className="bg-zinc-900 text-white">{t("networks.createModal.driverMacvlan")}</option>
+              <option value="ipvlan" className="bg-zinc-900 text-white">{t("networks.createModal.driverIpvlan")}</option>
+              <option value="overlay" className="bg-zinc-900 text-white">{t("networks.createModal.driverOverlay")}</option>
             </select>
           </div>
 
           <div>
             <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-              Subnet (Optional)
+              {t("networks.createModal.subnetLabel")}
             </label>
             <input
               type="text"
-              placeholder="e.g. 172.28.0.0/16"
+              placeholder={t("networks.createModal.subnetPlaceholder")}
               value={subnet}
               onChange={(e) => setSubnet(e.target.value)}
               className="w-full h-10 px-3.5 rounded-none bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500"
@@ -365,18 +377,18 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
 
           <div>
             <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-              Gateway (Optional)
+              {t("networks.createModal.gatewayLabel")}
             </label>
             <input
               type="text"
-              placeholder="e.g. 172.28.0.1"
+              placeholder={t("networks.createModal.gatewayPlaceholder")}
               value={gateway}
               onChange={(e) => setGateway(e.target.value)}
               className="w-full h-10 px-3.5 rounded-none bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500"
             />
             {gateway.trim() && !subnet.trim() && (
               <p className="text-[11px] text-amber-400 mt-1">
-                A subnet is required when specifying a gateway.
+                {t("networks.createModal.gatewayHint")}
               </p>
             )}
           </div>
@@ -389,7 +401,7 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
                 onChange={(e) => setInternal(e.target.checked)}
                 className="rounded-none border-zinc-700 bg-zinc-900"
               />
-              <span>Internal (restrict external access)</span>
+              <span>{t("networks.createModal.internal")}</span>
             </label>
             <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
               <input
@@ -398,16 +410,16 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
                 onChange={(e) => setAttachable(e.target.checked)}
                 className="rounded-none border-zinc-700 bg-zinc-900"
               />
-              <span>Attachable (allow manual container attachment)</span>
+              <span>{t("networks.createModal.attachable")}</span>
             </label>
           </div>
 
           <div className="pt-2 flex justify-end gap-3">
             <Button type="button" variant="ghost" onClick={() => setModalOpen(false)} disabled={creating}>
-              Cancel
+              {t("common.app.cancel")}
             </Button>
             <Button type="submit" variant="primary" isLoading={creating}>
-              Create
+              {t("common.app.create")}
             </Button>
           </div>
         </form>

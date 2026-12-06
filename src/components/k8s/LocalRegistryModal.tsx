@@ -7,6 +7,7 @@ import { useModal } from "../ui/ModalContext";
 import { useToast } from "../ui/Toast";
 import { api } from "../../lib/api";
 import type { KindCluster, LocalRegistryStatus } from "../../types";
+import { useTranslation } from "../../i18n";
 
 interface LocalRegistryModalProps {
   clusters: KindCluster[];
@@ -18,6 +19,7 @@ interface LocalRegistryModalProps {
  * see which clusters use it and what it holds, and connect running clusters.
  */
 export function LocalRegistryModal({ clusters, onClose }: LocalRegistryModalProps) {
+  const { t } = useTranslation();
   const modal = useModal();
   const toast = useToast();
   const [status, setStatus] = useState<LocalRegistryStatus | null>(null);
@@ -60,45 +62,55 @@ export function LocalRegistryModal({ clusters, onClose }: LocalRegistryModalProp
     try {
       ok = await modal.showConfirm(
         deleteData
-          ? "Remove the local registry and delete every image pushed to it? Clusters connected to it lose those images. This cannot be undone."
-          : "Remove the local registry container? Its images are kept, and Start brings the registry back with them.",
-        "Remove Local Registry",
+          ? t("kubernetes.registry.removeConfirmWithData")
+          : t("kubernetes.registry.removeConfirmKeepData"),
+        t("kubernetes.registry.removeTitle"),
         "danger"
       );
     } finally {
       setConfirmOpen(false);
     }
     if (!ok) return;
-    await run("remove", "Remove failed", () => api.removeLocalRegistry(deleteData), "Registry removed");
+    await run(
+      "remove",
+      t("kubernetes.registry.removeFailed"),
+      () => api.removeLocalRegistry(deleteData),
+      t("kubernetes.registry.removedToast")
+    );
   };
 
   const connected = new Set(status?.connectedClusters ?? []);
   const toConnect = clusters.filter((c) => c.running && !connected.has(c.name));
   const registryState = status?.running ? "Running" : status?.exists ? "Stopped" : "Not created";
+  const registryStateLabel = status?.running
+    ? t("common.status.running")
+    : status?.exists
+      ? t("common.status.stopped")
+      : t("kubernetes.registry.notCreated");
 
   return (
     <ModalShell
       open
       onClose={onClose}
       busy={busy !== null || confirmOpen}
-      ariaLabel="Local registry"
+      ariaLabel={t("kubernetes.registry.modalAria")}
       className="flex max-h-[85vh] w-[min(640px,94vw)] flex-col rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
     >
       <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
           <div className="flex min-w-0 items-center gap-2.5">
             <Package className="h-4 w-4 shrink-0 text-blue-400" />
             <div className="min-w-0">
-              <p className="text-sm font-semibold text-white">Local registry</p>
+              <p className="text-sm font-semibold text-white">{t("kubernetes.registry.title")}</p>
               <p className="text-[11px] text-zinc-500">
-                Shared by every cluster that connects; images stay on this machine.
+                {t("kubernetes.registry.subtitle")}
               </p>
             </div>
           </div>
           <Button
             variant="ghost"
             size="icon"
-            title="Close"
-            aria-label="Close"
+            title={t("common.app.close")}
+            aria-label={t("common.app.close")}
             onClick={onClose}
             disabled={busy !== null}
             className="h-7 w-7 rounded-none text-zinc-400"
@@ -117,7 +129,7 @@ export function LocalRegistryModal({ clusters, onClose }: LocalRegistryModalProp
           {!status && !loadError && (
             <p className="flex items-center gap-2 text-xs text-zinc-500">
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              Reading registry status…
+              {t("kubernetes.registry.readingStatus")}
             </p>
           )}
 
@@ -126,7 +138,7 @@ export function LocalRegistryModal({ clusters, onClose }: LocalRegistryModalProp
               <div className="flex flex-wrap items-center justify-between gap-3 border border-zinc-800 bg-zinc-950 px-3 py-3">
                 <div className="min-w-0 space-y-1.5">
                   <div className="flex items-center gap-2">
-                    <StatusBadge status={registryState} />
+                    <StatusBadge status={registryState} label={registryStateLabel} />
                     <span className="font-mono text-xs text-zinc-300">{status.host}</span>
                   </div>
                   <p className="truncate font-mono text-[11px] text-zinc-500">{status.image}</p>
@@ -135,8 +147,8 @@ export function LocalRegistryModal({ clusters, onClose }: LocalRegistryModalProp
                   <Button
                     variant="ghost"
                     size="icon"
-                    title="Refresh status"
-                    aria-label="Refresh status"
+                    title={t("kubernetes.registry.refreshStatus")}
+                    aria-label={t("kubernetes.registry.refreshStatus")}
                     disabled={busy !== null}
                     onClick={() => void load()}
                     className="h-8 w-8 rounded-none"
@@ -151,11 +163,16 @@ export function LocalRegistryModal({ clusters, onClose }: LocalRegistryModalProp
                       isLoading={busy === "start"}
                       disabled={busy !== null}
                       onClick={() =>
-                        run("start", "Could not start the registry", () => api.ensureLocalRegistry(), "Registry running")
+                        run(
+                          "start",
+                          t("kubernetes.registry.startFailed"),
+                          () => api.ensureLocalRegistry(),
+                          t("kubernetes.registry.runningToast")
+                        )
                       }
                     >
                       <Play className="h-3.5 w-3.5" />
-                      Start
+                      {t("kubernetes.registry.start")}
                     </Button>
                   )}
                 </div>
@@ -171,7 +188,7 @@ export function LocalRegistryModal({ clusters, onClose }: LocalRegistryModalProp
                       onChange={(e) => setDeleteData(e.target.checked)}
                       className="h-3.5 w-3.5 accent-rose-500"
                     />
-                    Also delete the image data
+                    {t("kubernetes.registry.deleteData")}
                   </label>
                   <Button
                     variant="outline"
@@ -182,15 +199,15 @@ export function LocalRegistryModal({ clusters, onClose }: LocalRegistryModalProp
                     onClick={removeRegistry}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    Remove registry
+                    {t("kubernetes.registry.removeBtn")}
                   </Button>
                 </div>
               )}
 
               <section className="space-y-2">
-                <h4 className="text-[10px] uppercase tracking-wider text-zinc-500">Connected clusters</h4>
+                <h4 className="text-[10px] uppercase tracking-wider text-zinc-500">{t("kubernetes.registry.connectedClusters")}</h4>
                 {status.connectedClusters.length === 0 ? (
-                  <p className="text-xs text-zinc-500">No cluster is connected yet.</p>
+                  <p className="text-xs text-zinc-500">{t("kubernetes.registry.noConnected")}</p>
                 ) : (
                   <div className="flex flex-wrap gap-1.5">
                     {status.connectedClusters.map((name) => (
@@ -217,20 +234,20 @@ export function LocalRegistryModal({ clusters, onClose }: LocalRegistryModalProp
                           disabled={busy !== null || !status.running}
                           title={
                             status.running
-                              ? `Connect ${c.name} to the local registry`
-                              : "Start the registry first"
+                              ? t("kubernetes.registry.connectTitle", { name: c.name })
+                              : t("kubernetes.registry.startFirstTitle")
                           }
                           onClick={() =>
                             run(
                               `connect:${c.name}`,
-                              "Connect failed",
+                              t("kubernetes.registry.connectFailed"),
                               () => api.connectRegistryToCluster(c.name),
-                              `${c.name} connected`
+                              t("kubernetes.registry.connectedToast", { name: c.name })
                             )
                           }
                         >
                           <Plug className="h-3.5 w-3.5" />
-                          Connect
+                          {t("kubernetes.registry.connectBtn")}
                         </Button>
                       </li>
                     ))}
@@ -239,11 +256,11 @@ export function LocalRegistryModal({ clusters, onClose }: LocalRegistryModalProp
               </section>
 
               <section className="space-y-2">
-                <h4 className="text-[10px] uppercase tracking-wider text-zinc-500">Repositories</h4>
+                <h4 className="text-[10px] uppercase tracking-wider text-zinc-500">{t("kubernetes.registry.repositories")}</h4>
                 {status.repositories.length === 0 ? (
                   <p className="text-xs text-zinc-500">
-                    Nothing pushed yet. Use Images → Push to local registry, then reference the image as{" "}
-                    <span className="font-mono">localhost:5001/name:tag</span> in a connected cluster.
+                    {t("kubernetes.registry.noReposBefore")}{" "}
+                    <span className="font-mono">localhost:5001/name:tag</span> {t("kubernetes.registry.noReposAfter")}
                   </p>
                 ) : (
                   <ul className="max-h-48 divide-y divide-zinc-800 overflow-y-auto border border-zinc-800 font-mono text-xs text-zinc-300">

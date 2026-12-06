@@ -384,7 +384,10 @@ export interface AppConfig {
   cli_bridge_set_default: boolean;
   cli_bridge_prev_context: string;
   data_root?: string;
+  /** UI Theme preference: "system" | "dark" | "light". */
   theme?: string;
+  /** UI Language preference: "en" | "vi". */
+  language?: string;
   /** Close the window to the tray instead of quitting; the engine keeps running. */
   close_to_tray?: boolean;
   /** Register an autostart entry so the app comes up at login. */

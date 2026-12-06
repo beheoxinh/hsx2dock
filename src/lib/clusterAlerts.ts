@@ -2,18 +2,19 @@
  * Pure helpers for cluster incident alerts. No React, no IPC.
  */
 import type { ClusterAlert, ClusterAlertKind, K8sAlertPrefs } from "../types";
+import { t, type TranslationKey } from "../i18n/core.ts";
 
 /** Re-fetch interval for the alerts panel while the document is visible. */
 export const ALERTS_REFRESH_MS = 30_000;
 
-const KIND_LABELS: Record<ClusterAlertKind, string> = {
-  "crash-loop": "Crash loop",
-  "image-pull": "Image pull",
-  oom: "OOM kill",
-  "restart-spike": "Restart spike",
-  "node-not-ready": "Node not ready",
-  "api-down": "API server down",
-  "pvc-pending": "PVC pending",
+const KIND_KEYS: Record<ClusterAlertKind, TranslationKey> = {
+  "crash-loop": "kubernetes.lib.alerts.crashLoop",
+  "image-pull": "kubernetes.lib.alerts.imagePull",
+  oom: "kubernetes.lib.alerts.oom",
+  "restart-spike": "kubernetes.lib.alerts.restartSpike",
+  "node-not-ready": "kubernetes.lib.alerts.nodeNotReady",
+  "api-down": "kubernetes.lib.alerts.apiDown",
+  "pvc-pending": "kubernetes.lib.alerts.pvcPending",
 };
 
 const PREF_KEYS: Record<ClusterAlertKind, keyof K8sAlertPrefs> = {
@@ -27,7 +28,7 @@ const PREF_KEYS: Record<ClusterAlertKind, keyof K8sAlertPrefs> = {
 };
 
 export function alertKindLabel(kind: ClusterAlertKind): string {
-  return KIND_LABELS[kind];
+  return t(KIND_KEYS[kind]);
 }
 
 export function alertPrefKey(kind: ClusterAlertKind): keyof K8sAlertPrefs {
@@ -63,6 +64,6 @@ export function alertTooltip(alerts: readonly ClusterAlert[], max = 6): string {
   const lines = alerts
     .slice(0, max)
     .map((a) => `${alertKindLabel(a.kind)} ${a.object}: ${a.message}`.replace(/\s*\n\s*/g, " "));
-  if (alerts.length > max) lines.push(`+${alerts.length - max} more`);
+  if (alerts.length > max) lines.push(t("kubernetes.lib.alerts.more", { count: alerts.length - max }));
   return lines.join("\n");
 }

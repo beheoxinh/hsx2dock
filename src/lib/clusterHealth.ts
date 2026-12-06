@@ -1,4 +1,5 @@
 import type { KindCluster } from "../types";
+import { t } from "../i18n/core.ts";
 
 /** Colour vocabulary shared by `StatusBadge` and the header health summary. */
 export type HealthTone = "neutral" | "success" | "warning" | "danger" | "info";
@@ -38,11 +39,11 @@ export const summarizeClusters = (
   const clusterLabel =
     total === 0
       ? engineRunning
-        ? "None"
+        ? t("kubernetes.lib.health.none")
         : "—"
       : running === total
-        ? `${running} Running`
-        : `${running}/${total} Running`;
+        ? t("kubernetes.lib.health.runningCount", { count: running })
+        : t("kubernetes.lib.health.runningRatio", { running, total });
 
   const clusterTone: HealthTone =
     running === 0 ? "neutral" : running === total ? "success" : "warning";
@@ -59,7 +60,7 @@ export const summarizeClusters = (
     !podsKnown || totalPods === 0
       ? null
       : {
-          label: `${runningPods}/${totalPods} Pods`,
+          label: t("kubernetes.lib.health.podsRatio", { running: runningPods, total: totalPods }),
           tone: runningPods === totalPods ? "success" : "info",
         };
 
@@ -69,24 +70,36 @@ export const summarizeClusters = (
     apiReported.length === 0
       ? null
       : {
-          label: apiDown > 0 ? `API ${apiDown} down` : "API Ready",
+          label: apiDown > 0 ? t("kubernetes.lib.health.apiDown", { count: apiDown }) : t("kubernetes.lib.health.apiReady"),
           tone: apiDown > 0 ? "danger" : "success",
         };
 
   const detail = total
     ? clusters
         .map((c) => {
-          const bits = [`${c.name}: ${c.running ? "running" : "stopped"}`];
+          const stateLabel = c.running
+            ? t("kubernetes.lib.health.clusterRunning")
+            : t("kubernetes.lib.health.clusterStopped");
+          const bits = [`${c.name}: ${stateLabel}`];
           if (c.running && c.pod_count != null) {
-            bits.push(`${c.running_pod_count ?? 0}/${c.pod_count} pods`);
+            bits.push(
+              t("kubernetes.lib.health.detailPods", {
+                running: c.running_pod_count ?? 0,
+                total: c.pod_count,
+              })
+            );
           }
           if (c.running && c.api_ready != null) {
-            bits.push(c.api_ready ? "API ready" : "API unreachable");
+            bits.push(
+              c.api_ready
+                ? t("kubernetes.lib.health.detailApiReady")
+                : t("kubernetes.lib.health.detailApiUnreachable")
+            );
           }
           return bits.join(" · ");
         })
         .join("\n")
-    : "No kind clusters";
+    : t("kubernetes.lib.health.noClusters");
 
   return {
     clusters: {

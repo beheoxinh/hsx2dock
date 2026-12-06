@@ -6,6 +6,7 @@ import { useToast } from "../ui/Toast";
 import { api } from "../../lib/api";
 import { refreshProjects } from "../../lib/builderStore";
 import { emptyProject } from "../../lib/builderProject";
+import { useTranslation } from "../../i18n";
 import type { BuildProject } from "../../types";
 
 /**
@@ -19,6 +20,7 @@ export const ProjectDialog: React.FC<{
   onSaved: (project: BuildProject) => void;
 }> = ({ project, onClose, onSaved }) => {
   const toast = useToast();
+  const { t } = useTranslation();
   const [saving, setSaving] = useState(false);
   const editing = project !== null;
 
@@ -26,11 +28,11 @@ export const ProjectDialog: React.FC<{
     setSaving(true);
     try {
       const saved = await api.builderSaveProject(next);
-      toast.success(editing ? "Project saved" : "Project created", saved.name);
+      toast.success(editing ? t("builder.drawer.projectSaved") : t("builder.dialog.projectCreated"), saved.name);
       await refreshProjects();
       onSaved(saved);
     } catch (e) {
-      toast.error("Could not save the project", String(e));
+      toast.error(t("builder.drawer.saveFailed"), String(e));
     } finally {
       setSaving(false);
     }
@@ -38,8 +40,8 @@ export const ProjectDialog: React.FC<{
 
   return (
     <DialogShell
-      title={editing ? `Edit ${project.name}` : "New build project"}
-      subtitle="Context, Dockerfile, tag templates and build options"
+      title={editing ? t("builder.dialog.editTitle", { name: project.name }) : t("builder.dialog.newTitle")}
+      subtitle={t("builder.dialog.subtitle")}
       icon={editing ? <Pencil className="h-4 w-4" /> : <FilePlus2 className="h-4 w-4" />}
       onClose={onClose}
       className="max-w-3xl"
@@ -47,7 +49,7 @@ export const ProjectDialog: React.FC<{
       <ProjectForm
         initial={project ?? emptyProject()}
         saving={saving}
-        submitLabel={editing ? "Save project" : "Create project"}
+        submitLabel={editing ? t("builder.form.saveProject") : t("builder.form.createProject")}
         onSubmit={save}
         onCancel={onClose}
       />

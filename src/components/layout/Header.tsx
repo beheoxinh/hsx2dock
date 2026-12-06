@@ -6,6 +6,7 @@ import { StatusBadge } from "../ui/StatusBadge";
 import { summarizeClusters } from "../../lib/clusterHealth";
 import { api } from "../../lib/api";
 import { useTheme } from "../../lib/theme";
+import { useTranslation } from "../../i18n";
 import type { DaemonState, KindCluster } from "../../types";
 
 interface HeaderProps {
@@ -27,6 +28,7 @@ export const Header = React.memo<HeaderProps>(function Header({
   const isRunning = daemonState === "Running";
   const stateStr = typeof daemonState === "string" ? daemonState : "Error";
   const { effective, setTheme } = useTheme();
+  const { lang, setLanguage, t } = useTranslation();
   const isDark = effective === "dark";
   const [clusters, setClusters] = useState<KindCluster[]>([]);
 
@@ -90,22 +92,28 @@ export const Header = React.memo<HeaderProps>(function Header({
     setTheme(isDark ? "light" : "dark");
   };
 
+  const toggleLanguage = () => {
+    const next = lang === "en" ? "vi" : "en";
+    setLanguage(next);
+    api.patchAppConfig({ language: next }).catch(() => {});
+  };
+
   return (
     <header className="h-16 px-6 bg-zinc-950/95 border-b border-zinc-800/80 flex items-center justify-between select-none z-10">
       <div className="flex items-center gap-5">
         <div className="flex items-center gap-2.5">
-          <span className="text-xs font-medium text-zinc-400">Docker Daemon:</span>
+          <span className="text-xs font-medium text-zinc-400">{t("common.header.daemonLabel")}</span>
           <StatusBadge status={stateStr} pulse={isRunning} />
         </div>
 
         <div className="flex items-center gap-2.5">
-          <span className="text-xs font-medium text-zinc-400">K8s Clusters:</span>
+          <span className="text-xs font-medium text-zinc-400">{t("common.header.k8sLabel")}</span>
           <button
             type="button"
             onClick={onOpenClusters}
             disabled={!onOpenClusters}
             title={health.detail}
-            aria-label={`Kubernetes clusters: ${health.clusters.label}`}
+            aria-label={t("common.header.k8sAria", { label: health.clusters.label })}
             className="rounded-none transition-opacity hover:opacity-80 disabled:cursor-default disabled:hover:opacity-100"
           >
             <StatusBadge
@@ -117,12 +125,12 @@ export const Header = React.memo<HeaderProps>(function Header({
 
           {/* Per-cluster health only appears once there is something to report. */}
           {health.pods && (
-            <span title={`${health.pods.label} across all clusters`}>
+            <span title={t("common.header.podsTitle", { label: health.pods.label })}>
               <StatusBadge status={health.pods.label} tone={health.pods.tone} />
             </span>
           )}
           {health.api && (
-            <span title="Whether each running cluster's API server answers /readyz">
+            <span title={t("common.header.apiTitle")}>
               <StatusBadge status={health.api.label} tone={health.api.tone} />
             </span>
           )}
@@ -132,9 +140,20 @@ export const Header = React.memo<HeaderProps>(function Header({
       <div className="flex shrink-0 items-center gap-3">
         <Button
           variant="ghost"
+          size="sm"
+          onClick={toggleLanguage}
+          title={t("common.header.switchLang")}
+          aria-label={t("common.header.switchLang")}
+          className="h-8 px-2 text-[11px] font-semibold tracking-wider text-zinc-300 hover:text-white border border-zinc-800/80"
+        >
+          {lang.toUpperCase()}
+        </Button>
+
+        <Button
+          variant="ghost"
           size="icon"
           onClick={toggleTheme}
-          title={isDark ? "Switch to Light Mode" : "Switch to Dark Mode"}
+          title={isDark ? t("common.header.switchToLight") : t("common.header.switchToDark")}
           className="text-zinc-400 hover:text-white"
         >
           {isDark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-indigo-400" />}
@@ -145,7 +164,7 @@ export const Header = React.memo<HeaderProps>(function Header({
             variant="ghost"
             size="icon"
             onClick={onRefresh}
-            title="Refresh Data"
+            title={t("common.header.refreshData")}
             className="text-zinc-400 hover:text-white"
           >
             <RefreshCw className="w-4 h-4" />
@@ -160,7 +179,7 @@ export const Header = React.memo<HeaderProps>(function Header({
           className="gap-2 font-medium shadow-lg"
         >
           <Power className="w-3.5 h-3.5" />
-          <span>{isRunning ? "Stop Daemon" : "Start Daemon"}</span>
+          <span>{isRunning ? t("common.header.stopDaemon") : t("common.header.startDaemon")}</span>
         </Button>
       </div>
     </header>

@@ -3,6 +3,7 @@ import { Cloud, HardDrive } from "lucide-react";
 import { Button } from "../ui/Button";
 import { useToast } from "../ui/Toast";
 import { api, events } from "../../lib/api";
+import { useTranslation } from "../../i18n";
 import type { EndpointStatus } from "../../types";
 
 /**
@@ -14,6 +15,7 @@ import type { EndpointStatus } from "../../types";
  */
 export const RemoteEndpointBanner: React.FC = () => {
   const toast = useToast();
+  const { t } = useTranslation();
   const [active, setActive] = useState<EndpointStatus | null>(null);
   const [switching, setSwitching] = useState(false);
 
@@ -50,10 +52,10 @@ export const RemoteEndpointBanner: React.FC = () => {
     try {
       setSwitching(true);
       await api.setActiveEndpoint("local");
-      toast.success("Switched to bundled engine");
+      toast.success(t("common.remote.switchedToast"));
       await load();
     } catch (e) {
-      toast.error("Could not switch back", String(e));
+      toast.error(t("common.remote.switchFailed"), String(e));
     } finally {
       setSwitching(false);
     }
@@ -64,11 +66,11 @@ export const RemoteEndpointBanner: React.FC = () => {
       <div className="flex min-w-0 items-center gap-2 text-xs">
         <Cloud className="h-3.5 w-3.5 shrink-0 text-amber-400" />
         <span className="truncate text-amber-200">
-          Remote endpoint <span className="font-medium">{active.name}</span> — engine
-          management is disabled
+          {t("common.remote.banner")} <span className="font-medium">{active.name}</span> —{" "}
+          {t("common.remote.disabled")}
         </span>
         {!active.reachable && (
-          <span className="shrink-0 text-rose-400">· unreachable</span>
+          <span className="shrink-0 text-rose-400">{t("common.remote.unreachable")}</span>
         )}
       </div>
       <Button
@@ -79,7 +81,7 @@ export const RemoteEndpointBanner: React.FC = () => {
         className="shrink-0 text-[11px] text-amber-200 hover:text-white"
       >
         <HardDrive className="h-3.5 w-3.5" />
-        Switch to local
+        {t("common.remote.switchToLocal")}
       </Button>
     </div>
   );

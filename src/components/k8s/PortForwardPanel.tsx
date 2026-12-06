@@ -8,18 +8,26 @@ import { useModal, type ModalChoice } from "../ui/ModalContext";
 import { api, openExternalUrl } from "../../lib/api";
 import type { PortForwardInfo } from "../../types";
 import { forwardStatusTone } from "../../lib/portForward";
+import { useTranslation, type TranslationKey } from "../../i18n";
 
 const POLL_MS = 5000;
 
 const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const FORWARD_STATUS_KEYS: Record<string, TranslationKey> = {
+  active: "kubernetes.portForward.status.active",
+  reconnecting: "kubernetes.portForward.status.reconnecting",
+  starting: "kubernetes.portForward.status.starting",
+  error: "kubernetes.portForward.status.error",
+  stopped: "kubernetes.portForward.status.stopped",
+};
 
 /** Lists the port-forwards of one cluster, with copy, open and stop actions. */
 export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
   cluster,
   refreshKey,
 }) => {
+  const { t } = useTranslation();
   const toast = useToast();
   const modal = useModal();
   const [items, setItems] = useState<PortForwardInfo[] | null>(null);
@@ -86,9 +94,9 @@ export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }
   const copyUrl = async (info: PortForwardInfo) => {
     try {
       await navigator.clipboard.writeText(info.url);
-      toast.success("URL copied", info.url);
+      toast.success(t("kubernetes.portForward.panel.urlCopied"), info.url);
     } catch (e) {
-      toast.error("Copy failed", errorText(e));
+      toast.error(t("kubernetes.page.copyFailed"), errorText(e));
     }
   };
 
@@ -96,7 +104,7 @@ export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }
     try {
       await openExternalUrl(info.url);
     } catch (e) {
-      toast.error("Could not open URL", errorText(e));
+      toast.error(t("kubernetes.portForward.panel.openFailed"), errorText(e));
     }
   };
 
@@ -105,24 +113,24 @@ export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }
     const choices: ModalChoice[] = [
       {
         value: "stop",
-        label: "Stop",
+        label: t("kubernetes.portForward.panel.stopChoiceStop"),
         hint: info.autoStart
-          ? "Stops the forward now. It stays saved and starts again with the cluster."
-          : "Stops the forward now.",
+          ? t("kubernetes.portForward.panel.stopHintAuto")
+          : t("kubernetes.portForward.panel.stopHintOnce"),
       },
     ];
     if (info.autoStart) {
       choices.push({
         value: "forget",
-        label: "Stop and forget",
+        label: t("kubernetes.portForward.panel.stopChoiceForget"),
         variant: "danger",
-        hint: "Stops the forward and removes its saved auto-start entry.",
+        hint: t("kubernetes.portForward.panel.forgetHint"),
       });
     }
     const choice = await modal.showChoice(
-      `Stop the port-forward ${target}?`,
+      t("kubernetes.portForward.panel.stopConfirmMsg", { target }),
       choices,
-      "Stop port-forward",
+      t("kubernetes.portForward.panel.stopConfirmTitle"),
       "warning"
     );
     if (choice !== "stop" && choice !== "forget") return;
@@ -130,9 +138,13 @@ export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }
     setStoppingId(info.id);
     try {
       await api.stopPortForward(info.id, choice === "forget");
-      toast.info(choice === "forget" ? "Port-forward stopped and forgotten" : "Port-forward stopped");
+      toast.info(
+        choice === "forget"
+          ? t("kubernetes.portForward.panel.stoppedForgottenToast")
+          : t("kubernetes.portForward.panel.stoppedToast")
+      );
     } catch (e) {
-      toast.error("Could not stop port-forward", errorText(e));
+      toast.error(t("kubernetes.portForward.panel.stopFailed"), errorText(e));
     } finally {
       setStoppingId(null);
       await load();
@@ -142,10 +154,16 @@ export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }
   const loading = items === null && error === null;
 
   return (
-    <section className="space-y-3" aria-label="Port-forwards">
+    <section className="space-y-3" aria-label={t("kubernetes.portForward.panel.title")}>
       <div className="flex items-center justify-between">
-        <h3 className="text-sm font-semibold text-white">Port-forwards</h3>
-        {items && <span className="text-xs text-zinc-500">{plural(items.length, "forward")}</span>}
+        <h3 className="text-sm font-semibold text-white">{t("kubernetes.portForward.panel.title")}</h3>
+        {items && (
+          <span className="text-xs text-zinc-500">
+            {items.length === 1
+              ? t("kubernetes.portForward.panel.countOne")
+              : t("kubernetes.portForward.panel.countMany", { count: items.length })}
+          </span>
+        )}
       </div>
 
       {error && (
@@ -173,7 +191,7 @@ export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }
 
       {items && items.length === 0 && (
         <div className="rounded-none border border-zinc-800 bg-zinc-900/60 px-4 py-6 text-center text-sm text-zinc-500">
-          No port-forwards for this cluster. Use Forward on a service or pod.
+          {t("kubernetes.portForward.panel.empty")}
         </div>
       )}
 
@@ -181,10 +199,12 @@ export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }
         <ul className="rounded-none border border-zinc-800 bg-zinc-900/60 divide-y divide-zinc-800">
           {items.map((info) => {
             const target = `${info.kind}/${info.namespace}/${info.name}:${info.remotePort}`;
+            const statusKey = FORWARD_STATUS_KEYS[info.status];
             return (
               <li key={info.id} className="flex items-center gap-3 px-4 py-3 min-w-0">
                 <StatusBadge
                   status={info.status}
+                  label={statusKey ? t(statusKey) : info.status}
                   tone={forwardStatusTone(info.status)}
                   className="rounded-none shrink-0"
                 />
@@ -195,7 +215,7 @@ export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }
                     </span>
                     {info.autoStart && (
                       <span className="shrink-0 rounded-none border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[11px] text-sky-400">
-                        auto-start
+                        {t("kubernetes.portForward.panel.autoStartBadge")}
                       </span>
                     )}
                   </div>
@@ -211,7 +231,11 @@ export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }
                     >
                       {info.url}
                     </a>
-                    <span className="shrink-0">{plural(info.restarts, "restart")}</span>
+                    <span className="shrink-0">
+                      {info.restarts === 1
+                        ? t("kubernetes.portForward.panel.restartOne")
+                        : t("kubernetes.portForward.panel.restartMany", { count: info.restarts })}
+                    </span>
                   </div>
                   {info.message && (
                     <p
@@ -230,8 +254,8 @@ export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }
                     variant="ghost"
                     size="icon"
                     className="rounded-none"
-                    title="Copy URL"
-                    aria-label="Copy URL"
+                    title={t("kubernetes.portForward.panel.copyUrl")}
+                    aria-label={t("kubernetes.portForward.panel.copyUrl")}
                     onClick={() => void copyUrl(info)}
                   >
                     <Copy className="w-4 h-4" />
@@ -240,8 +264,8 @@ export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }
                     variant="ghost"
                     size="icon"
                     className="rounded-none"
-                    title="Open in browser"
-                    aria-label="Open in browser"
+                    title={t("kubernetes.portForward.panel.openBrowser")}
+                    aria-label={t("kubernetes.portForward.panel.openBrowser")}
                     onClick={() => void openUrl(info)}
                   >
                     <ExternalLink className="w-4 h-4" />
@@ -250,8 +274,8 @@ export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }
                     variant="ghost"
                     size="icon"
                     className="rounded-none hover:text-rose-400"
-                    title="Stop port-forward"
-                    aria-label="Stop port-forward"
+                    title={t("kubernetes.portForward.panel.stopTitle")}
+                    aria-label={t("kubernetes.portForward.panel.stopTitle")}
                     disabled={stoppingId === info.id}
                     onClick={() => void stop(info)}
                   >

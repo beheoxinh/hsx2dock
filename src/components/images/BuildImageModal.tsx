@@ -18,6 +18,7 @@ import { Button } from "../ui/Button";
 import { TerminalViewer } from "../ui/TerminalViewer";
 import { useToast } from "../ui/Toast";
 import { api, disposeListener, events } from "../../lib/api";
+import { useTranslation } from "../../i18n";
 
 /** Build log lines kept in memory (and in the terminal view). */
 const MAX_BUILD_LINES = 2000;
@@ -90,6 +91,7 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
   onSuccess,
   onRunImage,
 }) => {
+  const { t } = useTranslation();
   const toast = useToast();
 
   const [contextDir, setContextDir] = useState("");
@@ -225,7 +227,7 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
             setImageId(payload.image_id);
             setPhase("succeeded");
             onSuccess(payload.tag);
-            toast.success("Image built", payload.tag);
+            toast.success(t("images.build.toastSuccessTitle"), payload.tag);
           }
         }
       })
@@ -274,7 +276,7 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
       setLines([]);
       setFailure(null);
       setImageId(null);
-      setStatus("Starting");
+      setStatus(t("images.build.statusStarting"));
       pinnedRef.current = true;
       setElapsed(0);
       setStartedAt(Date.now());
@@ -283,7 +285,7 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
       await api.buildImage(req);
     } catch (e) {
       setPhase("form");
-      toast.error("Build failed to start", String(e));
+      toast.error(t("images.build.toastStartFailed"), String(e));
     }
   };
 
@@ -291,13 +293,13 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
     try {
       await api.cancelImageBuild();
     } catch (e) {
-      toast.error("Could not cancel", String(e));
+      toast.error(t("images.build.toastCancelFailed"), String(e));
     }
   };
 
   const handleClose = async () => {
     if (running) {
-      const ok = window.confirm("Stop the running build and close?");
+      const ok = window.confirm(t("images.build.confirmCloseRunning"));
       if (!ok) return;
       try {
         await api.cancelImageBuild();
@@ -313,7 +315,7 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
       return (
         <span className="flex items-center gap-1.5 text-xs font-medium text-cyan-400">
           <Hammer className="h-3.5 w-3.5 animate-pulse" />
-          Building
+          {t("images.build.statusBuilding")}
         </span>
       );
     }
@@ -321,7 +323,7 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
       return (
         <span className="flex items-center gap-1.5 text-xs font-semibold text-emerald-400">
           <CheckCircle className="h-3.5 w-3.5" />
-          Finished
+          {t("images.build.statusFinished")}
         </span>
       );
     }
@@ -329,12 +331,12 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
       return (
         <span className="flex items-center gap-1.5 text-xs font-semibold text-rose-400">
           <XCircle className="h-3.5 w-3.5" />
-          Failed
+          {t("images.build.statusFailed")}
         </span>
       );
     }
     if (phase === "cancelled") {
-      return <span className="text-xs font-semibold text-amber-400">Cancelled</span>;
+      return <span className="text-xs font-semibold text-amber-400">{t("images.build.statusCancelled")}</span>;
     }
     return null;
   };
@@ -355,10 +357,10 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
       >
         <div className="flex shrink-0 items-center justify-between border-b border-zinc-800 px-5 py-3.5">
           <div className="flex items-center gap-3">
-            <h3 className="text-lg font-semibold text-white">Build Image</h3>
+            <h3 className="text-lg font-semibold text-white">{t("images.build.title")}</h3>
             {statusPill()}
           </div>
-          <Button variant="ghost" size="icon" onClick={handleClose} title="Close">
+          <Button variant="ghost" size="icon" onClick={handleClose} title={t("common.app.close")}>
             <X className="h-5 w-5" />
           </Button>
         </div>
@@ -367,25 +369,25 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
           {phase === "form" ? (
             <div className="space-y-4">
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-400">Build context</label>
+                <label className="text-xs font-medium text-zinc-400">{t("images.build.contextLabel")}</label>
                 <div className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/60 px-3">
                   <FolderOpen className="h-4 w-4 shrink-0 text-zinc-500" />
                   <input
                     type="text"
                     autoFocus
-                    placeholder="/path/to/project"
+                    placeholder={t("images.build.contextPlaceholder")}
                     value={contextDir}
                     onChange={(e) => setContextDir(e.target.value)}
                     className="h-10 w-full bg-transparent font-mono text-sm text-white outline-none placeholder:text-zinc-600"
                   />
-                  {checking && <span className="shrink-0 text-[11px] text-zinc-500">checking…</span>}
+                  {checking && <span className="shrink-0 text-[11px] text-zinc-500">{t("images.build.checking")}</span>}
                 </div>
 
                 {contextDir.trim() !== "" && !checking && !contextValid && (
                   <p className="text-xs text-amber-400/90">
                     {info.exists
-                      ? "That path is not a directory."
-                      : "That directory does not exist."}
+                      ? t("images.build.notADir")
+                      : t("images.build.dirNotExist")}
                   </p>
                 )}
 
@@ -397,7 +399,7 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
                         type="button"
                         onClick={() => setDockerfile(name)}
                         className="rounded-md border border-zinc-800 bg-zinc-900/70 px-2 py-0.5 font-mono text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
-                        title="Use as the Dockerfile"
+                        title={t("images.build.useAsDockerfile")}
                       >
                         {name}
                       </button>
@@ -408,7 +410,7 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
                 {recent.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 pt-1">
                     <span className="text-[11px] uppercase tracking-wider text-zinc-600">
-                      Recent
+                      {t("images.build.recent")}
                     </span>
                     {recent.map((path) => (
                       <button
@@ -426,7 +428,7 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
 
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-zinc-400">Dockerfile</label>
+                  <label className="text-xs font-medium text-zinc-400">{t("images.build.dockerfileLabel")}</label>
                   <input
                     type="text"
                     value={dockerfile}
@@ -437,7 +439,7 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
                 </div>
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-zinc-400">
-                    Tag <span className="text-rose-400/80">*</span>
+                    {t("images.build.tagLabel")} <span className="text-rose-400/80">*</span>
                   </label>
                   <input
                     type="text"
@@ -455,7 +457,7 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-zinc-400">
-                    Target stage <span className="text-zinc-600">(optional)</span>
+                    {t("images.build.targetStageLabel")} <span className="text-zinc-600">{t("images.build.optional")}</span>
                   </label>
                   <input
                     type="text"
@@ -473,7 +475,7 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
                       onChange={(e) => setNoCache(e.target.checked)}
                       className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-cyan-500"
                     />
-                    No cache
+                    {t("images.build.noCache")}
                   </label>
                   <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
                     <input
@@ -482,14 +484,14 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
                       onChange={(e) => setPull(e.target.checked)}
                       className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-cyan-500"
                     />
-                    Pull base image
+                    {t("images.build.pullBase")}
                   </label>
                 </div>
               </div>
 
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <label className="text-xs font-medium text-zinc-400">Build arguments</label>
+                  <label className="text-xs font-medium text-zinc-400">{t("images.build.buildArgs")}</label>
                   <Button
                     variant="ghost"
                     size="sm"
@@ -497,12 +499,12 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
                     className="text-[11px] text-zinc-400 hover:text-zinc-100"
                   >
                     <Plus className="h-3.5 w-3.5" />
-                    Add
+                    {t("common.app.add")}
                   </Button>
                 </div>
                 {buildArgs.length === 0 && (
                   <p className="text-[11px] text-zinc-600">
-                    None — add a key/value pair to pass <code className="font-mono">--build-arg</code>.
+                    {t("images.build.buildArgsEmpty")} <code className="font-mono">--build-arg</code>.
                   </p>
                 )}
                 {buildArgs.map((arg, i) => (
@@ -515,7 +517,7 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
                           prev.map((a, j) => (j === i ? { ...a, key: e.target.value } : a))
                         )
                       }
-                      placeholder="KEY"
+                      placeholder={t("images.build.argKeyPlaceholder")}
                       className="h-9 w-2/5 rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 font-mono text-xs text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
                     />
                     <input
@@ -526,7 +528,7 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
                           prev.map((a, j) => (j === i ? { ...a, value: e.target.value } : a))
                         )
                       }
-                      placeholder="value"
+                      placeholder={t("images.build.argValuePlaceholder")}
                       className="h-9 flex-1 rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 font-mono text-xs text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
                     />
                     <Button
@@ -534,7 +536,7 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
                       size="icon"
                       onClick={() => setBuildArgs((prev) => prev.filter((_, j) => j !== i))}
                       className="h-9 w-9 text-zinc-500 hover:text-rose-400"
-                      title="Remove"
+                      title={t("common.app.remove")}
                     >
                       <Trash2 className="h-4 w-4" />
                     </Button>
@@ -545,7 +547,7 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
               <div className="rounded-lg border border-zinc-800/70 bg-zinc-900/40 px-3 py-2">
                 <div className="mb-1 flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-zinc-500">
                   <Terminal className="h-3 w-3" />
-                  Equivalent command
+                  {t("images.build.equivalentCommand")}
                 </div>
                 <code className="block break-all font-mono text-[11px] text-zinc-400">
                   {preview}
@@ -563,17 +565,17 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
                   {pct !== null && <span className="tabular-nums text-zinc-400">{pct}%</span>}
                   <button
                     type="button"
-                    title="Copy build logs"
+                    title={t("images.build.copyLogsTooltip")}
                     onClick={() => {
                       const all = lines.map((l) => l.text).join("\n");
                       if (!all) return;
                       navigator.clipboard.writeText(all);
-                      toast.success("Logs copied", "Build logs copied to clipboard.");
+                      toast.success(t("images.build.logsCopiedTitle"), t("images.build.logsCopiedBody"));
                     }}
                     className="flex items-center gap-1 text-[11px] text-zinc-400 hover:text-white transition-colors"
                   >
                     <Copy className="h-3.5 w-3.5" />
-                    <span>Copy</span>
+                    <span>{t("common.app.copy")}</span>
                   </button>
                 </div>
               </div>
@@ -614,17 +616,17 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
             {running ? (
               <>
                 <Button variant="secondary" onClick={handleCancel}>
-                  Cancel build
+                  {t("images.build.cancelBuild")}
                 </Button>
               </>
             ) : phase === "form" ? (
               <>
                 <Button variant="ghost" onClick={handleClose}>
-                  Cancel
+                  {t("common.app.cancel")}
                 </Button>
                 <Button variant="primary" onClick={handleSubmit} disabled={!canBuild}>
                   <Hammer className="h-4 w-4" />
-                  Build
+                  {t("images.build.buildButton")}
                 </Button>
               </>
             ) : (
@@ -638,18 +640,18 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
                     }}
                   >
                     <Play className="h-4 w-4" />
-                    Run container
+                    {t("images.build.runContainer")}
                   </Button>
                 )}
                 {phase === "succeeded" && (
                   <Button
                     variant="secondary"
                     onClick={() => {
-                      toast.info("Push", "Pushing images is not implemented yet.");
+                      toast.info(t("images.build.pushNotImplTitle"), t("images.build.pushNotImplBody"));
                     }}
                   >
                     <Upload className="h-4 w-4" />
-                    Push
+                    {t("images.build.pushButton")}
                   </Button>
                 )}
                 <Button
@@ -665,10 +667,10 @@ export const BuildImageModal: React.FC<BuildImageModalProps> = ({
                   }}
                 >
                   <RotateCcw className="h-4 w-4" />
-                  Build again
+                  {t("images.build.buildAgain")}
                 </Button>
                 <Button variant="secondary" onClick={handleClose}>
-                  Close
+                  {t("common.app.close")}
                 </Button>
               </>
             )}

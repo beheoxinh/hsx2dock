@@ -9,6 +9,7 @@ import { api, disposeListener } from "../../lib/api";
 import { formatBytes, formatRelativeTime } from "../../lib/utils";
 import { isSingleControlPlane, validateCloneName } from "../../lib/snapshots";
 import type { ClusterSnapshot, SnapshotProgressPayload } from "../../types";
+import { useTranslation } from "../../i18n";
 
 type Busy = "create" | "restore" | "clone" | "delete";
 
@@ -39,6 +40,7 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
   onClose,
   onChanged,
 }) => {
+  const { t } = useTranslation();
   const toast = useToast();
   const modal = useModal();
   const [snapshots, setSnapshots] = useState<ClusterSnapshot[] | null>(null);
@@ -63,9 +65,9 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
       setSnapshots(await api.listClusterSnapshots(cluster));
     } catch (e) {
       setSnapshots([]);
-      toast.error("Could not load snapshots", String(e));
+      toast.error(t("kubernetes.snapshots.loadFailed"), String(e));
     }
-  }, [cluster, toast]);
+  }, [cluster, toast, t]);
 
   useEffect(() => {
     void load();
@@ -114,15 +116,15 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
     if (busyRef.current) return;
     if (running) {
       const ok = await confirmAction(
-        `${cluster} is running. It will be stopped while the snapshot is taken and started again afterwards. This takes several minutes, and the API server is unavailable until the cluster is back.`,
-        "Stop the cluster and snapshot it",
+        t("kubernetes.snapshots.stopAndSnapshotConfirm", { cluster }),
+        t("kubernetes.snapshots.stopAndSnapshotTitle"),
         "warning"
       );
       if (!ok) return;
     }
-    await run("create", cluster, "Snapshot failed", async () => {
+    await run("create", cluster, t("kubernetes.snapshots.snapshotFailed"), async () => {
       const id = await api.createClusterSnapshot(cluster, note.trim() || undefined);
-      toast.success("Snapshot saved", id);
+      toast.success(t("kubernetes.snapshots.snapshotSaved"), id);
       setNote("");
       await load();
       onChanged();
@@ -132,14 +134,14 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
   const restore = async (snap: ClusterSnapshot) => {
     if (busyRef.current) return;
     const ok = await confirmAction(
-      `Restoring ${snap.id} replaces the current state of ${cluster}. Everything created or changed since the snapshot is lost, including workloads and cluster data. The cluster is stopped and rebuilt, which takes several minutes.`,
-      "Restore snapshot",
+      t("kubernetes.snapshots.restoreConfirm", { id: snap.id, cluster }),
+      t("kubernetes.snapshots.restoreTitle"),
       "danger"
     );
     if (!ok) return;
-    await run("restore", cluster, "Restore failed", async () => {
+    await run("restore", cluster, t("kubernetes.snapshots.restoreFailed"), async () => {
       const msg = await api.restoreClusterSnapshot(cluster, snap.id);
-      toast.info("Restore finished", msg);
+      toast.info(t("kubernetes.snapshots.restoreFinished"), msg);
       await load();
       onChanged();
     });
@@ -152,11 +154,11 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
       const list = await api.listKindClusters();
       setClusterNames(list.map((c) => c.name));
     } catch (e) {
-      toast.error("Could not load cluster names", String(e));
+      toast.error(t("kubernetes.snapshots.namesLoadFailed"), String(e));
     } finally {
       setNamesLoading(false);
     }
-  }, [toast]);
+  }, [toast, t]);
 
   const openClone = async (snap: ClusterSnapshot) => {
     setCloneOf(snap.id);
@@ -171,9 +173,9 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
   const submitClone = async (snap: ClusterSnapshot) => {
     if (busyRef.current || !cloneReady) return;
     const target = cloneName.trim();
-    await run("clone", target, "Clone failed", async () => {
+    await run("clone", target, t("kubernetes.snapshots.cloneFailed"), async () => {
       const msg = await api.restoreClusterSnapshot(cluster, snap.id, target);
-      toast.success("Clone created", msg);
+      toast.success(t("kubernetes.snapshots.cloneCreated"), msg);
       setCloneOf(null);
       setCloneName("");
       await load();
@@ -184,14 +186,14 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
   const remove = async (snap: ClusterSnapshot) => {
     if (busyRef.current) return;
     const ok = await confirmAction(
-      `Delete snapshot ${snap.id} of ${cluster}? Its saved node images and archived state are removed. This cannot be undone.`,
-      "Delete snapshot",
+      t("kubernetes.snapshots.deleteConfirm", { id: snap.id, cluster }),
+      t("kubernetes.snapshots.deleteTitle"),
       "danger"
     );
     if (!ok) return;
-    await run("delete", cluster, "Delete failed", async () => {
+    await run("delete", cluster, t("kubernetes.snapshots.deleteFailed"), async () => {
       await api.deleteClusterSnapshot(cluster, snap.id);
-      toast.success("Snapshot deleted", snap.id);
+      toast.success(t("kubernetes.snapshots.deleted"), snap.id);
       if (cloneOf === snap.id) setCloneOf(null);
       await load();
     });
@@ -202,24 +204,24 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
       open
       onClose={onClose}
       busy={locked || confirmOpen}
-      ariaLabel={`Snapshots: ${cluster}`}
+      ariaLabel={t("kubernetes.snapshots.modalAria", { cluster })}
       className="flex max-h-[90vh] w-full max-w-3xl flex-col rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
     >
       <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
           <div>
             <h2 id="snapshots-title" className="text-sm font-semibold text-white">
-              Snapshots: {cluster}
+              {t("kubernetes.snapshots.title", { cluster })}
             </h2>
             <p className="mt-0.5 text-[11px] text-zinc-500">
-              Full copies of every node, kept until you delete them.
+              {t("kubernetes.snapshots.subtitle")}
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
             disabled={locked}
-            aria-label="Close snapshots"
-            title="Close"
+            aria-label={t("kubernetes.snapshots.closeAria")}
+            title={t("common.app.close")}
             className="rounded-none p-1 text-zinc-400 hover:text-white outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-40"
           >
             <X className="h-4 w-4" />
@@ -229,21 +231,21 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
         <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4">
           <section className="space-y-3 rounded-none border border-zinc-800 p-4">
             <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">
-              Take snapshot
+              {t("kubernetes.snapshots.takeHeading")}
             </h3>
             <p className="text-xs leading-relaxed text-amber-300/90">
               {running
-                ? `${cluster} is running. It is stopped while the snapshot is taken and started again afterwards.`
-                : `${cluster} is stopped, so its state is saved as it is.`}{" "}
-              A snapshot takes several minutes.
+                ? t("kubernetes.snapshots.takeRunningHint", { cluster })
+                : t("kubernetes.snapshots.takeStoppedHint", { cluster })}{" "}
+              {t("kubernetes.snapshots.takeDurationHint")}
             </p>
             <div className="flex flex-wrap gap-2">
               <input
                 type="text"
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
-                placeholder="Note (optional)"
-                aria-label="Snapshot note"
+                placeholder={t("kubernetes.snapshots.notePlaceholder")}
+                aria-label={t("kubernetes.snapshots.noteAria")}
                 maxLength={200}
                 disabled={locked}
                 className={`${INPUT} flex-1`}
@@ -256,7 +258,7 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
                 disabled={locked}
                 isLoading={busy === "create"}
               >
-                Take snapshot
+                {t("kubernetes.snapshots.takeBtn")}
               </Button>
             </div>
           </section>
@@ -270,19 +272,19 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
                   : "border-zinc-800 bg-zinc-950 text-zinc-300"
               }`}
             >
-              {progress?.error ?? progress?.line ?? "Working…"}
+              {progress?.error ?? progress?.line ?? t("kubernetes.snapshots.working")}
             </div>
           )}
 
           <section>
             <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-400">
-              Saved snapshots
+              {t("kubernetes.snapshots.savedHeading")}
             </h3>
             {snapshots === null ? (
-              <p className="text-sm text-zinc-500">Loading…</p>
+              <p className="text-sm text-zinc-500">{t("common.app.loading")}</p>
             ) : snapshots.length === 0 ? (
               <p className="rounded-none border border-dashed border-zinc-800 px-4 py-6 text-center text-sm text-zinc-500">
-                No snapshots yet.
+                {t("kubernetes.snapshots.empty")}
               </p>
             ) : (
               <ul className="divide-y divide-zinc-800 rounded-none border border-zinc-800">
@@ -297,7 +299,7 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
                             {snap.id}
                           </p>
                           <p className="truncate text-xs text-zinc-500" title={snap.note ?? undefined}>
-                            {snap.note || "No note"}
+                            {snap.note || t("kubernetes.snapshots.noNote")}
                           </p>
                         </div>
                         <div className="flex shrink-0 divide-x divide-zinc-800 text-xs text-zinc-400">
@@ -305,7 +307,9 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
                             {formatRelativeTime(createdSeconds(snap.created))}
                           </div>
                           <div className="px-3">
-                            {snap.nodes.length} {snap.nodes.length === 1 ? "node" : "nodes"}
+                            {snap.nodes.length === 1
+                              ? t("kubernetes.snapshots.nodeOne")
+                              : t("kubernetes.snapshots.nodeMany", { count: snap.nodes.length })}
                           </div>
                           <div className="px-3">{formatBytes(snap.sizeBytes)}</div>
                         </div>
@@ -317,21 +321,27 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
                             disabled={locked}
                             onClick={() => void restore(snap)}
                           >
-                            Restore
+                            {t("kubernetes.snapshots.restore")}
                           </Button>
                           <span
                             className="inline-flex"
-                            title={cloneable ? undefined : "Only single control-plane snapshots can be cloned"}
+                            title={cloneable ? undefined : t("kubernetes.snapshots.cloneBlockedTitle")}
                           >
                             <Button
                               size="sm"
                               variant="outline"
                               className="rounded-none"
                               disabled={locked || !cloneable}
-                              title={cloneable ? "Clone this snapshot into a new cluster" : "Only single control-plane snapshots can be cloned"}
+                              title={
+                                cloneable
+                                  ? t("kubernetes.snapshots.cloneAllowedTitle")
+                                  : t("kubernetes.snapshots.cloneBlockedTitle")
+                              }
                               onClick={() => (cloneOpen ? setCloneOf(null) : void openClone(snap))}
                             >
-                              {cloneOpen ? "Cancel clone" : "Clone…"}
+                              {cloneOpen
+                                ? t("kubernetes.snapshots.cancelClone")
+                                : t("kubernetes.snapshots.cloneBtn")}
                             </Button>
                           </span>
                           <Button
@@ -341,7 +351,7 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
                             disabled={locked}
                             onClick={() => void remove(snap)}
                           >
-                            Delete
+                            {t("common.app.delete")}
                           </Button>
                         </div>
                       </div>
@@ -349,7 +359,7 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
                       {cloneOpen && (
                         <div className="mt-3 space-y-2 rounded-none border border-zinc-800 bg-zinc-950/60 p-3">
                           <label htmlFor={`clone-name-${snap.id}`} className="block text-xs text-zinc-400">
-                            New cluster name
+                            {t("kubernetes.snapshots.cloneNewName")}
                           </label>
                           <div className="flex flex-wrap gap-2">
                             <input
@@ -358,7 +368,7 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
                               autoFocus
                               value={cloneName}
                               onChange={(e) => setCloneName(e.target.value)}
-                              placeholder="e.g. dev-copy"
+                              placeholder={t("kubernetes.snapshots.clonePlaceholder")}
                               disabled={locked || namesLoading}
                               className={`${INPUT} flex-1`}
                             />
@@ -370,29 +380,29 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
                               isLoading={busy === "clone"}
                               onClick={() => void submitClone(snap)}
                             >
-                              Create clone
+                              {t("kubernetes.snapshots.createClone")}
                             </Button>
                           </div>
                           <p className="text-xs">
                             {namesLoading ? (
-                              <span className="text-zinc-500">Checking existing clusters…</span>
+                              <span className="text-zinc-500">{t("kubernetes.snapshots.checkingClusters")}</span>
                             ) : clusterNames === null ? (
                               <span className="inline-flex items-center gap-2 text-rose-400">
-                                <span>Cluster names are unavailable, so a clone cannot be checked.</span>
+                                <span>{t("kubernetes.snapshots.namesUnavailable")}</span>
                                 <button
                                   type="button"
                                   disabled={locked || namesLoading}
                                   onClick={() => void loadClusterNames()}
                                   className="underline hover:text-rose-200 disabled:opacity-50"
                                 >
-                                  Retry
+                                  {t("common.app.retry")}
                                 </button>
                               </span>
                             ) : cloneIssue ? (
                               <span className="text-rose-400">{cloneIssue}</span>
                             ) : (
                               <span className="text-zinc-500">
-                                The clone is created with this snapshot&apos;s state under the new name.
+                                {t("kubernetes.snapshots.cloneHint")}
                               </span>
                             )}
                           </p>

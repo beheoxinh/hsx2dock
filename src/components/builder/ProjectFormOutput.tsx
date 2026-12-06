@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { api } from "../../lib/api";
 import { inputClass } from "../compose/composeUi";
 import { cn } from "../../lib/utils";
+import { useTranslation } from "../../i18n";
 import type { ProjectErrors } from "../../lib/builderProject";
 import type { BuildOutput, BuildProject, ComposeProjectInfo, KindCluster } from "../../types";
 import { errorText } from "./ProjectFormSections";
@@ -9,15 +10,16 @@ import { sectionLabel } from "./builderUi";
 
 type Patch = (patch: Partial<BuildProject>) => void;
 
-const OUTPUT_LABEL: Record<BuildOutput, string> = {
-  load: "Load into Docker",
-  push: "Push to a registry",
-  oci: "OCI archive file",
-  tar: "Docker archive file",
+const OUTPUT_LABEL_KEY: Record<BuildOutput, "builder.form.output.load" | "builder.form.output.push" | "builder.form.output.oci" | "builder.form.output.tar"> = {
+  load: "builder.form.output.load",
+  push: "builder.form.output.push",
+  oci: "builder.form.output.oci",
+  tar: "builder.form.output.tar",
 };
 
 /** Kind cluster picker: loads the clusters when the section opens. */
 const KindTarget: React.FC<{ value: string; onChange: (cluster: string) => void }> = ({ value, onChange }) => {
+  const { t } = useTranslation();
   const [clusters, setClusters] = useState<KindCluster[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -32,19 +34,19 @@ const KindTarget: React.FC<{ value: string; onChange: (cluster: string) => void 
   }, []);
   return (
     <div>
-      <label className={sectionLabel} htmlFor="bp-kind">Load into a kind cluster</label>
+      <label className={sectionLabel} htmlFor="bp-kind">{t("builder.form.output.kindLabel")}</label>
       <select id="bp-kind" className={cn(inputClass, "rounded-none")} value={value} onChange={(e) => onChange(e.target.value)}>
-        <option value="">None</option>
-        {value && !(clusters ?? []).some((c) => c.name === value) && <option value={value}>{value} (not found)</option>}
+        <option value="">{t("common.app.none")}</option>
+        {value && !(clusters ?? []).some((c) => c.name === value) && <option value={value}>{t("builder.form.output.kindNotFound", { cluster: value })}</option>}
         {(clusters ?? []).map((c) => (
           <option key={c.name} value={c.name}>
             {c.name}
-            {c.running ? "" : " (stopped)"}
+            {c.running ? "" : t("builder.post.stoppedSuffix")}
           </option>
         ))}
       </select>
       {error && <p className={errorText}>{error}</p>}
-      <p className="mt-1 text-[11px] text-zinc-500">After a successful load build the first tag goes into the cluster nodes.</p>
+      <p className="mt-1 text-[11px] text-zinc-500">{t("builder.form.output.kindHint")}</p>
     </div>
   );
 };
@@ -55,6 +57,7 @@ const ComposeTarget: React.FC<{
   service: string;
   onChange: (file: string, service: string) => void;
 }> = ({ file, service, onChange }) => {
+  const { t } = useTranslation();
   const [projects, setProjects] = useState<ComposeProjectInfo[] | null>(null);
   const [services, setServices] = useState<string[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -93,15 +96,15 @@ const ComposeTarget: React.FC<{
   return (
     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
       <div>
-        <label className={sectionLabel} htmlFor="bp-compose-file">Compose file</label>
+        <label className={sectionLabel} htmlFor="bp-compose-file">{t("builder.post.composeFile")}</label>
         <select
           id="bp-compose-file"
           className={cn(inputClass, "rounded-none")}
           value={file}
           onChange={(e) => onChange(e.target.value, "")}
         >
-          <option value="">None</option>
-          {file && !known && <option value={file}>{file} (not listed)</option>}
+          <option value="">{t("common.app.none")}</option>
+          {file && !known && <option value={file}>{t("builder.form.output.composeNotListed", { file })}</option>}
           {(projects ?? []).map((x) => (
             <option key={x.path} value={x.path}>
               {x.name} · {x.path}
@@ -110,7 +113,7 @@ const ComposeTarget: React.FC<{
         </select>
       </div>
       <div>
-        <label className={sectionLabel} htmlFor="bp-compose-service">Service</label>
+        <label className={sectionLabel} htmlFor="bp-compose-service">{t("builder.post.service")}</label>
         <select
           id="bp-compose-service"
           className={cn(inputClass, "rounded-none")}
@@ -118,8 +121,8 @@ const ComposeTarget: React.FC<{
           disabled={!file}
           onChange={(e) => onChange(file, e.target.value)}
         >
-          <option value="">Choose a service</option>
-          {service && !(services ?? []).includes(service) && <option value={service}>{service} (not found)</option>}
+          <option value="">{t("builder.post.chooseService")}</option>
+          {service && !(services ?? []).includes(service) && <option value={service}>{t("builder.form.output.serviceNotFound", { service })}</option>}
           {(services ?? []).map((s) => (
             <option key={s} value={s}>
               {s}
@@ -129,7 +132,9 @@ const ComposeTarget: React.FC<{
       </div>
       {error && <p className={cn(errorText, "sm:col-span-2")}>{error}</p>}
       <p className="text-[11px] text-zinc-500 sm:col-span-2">
-        After a successful build the service&apos;s <code>image:</code> is set to the first tag, after the file is validated.
+        {t("builder.form.output.composeHintPrefix")}
+        <code>image:</code>
+        {t("builder.form.output.composeHintSuffix")}
       </p>
     </div>
   );
@@ -140,15 +145,16 @@ export const OutputSection: React.FC<{
   errors: ProjectErrors;
   onChange: Patch;
 }> = ({ project: p, errors, onChange }) => {
+  const { t } = useTranslation();
   const outputs: BuildOutput[] = p.kind === "bake" ? ["load", "push"] : ["load", "push", "oci", "tar"];
   const load = p.output === "load";
   const fileOutput = p.output === "oci" || p.output === "tar";
-  const hasTags = p.tags.some((t) => t.trim() !== "");
+  const hasTags = p.tags.some((tag) => tag.trim() !== "");
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div>
-          <label className={sectionLabel} htmlFor="bp-output">Output</label>
+          <label className={sectionLabel} htmlFor="bp-output">{t("builder.form.output.label")}</label>
           <select
             id="bp-output"
             className={cn(inputClass, "rounded-none")}
@@ -164,7 +170,7 @@ export const OutputSection: React.FC<{
           >
             {outputs.map((o) => (
               <option key={o} value={o}>
-                {OUTPUT_LABEL[o]}
+                {t(OUTPUT_LABEL_KEY[o])}
               </option>
             ))}
           </select>
@@ -172,7 +178,7 @@ export const OutputSection: React.FC<{
         </div>
         {fileOutput && (
           <div>
-            <label className={sectionLabel} htmlFor="bp-output-dest">File path</label>
+            <label className={sectionLabel} htmlFor="bp-output-dest">{t("builder.form.output.filePath")}</label>
             <input
               id="bp-output-dest"
               className={cn(inputClass, "rounded-none font-mono")}
@@ -188,7 +194,7 @@ export const OutputSection: React.FC<{
       {load && (
         <label
           className={cn("flex items-center gap-2 text-xs", hasTags ? "cursor-pointer text-zinc-300" : "cursor-not-allowed text-zinc-500")}
-          title={hasTags ? "Push every tag after the image is loaded" : "Add at least one image tag above to push after build"}
+          title={hasTags ? t("builder.form.output.pushAfterHint") : t("builder.form.output.pushAfterNoTagsHint")}
         >
           <input
             type="checkbox"
@@ -197,8 +203,8 @@ export const OutputSection: React.FC<{
             disabled={!hasTags && !p.push_after}
             onChange={(e) => onChange({ push_after: e.target.checked })}
           />
-          Push after build
-          {!hasTags && <span className="text-[11px] text-zinc-500">(needs at least one tag)</span>}
+          {t("builder.form.output.pushAfter")}
+          {!hasTags && <span className="text-[11px] text-zinc-500">{t("builder.form.output.needsTag")}</span>}
         </label>
       )}
       {errors.push_after && <p className={errorText}>{errors.push_after}</p>}
@@ -207,7 +213,7 @@ export const OutputSection: React.FC<{
       {errors.kind_cluster && <p className={errorText}>{errors.kind_cluster}</p>}
 
       <div>
-        <span className={sectionLabel}>Update a compose service image</span>
+        <span className={sectionLabel}>{t("builder.form.output.updateCompose")}</span>
         <ComposeTarget
           file={p.compose_file}
           service={p.compose_service}
@@ -219,35 +225,37 @@ export const OutputSection: React.FC<{
   );
 };
 
-export const WatchSection: React.FC<{ project: BuildProject; error?: string; onChange: Patch }> = ({ project: p, error, onChange }) => (
-  <div className="space-y-2">
-    <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
-      <input
-        type="checkbox"
-        className="h-3.5 w-3.5 accent-blue-500"
-        checked={p.watch}
-        onChange={(e) => onChange({ watch: e.target.checked })}
-      />
-      Rebuild when files in the context change
-    </label>
-    <p className="text-[11px] text-zinc-500">
-      The folder is watched while the app runs. Files excluded by .dockerignore do not trigger a rebuild. Changes arriving within the quiet
-      period below are merged into one build.
-    </p>
-    <div className="w-48">
-      <label className={sectionLabel} htmlFor="bp-debounce">Quiet period (ms)</label>
-      <input
-        id="bp-debounce"
-        type="number"
-        min={300}
-        max={60000}
-        step={100}
-        className={cn(inputClass, "font-mono")}
-        value={p.watch_debounce_ms}
-        disabled={!p.watch}
-        onChange={(e) => onChange({ watch_debounce_ms: Number(e.target.value) })}
-      />
+export const WatchSection: React.FC<{ project: BuildProject; error?: string; onChange: Patch }> = ({ project: p, error, onChange }) => {
+  const { t } = useTranslation();
+  return (
+    <div className="space-y-2">
+      <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+        <input
+          type="checkbox"
+          className="h-3.5 w-3.5 accent-blue-500"
+          checked={p.watch}
+          onChange={(e) => onChange({ watch: e.target.checked })}
+        />
+        {t("builder.form.watch.label")}
+      </label>
+      <p className="text-[11px] text-zinc-500">
+        {t("builder.form.watch.hint")}
+      </p>
+      <div className="w-48">
+        <label className={sectionLabel} htmlFor="bp-debounce">{t("builder.form.watch.debounce")}</label>
+        <input
+          id="bp-debounce"
+          type="number"
+          min={300}
+          max={60000}
+          step={100}
+          className={cn(inputClass, "font-mono")}
+          value={p.watch_debounce_ms}
+          disabled={!p.watch}
+          onChange={(e) => onChange({ watch_debounce_ms: Number(e.target.value) })}
+        />
+      </div>
+      {error && <p className={errorText}>{error}</p>}
     </div>
-    {error && <p className={errorText}>{error}</p>}
-  </div>
-);
+  );
+};

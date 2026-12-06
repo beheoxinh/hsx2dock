@@ -24,10 +24,10 @@ import {
   CONTROL_PLANE_OPTIONS,
   NEW_MOUNT,
   NEW_PORT_MAPPING,
-  PORT_RANGE_HINT,
   RAM_PER_NODE_GB,
   applyPreset,
   maxWorkers,
+  portRangeHint,
   presetFromSpec,
   sameSpec,
   specFromDefaults,
@@ -42,6 +42,7 @@ import {
   validatePresetName,
   validateSpec,
 } from "../../lib/clusterSpec";
+import { useTranslation, type TranslationKey } from "../../i18n";
 import type {
   ClusterConfigPreview,
   ClusterPreset,
@@ -52,13 +53,13 @@ import type {
   PortMappingSpec,
 } from "../../types";
 
-const STEPS = [
-  { label: "Basics", icon: Hexagon },
-  { label: "Topology", icon: Server },
-  { label: "Networking", icon: Network },
-  { label: "Storage & features", icon: HardDrive },
-  { label: "Review", icon: FileCode2 },
-] as const;
+const STEPS: { labelKey: TranslationKey; icon: React.ElementType }[] = [
+  { labelKey: "kubernetes.wizard.step.basics", icon: Hexagon },
+  { labelKey: "kubernetes.wizard.step.topology", icon: Server },
+  { labelKey: "kubernetes.wizard.step.networking", icon: Network },
+  { labelKey: "kubernetes.wizard.step.storage", icon: HardDrive },
+  { labelKey: "kubernetes.wizard.step.review", icon: FileCode2 },
+];
 const LAST_STEP = STEPS.length - 1;
 
 /** Select value that reveals the free-text image field. */
@@ -116,6 +117,7 @@ export function CreateClusterWizard({
   onCreate,
   onClose,
 }: CreateClusterWizardProps) {
+  const { t } = useTranslation();
   const modal = useModal();
   const toast = useToast();
   const [step, setStep] = useState(0);
@@ -142,7 +144,7 @@ export function CreateClusterWizard({
     api
       .listClusterPresets()
       .then(setPresets)
-      .catch((e) => toast.error("Presets unavailable", String(e)));
+      .catch((e) => toast.error(t("kubernetes.wizard.presetsUnavailable"), String(e)));
     api
       .listKindNodeImages()
       .then((list) => {
@@ -223,15 +225,15 @@ export function CreateClusterWizard({
     if (!presetDraft) return;
     const issue = validatePresetName(presetDraft.name);
     if (issue) {
-      toast.error("Preset not saved", issue);
+      toast.error(t("kubernetes.wizard.presetNotSaved"), issue);
       return;
     }
     try {
       setPresets(await api.saveClusterPreset(presetFromSpec(presetDraft.name, presetDraft.description, spec)));
-      toast.success("Preset saved", presetDraft.name.trim());
+      toast.success(t("kubernetes.wizard.presetSaved"), presetDraft.name.trim());
       setPresetDraft(null);
     } catch (e) {
-      toast.error("Preset not saved", String(e));
+      toast.error(t("kubernetes.wizard.presetNotSaved"), String(e));
     }
   };
 
@@ -240,8 +242,8 @@ export function CreateClusterWizard({
     let ok = false;
     try {
       ok = await modal.showConfirm(
-        `Delete preset '${preset.name}'? Clusters already created from it are not affected.`,
-        "Delete Preset",
+        t("kubernetes.wizard.deletePresetConfirm", { name: preset.name }),
+        t("kubernetes.wizard.deletePresetTitle"),
         "danger"
       );
     } finally {
@@ -251,7 +253,7 @@ export function CreateClusterWizard({
     try {
       setPresets(await api.deleteClusterPreset(preset.name));
     } catch (e) {
-      toast.error("Delete failed", String(e));
+      toast.error(t("kubernetes.page.toast.deleteFailed"), String(e));
     }
   };
 
@@ -269,7 +271,7 @@ export function CreateClusterWizard({
 
   const renderBasics = () => (
     <div className="space-y-6">
-      <Field label="Cluster name">
+      <Field label={t("kubernetes.wizard.clusterName")}>
         <input
           type="text"
           autoFocus
@@ -280,12 +282,14 @@ export function CreateClusterWizard({
           className={`${INPUT} h-9`}
         />
         <Issue message={name.trim() ? nameIssue : null} />
-        <Issue message={nameTaken ? "A cluster with this name already exists." : null} />
+        <Issue message={nameTaken ? t("kubernetes.wizard.nameTaken") : null} />
       </Field>
 
       <div className="space-y-2">
         <div className="flex items-center justify-between">
-          <span className="text-[10px] uppercase tracking-wider text-zinc-500">Preset</span>
+          <span className="text-[10px] uppercase tracking-wider text-zinc-500">
+            {t("kubernetes.wizard.presetLabel")}
+          </span>
           {presetDraft === null && (
             <Button
               variant="ghost"
@@ -295,7 +299,7 @@ export function CreateClusterWizard({
               disabled={busy}
             >
               <Save className="h-3.5 w-3.5" />
-              Save current as preset
+              {t("kubernetes.wizard.saveAsPreset")}
             </Button>
           )}
         </div>
@@ -320,7 +324,7 @@ export function CreateClusterWizard({
                     {p.name}
                     {p.builtin && (
                       <span className="border border-zinc-700 px-1 text-[9px] uppercase tracking-wider text-zinc-500">
-                        built-in
+                        {t("kubernetes.wizard.builtIn")}
                       </span>
                     )}
                   </span>
@@ -330,7 +334,7 @@ export function CreateClusterWizard({
                   <Button
                     variant="ghost"
                     size="icon"
-                    title={`Delete preset ${p.name}`}
+                    title={t("kubernetes.wizard.deletePresetBtnTitle", { name: p.name })}
                     disabled={busy}
                     onClick={() => removePreset(p)}
                     className="h-6 w-6 rounded-none text-zinc-500 hover:text-rose-400"
@@ -342,14 +346,14 @@ export function CreateClusterWizard({
             );
           })}
         </div>
-        <p className="text-[11px] text-zinc-500">Applying a preset replaces the settings on every step.</p>
+        <p className="text-[11px] text-zinc-500">{t("kubernetes.wizard.presetApplyHint")}</p>
         {presetDraft && (
           <div className="space-y-2 border border-zinc-800 bg-zinc-950 p-3">
             <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
               <input
                 type="text"
-                aria-label="Preset name"
-                placeholder="Preset name"
+                aria-label={t("kubernetes.wizard.presetNameAria")}
+                placeholder={t("kubernetes.wizard.presetNameAria")}
                 value={presetDraft.name}
                 onChange={(e) => setPresetDraft({ ...presetDraft, name: e.target.value })}
                 onKeyDown={(e) => {
@@ -362,8 +366,8 @@ export function CreateClusterWizard({
               />
               <input
                 type="text"
-                aria-label="Preset description"
-                placeholder="Description (optional)"
+                aria-label={t("kubernetes.wizard.presetDescAria")}
+                placeholder={t("kubernetes.wizard.presetDescPlaceholder")}
                 value={presetDraft.description}
                 onChange={(e) => setPresetDraft({ ...presetDraft, description: e.target.value })}
                 onKeyDown={(e) => {
@@ -377,11 +381,11 @@ export function CreateClusterWizard({
             </div>
             <div className="flex justify-end gap-2">
               <Button variant="ghost" size="sm" className="rounded-none" onClick={() => setPresetDraft(null)}>
-                Cancel
+                {t("common.app.cancel")}
               </Button>
               <Button variant="primary" size="sm" className="rounded-none" onClick={savePreset}>
                 <Save className="h-3.5 w-3.5" />
-                Save preset
+                {t("kubernetes.wizard.savePreset")}
               </Button>
             </div>
           </div>
@@ -389,12 +393,12 @@ export function CreateClusterWizard({
       </div>
 
       <Field
-        label="Kubernetes version"
-        hint="The node image sets the Kubernetes version. Local images are already on this machine."
+        label={t("kubernetes.wizard.k8sVersion")}
+        hint={t("kubernetes.wizard.k8sVersionHint")}
       >
         {imagesLoading ? (
           <select disabled className={INPUT}>
-            <option>Loading versions…</option>
+            <option>{t("kubernetes.wizard.loadingVersions")}</option>
           </select>
         ) : nodeImages === null ? (
           <>
@@ -402,7 +406,7 @@ export function CreateClusterWizard({
               type="text"
               value={spec.image ?? ""}
               onChange={(e) => patch({ image: e.target.value.trim() || null })}
-              placeholder="kind's bundled default"
+              placeholder={t("kubernetes.wizard.bundledDefault")}
               disabled={busy}
               className={INPUT}
             />
@@ -423,21 +427,21 @@ export function CreateClusterWizard({
               }}
               className={INPUT}
             >
-              <option value="">kind's bundled default</option>
+              <option value="">{t("kubernetes.wizard.bundledDefault")}</option>
               {nodeImages.map((o) => (
                 <option key={o.image} value={o.image}>
                   {o.version}
-                  {o.default ? " · default" : ""}
-                  {o.local ? " · local" : ""}
+                  {o.default ? t("kubernetes.wizard.optionDefault") : ""}
+                  {o.local ? t("kubernetes.wizard.optionLocal") : ""}
                 </option>
               ))}
-              <option value={CUSTOM_IMAGE}>Custom image…</option>
+              <option value={CUSTOM_IMAGE}>{t("kubernetes.wizard.customImageOption")}</option>
             </select>
             {customImage && (
               <>
                 <input
                   type="text"
-                  aria-label="Custom node image"
+                  aria-label={t("kubernetes.wizard.customImageAria")}
                   value={spec.image ?? ""}
                   onChange={(e) => patch({ image: e.target.value.trim() || null })}
                   placeholder="kindest/node:v1.31.0"
@@ -455,8 +459,8 @@ export function CreateClusterWizard({
 
   const renderTopology = () => (
     <div className="space-y-6">
-      <Field label="Control planes" hint="3 or 5 give a highly available API server (etcd quorum). 1 is the simplest.">
-        <div role="radiogroup" aria-label="Control planes" className="inline-flex border border-zinc-800">
+      <Field label={t("kubernetes.wizard.controlPlanes")} hint={t("kubernetes.wizard.controlPlanesHint")}>
+        <div role="radiogroup" aria-label={t("kubernetes.wizard.controlPlanes")} className="inline-flex border border-zinc-800">
           {CONTROL_PLANE_OPTIONS.map((n) => (
             <button
               key={n}
@@ -473,13 +477,20 @@ export function CreateClusterWizard({
         </div>
       </Field>
 
-      <Field label="Workers" hint={`0–${workerCap} with ${spec.controlPlanes} control plane${spec.controlPlanes === 1 ? "" : "s"}.`}>
+      <Field
+        label={t("kubernetes.wizard.workers")}
+        hint={
+          spec.controlPlanes === 1
+            ? t("kubernetes.wizard.workersHintOne", { cap: workerCap })
+            : t("kubernetes.wizard.workersHintMany", { cap: workerCap, count: spec.controlPlanes })
+        }
+      >
         <div className="inline-flex items-center border border-zinc-800">
           <Button
             variant="ghost"
             size="icon"
-            title="Remove a worker"
-            aria-label="Remove a worker"
+            title={t("kubernetes.wizard.removeWorker")}
+            aria-label={t("kubernetes.wizard.removeWorker")}
             disabled={busy || spec.workers <= 0}
             onClick={() => patch({ workers: spec.workers - 1 })}
             className="h-8 w-8 rounded-none"
@@ -490,8 +501,8 @@ export function CreateClusterWizard({
           <Button
             variant="ghost"
             size="icon"
-            title="Add a worker"
-            aria-label="Add a worker"
+            title={t("kubernetes.wizard.addWorker")}
+            aria-label={t("kubernetes.wizard.addWorker")}
             disabled={busy || spec.workers >= workerCap}
             onClick={() => patch({ workers: spec.workers + 1 })}
             className="h-8 w-8 rounded-none"
@@ -503,19 +514,19 @@ export function CreateClusterWizard({
 
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="border border-zinc-800 bg-zinc-950 px-4 py-3">
-          <p className="text-[10px] uppercase tracking-wider text-zinc-500">Total nodes</p>
+          <p className="text-[10px] uppercase tracking-wider text-zinc-500">{t("kubernetes.wizard.totalNodes")}</p>
           <p className="mt-1 font-mono text-xl tabular-nums text-white">{nodeTotal}</p>
           <p className="text-[11px] text-zinc-500">
-            {spec.controlPlanes} control plane · {spec.workers} worker
+            {t("kubernetes.wizard.nodeBreakdown", { cp: spec.controlPlanes, workers: spec.workers })}
           </p>
         </div>
         <div className="border border-zinc-800 bg-zinc-950 px-4 py-3">
-          <p className="text-[10px] uppercase tracking-wider text-zinc-500">RAM hint</p>
+          <p className="text-[10px] uppercase tracking-wider text-zinc-500">{t("kubernetes.wizard.ramHint")}</p>
           <p className="mt-1 font-mono text-xl tabular-nums text-white">
-            ~{(nodeTotal * RAM_PER_NODE_GB).toFixed(1)} GB
+            {t("kubernetes.wizard.ramEstimate", { gb: (nodeTotal * RAM_PER_NODE_GB).toFixed(1) })}
           </p>
           <p className="text-[11px] text-zinc-500">
-            Rough estimate at {RAM_PER_NODE_GB} GB per node, before your workloads.
+            {t("kubernetes.wizard.ramDesc", { gb: RAM_PER_NODE_GB })}
           </p>
         </div>
       </div>
@@ -529,12 +540,12 @@ export function CreateClusterWizard({
           checked={spec.ingress}
           disabled={busy}
           onChange={(next) => patch({ ingress: next })}
-          label="Ingress ports"
-          title="Forward host ports to the ingress controller (HTTP and HTTPS)"
+          label={t("kubernetes.wizard.ingressPorts")}
+          title={t("kubernetes.wizard.ingressPortsTitle")}
         />
         {spec.ingress && (
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="Host HTTP port">
+            <Field label={t("kubernetes.wizard.hostHttpPort")}>
               <input
                 type="number"
                 min={1}
@@ -546,7 +557,7 @@ export function CreateClusterWizard({
               />
               <Issue message={validateHostPort(spec.ingressHttpPort)} />
             </Field>
-            <Field label="Host HTTPS port">
+            <Field label={t("kubernetes.wizard.hostHttpsPort")}>
               <input
                 type="number"
                 min={1}
@@ -564,7 +575,9 @@ export function CreateClusterWizard({
 
       <div className="space-y-2">
         <div className="flex items-center justify-between">
-          <span className="text-[10px] uppercase tracking-wider text-zinc-500">Port mappings</span>
+          <span className="text-[10px] uppercase tracking-wider text-zinc-500">
+            {t("kubernetes.wizard.portMappings")}
+          </span>
           <Button
             variant="ghost"
             size="sm"
@@ -573,16 +586,16 @@ export function CreateClusterWizard({
             onClick={() => patch({ portMappings: [...spec.portMappings, { ...NEW_PORT_MAPPING }] })}
           >
             <Plus className="h-3.5 w-3.5" />
-            Add mapping
+            {t("kubernetes.wizard.addMapping")}
           </Button>
         </div>
         {spec.portMappings.length > 0 && (
           <table className="w-full text-xs">
             <thead>
               <tr className="text-left text-[10px] uppercase tracking-wider text-zinc-500">
-                <th className="pb-1.5 font-medium">Container port</th>
-                <th className="pb-1.5 font-medium">Host port</th>
-                <th className="pb-1.5 font-medium">Protocol</th>
+                <th className="pb-1.5 font-medium">{t("kubernetes.wizard.colContainerPort")}</th>
+                <th className="pb-1.5 font-medium">{t("kubernetes.wizard.colHostPort")}</th>
+                <th className="pb-1.5 font-medium">{t("kubernetes.wizard.colProtocol")}</th>
                 <th className="pb-1.5" />
               </tr>
             </thead>
@@ -594,7 +607,7 @@ export function CreateClusterWizard({
                       type="number"
                       min={1}
                       max={65535}
-                      aria-label={`Mapping ${i + 1} container port`}
+                      aria-label={t("kubernetes.wizard.mappingContainerAria", { index: i + 1 })}
                       value={numText(m.containerPort)}
                       disabled={busy}
                       onChange={(e) => patchPort(i, { containerPort: parseNum(e.target.value) })}
@@ -607,7 +620,7 @@ export function CreateClusterWizard({
                       type="number"
                       min={1}
                       max={65535}
-                      aria-label={`Mapping ${i + 1} host port`}
+                      aria-label={t("kubernetes.wizard.mappingHostAria", { index: i + 1 })}
                       value={numText(m.hostPort)}
                       disabled={busy}
                       onChange={(e) => patchPort(i, { hostPort: parseNum(e.target.value) })}
@@ -617,7 +630,7 @@ export function CreateClusterWizard({
                   </td>
                   <td className="pr-2 pb-2">
                     <select
-                      aria-label={`Mapping ${i + 1} protocol`}
+                      aria-label={t("kubernetes.wizard.mappingProtocolAria", { index: i + 1 })}
                       value={m.protocol}
                       disabled={busy}
                       onChange={(e) => patchPort(i, { protocol: e.target.value as PortMappingSpec["protocol"] })}
@@ -632,8 +645,8 @@ export function CreateClusterWizard({
                     <Button
                       variant="ghost"
                       size="icon"
-                      title="Remove mapping"
-                      aria-label={`Remove mapping ${i + 1}`}
+                      title={t("kubernetes.wizard.removeMapping")}
+                      aria-label={t("kubernetes.wizard.removeMappingAria", { index: i + 1 })}
                       disabled={busy}
                       onClick={() => patch({ portMappings: spec.portMappings.filter((_, j) => j !== i) })}
                       className="h-7 w-7 rounded-none text-zinc-500 hover:text-rose-400"
@@ -646,11 +659,11 @@ export function CreateClusterWizard({
             </tbody>
           </table>
         )}
-        <p className="text-[11px] leading-relaxed text-zinc-500">{PORT_RANGE_HINT}</p>
+        <p className="text-[11px] leading-relaxed text-zinc-500">{portRangeHint()}</p>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Pod subnet" hint="Empty keeps kind's default.">
+        <Field label={t("kubernetes.wizard.podSubnet")} hint={t("kubernetes.wizard.subnetHint")}>
           <input
             type="text"
             value={spec.podSubnet ?? ""}
@@ -661,7 +674,7 @@ export function CreateClusterWizard({
           />
           <Issue message={validateCidr(spec.podSubnet)} />
         </Field>
-        <Field label="Service subnet" hint="Empty keeps kind's default.">
+        <Field label={t("kubernetes.wizard.serviceSubnet")} hint={t("kubernetes.wizard.subnetHint")}>
           <input
             type="text"
             value={spec.serviceSubnet ?? ""}
@@ -680,7 +693,9 @@ export function CreateClusterWizard({
     <div className="space-y-6">
       <div className="space-y-2">
         <div className="flex items-center justify-between">
-          <span className="text-[10px] uppercase tracking-wider text-zinc-500">Host mounts</span>
+          <span className="text-[10px] uppercase tracking-wider text-zinc-500">
+            {t("kubernetes.wizard.hostMounts")}
+          </span>
           <Button
             variant="ghost"
             size="sm"
@@ -689,16 +704,16 @@ export function CreateClusterWizard({
             onClick={() => patch({ mounts: [...spec.mounts, { ...NEW_MOUNT }] })}
           >
             <Plus className="h-3.5 w-3.5" />
-            Add mount
+            {t("kubernetes.wizard.addMount")}
           </Button>
         </div>
         {spec.mounts.length > 0 && (
           <table className="w-full text-xs">
             <thead>
               <tr className="text-left text-[10px] uppercase tracking-wider text-zinc-500">
-                <th className="pb-1.5 font-medium">Host path</th>
-                <th className="pb-1.5 font-medium">Container path</th>
-                <th className="pb-1.5 font-medium">Read-only</th>
+                <th className="pb-1.5 font-medium">{t("kubernetes.wizard.colHostPath")}</th>
+                <th className="pb-1.5 font-medium">{t("kubernetes.wizard.colContainerPath")}</th>
+                <th className="pb-1.5 font-medium">{t("kubernetes.wizard.colReadOnly")}</th>
                 <th className="pb-1.5" />
               </tr>
             </thead>
@@ -710,7 +725,7 @@ export function CreateClusterWizard({
                     <td className="pr-2 pb-2">
                       <input
                         type="text"
-                        aria-label={`Mount ${i + 1} host path`}
+                        aria-label={t("kubernetes.wizard.mountHostAria", { index: i + 1 })}
                         value={m.hostPath}
                         disabled={busy}
                         placeholder="/home/me/data"
@@ -722,7 +737,7 @@ export function CreateClusterWizard({
                     <td className="pr-2 pb-2">
                       <input
                         type="text"
-                        aria-label={`Mount ${i + 1} container path`}
+                        aria-label={t("kubernetes.wizard.mountContainerAria", { index: i + 1 })}
                         value={m.containerPath}
                         disabled={busy}
                         placeholder="/data"
@@ -733,7 +748,7 @@ export function CreateClusterWizard({
                     <td className="pr-2 pb-2 pt-1.5">
                       <input
                         type="checkbox"
-                        aria-label={`Mount ${i + 1} read-only`}
+                        aria-label={t("kubernetes.wizard.mountReadOnlyAria", { index: i + 1 })}
                         checked={m.readOnly}
                         disabled={busy}
                         onChange={(e) => patchMount(i, { readOnly: e.target.checked })}
@@ -744,8 +759,8 @@ export function CreateClusterWizard({
                       <Button
                         variant="ghost"
                         size="icon"
-                        title="Remove mount"
-                        aria-label={`Remove mount ${i + 1}`}
+                        title={t("kubernetes.wizard.removeMount")}
+                        aria-label={t("kubernetes.wizard.removeMountAria", { index: i + 1 })}
                         disabled={busy}
                         onClick={() => patch({ mounts: spec.mounts.filter((_, j) => j !== i) })}
                         className="h-7 w-7 rounded-none text-zinc-500 hover:text-rose-400"
@@ -759,12 +774,14 @@ export function CreateClusterWizard({
             </tbody>
           </table>
         )}
-        <p className="text-[11px] text-zinc-500">Host folders are bind-mounted into every node.</p>
+        <p className="text-[11px] text-zinc-500">{t("kubernetes.wizard.mountsHint")}</p>
       </div>
 
       <div className="space-y-2">
         <div className="flex items-center justify-between">
-          <span className="text-[10px] uppercase tracking-wider text-zinc-500">Feature gates</span>
+          <span className="text-[10px] uppercase tracking-wider text-zinc-500">
+            {t("kubernetes.wizard.featureGates")}
+          </span>
           <Button
             variant="ghost"
             size="sm"
@@ -773,7 +790,7 @@ export function CreateClusterWizard({
             onClick={() => patch({ featureGates: [...spec.featureGates, ""] })}
           >
             <Plus className="h-3.5 w-3.5" />
-            Add gate
+            {t("kubernetes.wizard.addGate")}
           </Button>
         </div>
         {spec.featureGates.map((g, i) => (
@@ -781,7 +798,7 @@ export function CreateClusterWizard({
             <div className="min-w-0 flex-1">
               <input
                 type="text"
-                aria-label={`Feature gate ${i + 1}`}
+                aria-label={t("kubernetes.wizard.gateAria", { index: i + 1 })}
                 value={g}
                 placeholder="EphemeralContainers=true"
                 disabled={busy}
@@ -793,8 +810,8 @@ export function CreateClusterWizard({
             <Button
               variant="ghost"
               size="icon"
-              title="Remove feature gate"
-              aria-label={`Remove feature gate ${i + 1}`}
+              title={t("kubernetes.wizard.removeGate")}
+              aria-label={t("kubernetes.wizard.removeGateAria", { index: i + 1 })}
               disabled={busy}
               onClick={() => patch({ featureGates: spec.featureGates.filter((_, j) => j !== i) })}
               className="h-8 w-8 rounded-none text-zinc-500 hover:text-rose-400"
@@ -810,11 +827,11 @@ export function CreateClusterWizard({
           checked={spec.localRegistry}
           disabled={busy}
           onChange={(next) => patch({ localRegistry: next })}
-          label="Connect to the local registry"
-          title="Start the shared registry on localhost:5001 if needed and connect this cluster to it"
+          label={t("kubernetes.wizard.connectRegistry")}
+          title={t("kubernetes.wizard.connectRegistryTitle")}
         />
         <p className="mt-2 text-[11px] text-zinc-500">
-          Push images to localhost:5001 from the Images page and pull them in this cluster without loading them.
+          {t("kubernetes.wizard.connectRegistryHint")}
         </p>
       </div>
     </div>
@@ -824,15 +841,14 @@ export function CreateClusterWizard({
     <div className="space-y-4">
       {yamlEdited && (
         <div className="border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300">
-          The YAML was edited by hand and is used as typed; the settings on the other steps are ignored until you
-          reset it.
+          {t("kubernetes.wizard.yamlEditedNotice")}
         </div>
       )}
 
       {previewPending && (
         <p className="flex items-center gap-2 text-xs text-zinc-500">
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          Checking the configuration…
+          {t("kubernetes.wizard.checkingConfig")}
         </p>
       )}
 
@@ -853,7 +869,7 @@ export function CreateClusterWizard({
 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-[10px] uppercase tracking-wider text-zinc-500">
-          {showFinal ? "Final config (read-only, as kind will run it)" : "kind config"}
+          {showFinal ? t("kubernetes.wizard.finalConfigLabel") : t("kubernetes.wizard.kindConfigLabel")}
         </span>
         <div className="flex items-center gap-2">
           <Button
@@ -864,7 +880,7 @@ export function CreateClusterWizard({
             onClick={() => setYamlEdited(false)}
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            Reset to generated
+            {t("kubernetes.wizard.resetGenerated")}
           </Button>
           <Button
             variant="outline"
@@ -873,7 +889,7 @@ export function CreateClusterWizard({
             disabled={!preview?.finalYaml}
             onClick={() => setShowFinal((v) => !v)}
           >
-            {showFinal ? "Back to editor" : "View final YAML"}
+            {showFinal ? t("kubernetes.wizard.backToEditor") : t("kubernetes.wizard.viewFinalYaml")}
           </Button>
         </div>
       </div>
@@ -891,14 +907,13 @@ export function CreateClusterWizard({
           }}
           spellCheck={false}
           disabled={busy}
-          aria-label="kind config YAML"
+          aria-label={t("kubernetes.wizard.yamlEditorAria")}
           rows={16}
           className="w-full resize-y border border-zinc-800 bg-zinc-950 p-3 font-mono text-[11px] leading-relaxed text-zinc-200 focus:outline-none focus:border-blue-500 disabled:opacity-60"
         />
       )}
       <p className="text-[11px] text-zinc-500">
-        Generated from the settings. Editing it overrides them; the final YAML adds the app's state mounts, API port and
-        patches.
+        {t("kubernetes.wizard.reviewFootHint")}
       </p>
     </div>
   );
@@ -910,24 +925,24 @@ export function CreateClusterWizard({
       open
       onClose={onClose}
       busy={busy || confirmOpen}
-      ariaLabel="Create kind cluster"
+      ariaLabel={t("kubernetes.wizard.modalAria")}
       className="flex h-[min(680px,90vh)] w-[min(960px,96vw)] flex-col overflow-hidden rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
     >
       <form
         onSubmit={onFormSubmit}
         className="flex min-h-0 flex-1 flex-col overflow-hidden sm:flex-row"
       >
-        <nav aria-label="Steps" className="flex shrink-0 gap-1 overflow-x-auto border-b border-zinc-800 bg-zinc-950 p-2 sm:w-48 sm:flex-col sm:border-b-0 sm:border-r sm:p-3">
+        <nav aria-label={t("kubernetes.wizard.stepsAria")} className="flex shrink-0 gap-1 overflow-x-auto border-b border-zinc-800 bg-zinc-950 p-2 sm:w-48 sm:flex-col sm:border-b-0 sm:border-r sm:p-3">
           <div className="hidden items-center gap-2 px-2 pb-3 sm:flex">
             <Hexagon className="h-4 w-4 text-blue-400" />
-            <span className="text-sm font-semibold text-white">Create cluster</span>
+            <span className="text-sm font-semibold text-white">{t("kubernetes.wizard.title")}</span>
           </div>
           {STEPS.map((s, i) => {
             const Icon = s.icon;
             const current = i === step;
             return (
               <button
-                key={s.label}
+                key={s.labelKey}
                 type="button"
                 aria-current={current ? "step" : undefined}
                 disabled={busy}
@@ -939,7 +954,7 @@ export function CreateClusterWizard({
                 }`}
               >
                 <Icon className="h-3.5 w-3.5 shrink-0" />
-                <span className="whitespace-nowrap">{s.label}</span>
+                <span className="whitespace-nowrap">{t(s.labelKey)}</span>
               </button>
             );
           })}
@@ -948,16 +963,20 @@ export function CreateClusterWizard({
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
             <div>
-              <h3 className="text-sm font-semibold text-white">{STEPS[step].label}</h3>
+              <h3 className="text-sm font-semibold text-white">{t(STEPS[step].labelKey)}</h3>
               <p className="text-[11px] text-zinc-500">
-                Step {step + 1} of {STEPS.length} · Enter {step < LAST_STEP ? "continues" : "creates the cluster"} · Esc closes
+                {t("kubernetes.wizard.stepCounter", {
+                  current: step + 1,
+                  total: STEPS.length,
+                  action: step < LAST_STEP ? t("kubernetes.wizard.enterContinues") : t("kubernetes.wizard.enterCreates"),
+                })}
               </p>
             </div>
             <Button
               variant="ghost"
               size="icon"
-              title="Close"
-              aria-label="Close"
+              title={t("common.app.close")}
+              aria-label={t("common.app.close")}
               disabled={busy}
               onClick={onClose}
               className="h-7 w-7 rounded-none text-zinc-400"
@@ -980,11 +999,15 @@ export function CreateClusterWizard({
 
           <div className="flex items-center justify-between gap-2 border-t border-zinc-800 px-5 py-3">
             <span className="text-[11px] font-mono text-zinc-500">
-              {name.trim() ? `kind-${name.trim()} · ${nodeTotal} node${nodeTotal === 1 ? "" : "s"}` : "Name your cluster to continue"}
+              {name.trim()
+                ? nodeTotal === 1
+                  ? t("kubernetes.wizard.footerNodeOne", { name: name.trim() })
+                  : t("kubernetes.wizard.footerNodeMany", { name: name.trim(), count: nodeTotal })
+                : t("kubernetes.wizard.footerNamePrompt")}
             </span>
             <div className="flex items-center gap-2">
               <Button variant="ghost" size="sm" className="rounded-none" disabled={busy} onClick={onClose}>
-                Cancel
+                {t("common.app.cancel")}
               </Button>
               <Button
                 variant="outline"
@@ -993,11 +1016,11 @@ export function CreateClusterWizard({
                 disabled={busy || step === 0}
                 onClick={() => goto(step - 1)}
               >
-                Back
+                {t("common.app.back")}
               </Button>
               {step < LAST_STEP ? (
                 <Button type="submit" variant="primary" size="sm" className="rounded-none" disabled={busy}>
-                  Next
+                  {t("common.app.next")}
                 </Button>
               ) : (
                 <Button
@@ -1006,10 +1029,10 @@ export function CreateClusterWizard({
                   size="sm"
                   className="gap-2 rounded-none"
                   disabled={!canCreate}
-                  title={canCreate ? "Create the cluster" : "Fix the errors above first"}
+                  title={canCreate ? t("kubernetes.wizard.createReadyTitle") : t("kubernetes.wizard.createFixErrorsTitle")}
                 >
                   {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Rocket className="h-4 w-4" />}
-                  <span>{busy ? "Creating…" : "Create Cluster"}</span>
+                  <span>{busy ? t("kubernetes.wizard.creating") : t("kubernetes.page.createCluster")}</span>
                 </Button>
               )}
             </div>

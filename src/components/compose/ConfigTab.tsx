@@ -9,6 +9,7 @@ import { locateComposeError } from "../../lib/yamlLocate";
 import { cn } from "../../lib/utils";
 import type { ComposeValidation } from "../../types";
 import { YamlEditor, type YamlEditorHandle } from "./YamlEditor";
+import { useTranslation } from "../../i18n";
 
 /** How often the open file is checked for changes made outside the editor. */
 const POLL_MS = 3000;
@@ -30,6 +31,7 @@ export const ConfigTab: React.FC<{
   active?: boolean;
 }> = ({ filePath, busy, onSaved, onApply, onDirtyChange, active = true }) => {
   const toast = useToast();
+  const { t } = useTranslation();
   const [original, setOriginal] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -187,7 +189,7 @@ export const ConfigTab: React.FC<{
       setValidation({ text: draft, result });
       return result;
     } catch (e) {
-      toast.error("Validation failed to run", String(e));
+      toast.error(t("compose.config.validationFailedToast"), String(e));
       return null;
     } finally {
       setChecking(false);
@@ -198,7 +200,7 @@ export const ConfigTab: React.FC<{
     if (original === null) return;
     const check = validation && !stale ? validation.result : await validate();
     if (!check?.ok) {
-      toast.error("Not saved", "Fix the validation error first.");
+      toast.error(t("compose.config.notSavedToast"), t("compose.config.fixValidationFirst"));
       return;
     }
     setSaving(true);
@@ -210,11 +212,11 @@ export const ConfigTab: React.FC<{
       setOriginal(draft);
       setDiskConflict(null);
       setShowDiff(false);
-      toast.success("Compose file saved", filePath);
+      toast.success(t("compose.config.savedToast"), filePath);
       onSaved();
       if (apply) onApply();
     } catch (e) {
-      toast.error("Save failed", String(e));
+      toast.error(t("compose.config.saveFailedToast"), String(e));
     } finally {
       setSaving(false);
     }
@@ -225,7 +227,7 @@ export const ConfigTab: React.FC<{
       <div className="space-y-3 p-4">
         <p className="border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{loadError}</p>
         <Button size="sm" onClick={() => void load()}>
-          <RefreshCw className="h-3.5 w-3.5" /> Retry
+          <RefreshCw className="h-3.5 w-3.5" /> {t("common.app.retry")}
         </Button>
       </div>
     );
@@ -233,7 +235,7 @@ export const ConfigTab: React.FC<{
   if (original === null) {
     return (
       <div className="flex items-center gap-2 p-6 text-sm text-zinc-500">
-        <Loader2 className="h-4 w-4 animate-spin" /> Loading compose file…
+        <Loader2 className="h-4 w-4 animate-spin" /> {t("compose.config.loading")}
       </div>
     );
   }
@@ -254,7 +256,7 @@ export const ConfigTab: React.FC<{
       <div className="flex flex-wrap items-center gap-2">
         <Button className="rounded-none" size="sm" variant="outline" onClick={() => void validate()} disabled={checking}>
           {checking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
-          Validate
+          {t("compose.config.validate")}
         </Button>
         <Button
           className="rounded-none"
@@ -262,10 +264,10 @@ export const ConfigTab: React.FC<{
           variant={showDiff ? "secondary" : "outline"}
           onClick={() => setShowDiff((v) => !v)}
           disabled={!dirty}
-          title="Show what saving will change"
+          title={t("compose.config.diffTitle")}
         >
           <FileDiff className="h-3.5 w-3.5" />
-          Diff
+          {t("compose.config.diff")}
           {counts && (
             <span className="font-mono text-[10px]">
               <span className="text-emerald-400">+{counts.added}</span> <span className="text-rose-400">−{counts.removed}</span>
@@ -281,21 +283,35 @@ export const ConfigTab: React.FC<{
             onEdit(original);
           }}
           disabled={!dirty}
-          title="Discard unsaved changes"
+          title={t("compose.config.revertTitle")}
         >
-          <RotateCcw className="h-3.5 w-3.5" /> Revert
+          <RotateCcw className="h-3.5 w-3.5" /> {t("compose.config.revert")}
         </Button>
-        <Button className="rounded-none" size="sm" variant="ghost" onClick={() => void load()} disabled={dirty} title={dirty ? "Revert first" : "Reload from disk"}>
-          <RefreshCw className="h-3.5 w-3.5" /> Reload
+        <Button
+          className="rounded-none"
+          size="sm"
+          variant="ghost"
+          onClick={() => void load()}
+          disabled={dirty}
+          title={dirty ? t("compose.config.reloadTitleDirty") : t("compose.config.reloadTitle")}
+        >
+          <RefreshCw className="h-3.5 w-3.5" /> {t("compose.config.reload")}
         </Button>
         <div className="ml-auto flex gap-2">
           <Button className="rounded-none" size="sm" onClick={() => void save(false)} disabled={!dirty || saving}>
             {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-            Save
+            {t("common.app.save")}
           </Button>
-          <Button className="rounded-none" size="sm" variant="primary" onClick={() => void save(true)} disabled={!dirty || saving || busy} title="Save, then docker compose up -d">
+          <Button
+            className="rounded-none"
+            size="sm"
+            variant="primary"
+            onClick={() => void save(true)}
+            disabled={!dirty || saving || busy}
+            title={t("compose.config.saveApplyTitle")}
+          >
             <Play className="h-3.5 w-3.5" />
-            Save &amp; apply
+            {t("compose.config.saveApply")}
           </Button>
         </div>
       </div>
@@ -303,31 +319,31 @@ export const ConfigTab: React.FC<{
       {diskConflict !== null && (
         <div className="flex flex-wrap items-center gap-2 border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-          <span className="mr-auto">File changed on disk. Your unsaved edits are kept until you choose.</span>
+          <span className="mr-auto">{t("compose.config.conflict")}</span>
           <Button
             className="rounded-none"
             size="sm"
             variant="outline"
-            title="Replace your unsaved edits with the text now on disk"
+            title={t("compose.config.reloadDiscardTitle")}
             onClick={() => {
               applyLoaded(diskConflict);
               setReloadedNote(true);
             }}
           >
-            Reload (discard mine)
+            {t("compose.config.reloadDiscard")}
           </Button>
           <Button
             className="rounded-none"
             size="sm"
             variant="outline"
-            title="Keep your edits. The disk text becomes the save baseline, so the next Save overwrites it"
+            title={t("compose.config.keepMineTitle")}
             onClick={() => {
               originalRef.current = diskConflict;
               setOriginal(diskConflict);
               setDiskConflict(null);
             }}
           >
-            Keep mine
+            {t("compose.config.keepMine")}
           </Button>
         </div>
       )}
@@ -343,9 +359,13 @@ export const ConfigTab: React.FC<{
           {result.ok ? <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" /> : <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />}
           <span className="min-w-0 whitespace-pre-wrap break-words font-mono">
             {result.ok
-              ? `Valid — ${result.model?.services.length ?? 0} services${result.model?.profiles.length ? `, profiles: ${result.model.profiles.join(", ")}` : ""}`
+              ? `${t("compose.config.validPrefix", { count: result.model?.services.length ?? 0 })}${
+                  result.model?.profiles.length
+                    ? t("compose.config.validProfiles", { profiles: result.model.profiles.join(", ") })
+                    : ""
+                }`
               : result.error}
-            {stale && " (edited since)"}
+            {stale && t("compose.config.editedSince")}
           </span>
           {errorLine !== null && (
             <button
@@ -353,7 +373,7 @@ export const ConfigTab: React.FC<{
               onClick={() => goToLine(errorLine)}
               className="ml-auto shrink-0 border border-rose-500/40 px-2 py-0.5 text-[11px] hover:bg-rose-500/20"
             >
-              Go to line {errorLine}
+              {t("compose.config.goToLine", { line: errorLine })}
             </button>
           )}
         </div>
@@ -397,12 +417,17 @@ export const ConfigTab: React.FC<{
           }}
           errorLine={errorLine}
           errorMessage={result && !result.ok ? result.error ?? "" : ""}
-          ariaLabel="Compose file"
+          ariaLabel={t("compose.config.editorAria")}
         />
       </div>
       <p className="flex flex-wrap items-center gap-x-1 text-[10px] text-zinc-600">
-        <span>{filePath} · Tab indents · Ctrl+F finds · Ctrl+S saves · {dirty ? "unsaved changes" : "saved"}</span>
-        {reloadedNote && <span className="text-emerald-400">· Reloaded from disk</span>}
+        <span>
+          {t("compose.config.footer", {
+            path: filePath,
+            status: dirty ? t("compose.config.statusUnsaved") : t("compose.config.statusSaved"),
+          })}
+        </span>
+        {reloadedNote && <span className="text-emerald-400">{t("compose.config.reloadedDisk")}</span>}
       </p>
     </div>
   );

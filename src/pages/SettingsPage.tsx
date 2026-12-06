@@ -16,6 +16,7 @@ import { useModal } from "../components/ui/ModalContext";
 import { api } from "../lib/api";
 import { invalidateTerminalSettings } from "../lib/terminalSettings";
 import { useTheme, type ThemeMode } from "../lib/theme";
+import { useTranslation, type Language, type TranslationKey } from "../i18n";
 import type {
   AppConfig,
   CliBridgeStatus,
@@ -42,13 +43,13 @@ const TAB_BINARIES: Partial<Record<SettingsTab, UpdateTarget[]>> = {
 
 const SETTINGS_TABS: {
   id: SettingsTab;
-  label: string;
+  labelKey: TranslationKey;
   icon: React.ComponentType<{ className?: string }>;
 }[] = [
-  { id: "general", label: "General", icon: Monitor },
-  { id: "engine", label: "Engine", icon: Cpu },
-  { id: "tools", label: "Tools", icon: Wrench },
-  { id: "registry", label: "Registry", icon: Boxes },
+  { id: "general", labelKey: "settings.tabs.general", icon: Monitor },
+  { id: "engine", labelKey: "settings.tabs.engine", icon: Cpu },
+  { id: "tools", labelKey: "settings.tabs.tools", icon: Wrench },
+  { id: "registry", labelKey: "settings.tabs.registry", icon: Boxes },
 ];
 
 /** One labelled switch row; `disabled` keeps the dependent option visible but
@@ -83,6 +84,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
   const toast = useToast();
   const modal = useModal();
   const { mode: themeMode, setTheme } = useTheme();
+  const { lang, setLanguage, t } = useTranslation();
   const [tab, setTabState] = useState<SettingsTab>(() => lastSettingsTab);
   const setTab = (next: SettingsTab) => {
     lastSettingsTab = next;
@@ -150,7 +152,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
       setCliResolution(res.resolution);
       setShimStatus(res.shim);
     } catch (e) {
-      if (announce) toast.error("CLI check failed", String(e));
+      if (announce) toast.error(t("settings.cli.checkFailed"), String(e));
       else console.warn("CLI check failed:", e);
     }
   };
@@ -162,11 +164,11 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
       const st = await api.toggleCliShim(target);
       setShimStatus(st);
       toast.success(
-        target ? "Docker shim installed" : "Docker shim removed",
+        target ? t("settings.cli.shim.installedToast") : t("settings.cli.shim.removedToast"),
         st.path ?? "~/.local/bin/docker"
       );
     } catch (e) {
-      toast.error("Shim operation failed", String(e));
+      toast.error(t("settings.cli.shim.errorToast"), String(e));
     } finally {
       setShimBusy(false);
     }
@@ -191,13 +193,13 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
       const isRunning = await api.toggleGateway(next);
       setCaddyStatus((prev) => (prev ? { ...prev, running: isRunning } : prev));
       toast.success(
-        isRunning ? "Caddy Gateway Started" : "Caddy Gateway Stopped",
+        isRunning ? t("settings.caddy.startedToast") : t("settings.caddy.stoppedToast"),
         isRunning
-          ? `Listening on :${caddyStatus.http_port} and :${caddyStatus.https_port}`
-          : "Process terminated"
+          ? t("settings.caddy.listening", { http: caddyStatus.http_port, https: caddyStatus.https_port })
+          : t("settings.caddy.terminated")
       );
     } catch (e) {
-      toast.error("Gateway toggle failed", String(e));
+      toast.error(t("settings.caddy.toggleFailed"), String(e));
     } finally {
       setTogglingCaddy(false);
     }
@@ -214,20 +216,20 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
       httpsPort < 1 ||
       httpsPort > 65535
     ) {
-      toast.error("Invalid ports", "HTTP and HTTPS ports must be integers between 1 and 65535");
+      toast.error(t("settings.caddy.invalidPorts"), t("settings.caddy.invalidPortsRange"));
       return;
     }
     if (httpPort === httpsPort) {
-      toast.error("Invalid ports", "HTTP and HTTPS ports must be distinct");
+      toast.error(t("settings.caddy.invalidPorts"), t("settings.caddy.invalidPortsDistinct"));
       return;
     }
     setSavingPorts(true);
     try {
       await api.setGatewayPorts(httpPort, httpsPort);
-      toast.success("Gateway ports updated", `HTTP: ${httpPort} · HTTPS: ${httpsPort}`);
+      toast.success(t("settings.caddy.portsUpdated"), `HTTP: ${httpPort} · HTTPS: ${httpsPort}`);
       await loadCaddyStatus();
     } catch (e) {
-      toast.error("Failed to update ports", String(e));
+      toast.error(t("settings.caddy.portsUpdateFailed"), String(e));
     } finally {
       setSavingPorts(false);
     }
@@ -261,8 +263,10 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
   const confirmEngineUpdate = (version: string | null, installed: boolean) =>
     installed
       ? modal.showConfirm(
-          `Docker Engine stops while its binaries are replaced with ${version ?? "the latest release"}, then starts again. Running containers are stopped; those with a restart policy come back on their own. The update keeps its progress here even while the engine restarts.`,
-          "Update Docker Engine",
+          t("settings.engine.update.confirmBody", {
+            version: version ?? t("settings.engine.update.latestReleaseFallback"),
+          }),
+          t("settings.engine.update.confirmTitle"),
           "warning"
         )
       : Promise.resolve(true);
@@ -273,7 +277,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
       setCliStatus(res);
       if (config) setConfig({ ...config, cli_bridge_enabled: enabled });
     } catch (e) {
-      toast.error("CLI Bridge Error", String(e));
+      toast.error(t("settings.cli.bridge.error"), String(e));
     }
   };
 
@@ -317,6 +321,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
         cli_mode: config.cli_mode,
         auto_start_daemon: config.auto_start_daemon,
         theme: themeMode,
+        language: lang,
         close_to_tray: !!config.close_to_tray,
         auto_start_on_boot: !!config.auto_start_on_boot,
         start_minimized: !!config.start_minimized,
@@ -333,7 +338,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
       await checkDockerCli().catch(() => {});
       setTimeout(() => setSaved(false), 2000);
     } catch (e) {
-      toast.error("Save Error", String(e));
+      toast.error(t("settings.page.saveError"), String(e));
     } finally {
       setSaving(false);
     }
@@ -342,7 +347,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
   if (loadingConfig && !config) {
     return (
       <div className="flex h-full items-center justify-center p-8 text-xs text-zinc-500">
-        Loading settings…
+        {t("settings.page.loading")}
       </div>
     );
   }
@@ -354,12 +359,12 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
           <div className="flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
             <div className="min-w-0">
-              <h3 className="text-sm font-semibold text-white">Failed to load settings</h3>
+              <h3 className="text-sm font-semibold text-white">{t("settings.page.loadError")}</h3>
               <p className="text-xs text-rose-300/90 mt-1 break-words">{loadError}</p>
             </div>
           </div>
           <Button type="button" variant="primary" size="sm" onClick={loadSettings}>
-            Retry
+            {t("common.app.retry")}
           </Button>
         </div>
       </div>
@@ -370,7 +375,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
     return (
       <div className="flex h-full items-center justify-center p-8">
         <Button type="button" variant="primary" size="sm" onClick={loadSettings}>
-          Retry
+          {t("common.app.retry")}
         </Button>
       </div>
     );
@@ -384,16 +389,16 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
         <div className="max-w-4xl mx-auto">
           <div
             role="tablist"
-            aria-label="Settings sections"
+            aria-label={t("settings.tabs.ariaLabel")}
             className="grid grid-cols-2 gap-1 border-b border-zinc-800 sm:grid-cols-4"
           >
-            {SETTINGS_TABS.map(({ id, label, icon: Icon }) => {
+            {SETTINGS_TABS.map(({ id, labelKey, icon: Icon }) => {
               const active = tab === id;
               const kinds = (TAB_BINARIES[id] ?? []).map((t) => binaryStatus(binaries[t]).kind);
               const dot = kinds.includes("updating")
-                ? { cls: "bg-sky-400 animate-pulse", hint: "An update is running" }
+                ? { cls: "bg-sky-400 animate-pulse", hint: t("settings.tabs.updatingHint") }
                 : kinds.includes("update")
-                  ? { cls: "bg-amber-400", hint: "Updates available" }
+                  ? { cls: "bg-amber-400", hint: t("settings.tabs.updateAvailableHint") }
                   : null;
               return (
                 <button
@@ -414,7 +419,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                       active ? "text-emerald-400" : "text-zinc-500 group-hover:text-zinc-300"
                     }`}
                   />
-                  {label}
+                  {t(labelKey)}
                   {dot && (
                     <span
                       className={`h-1.5 w-1.5 rounded-full ${dot.cls}`}
@@ -436,25 +441,25 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
         <div
           id="settings-panel-general"
           role="tabpanel"
-          aria-label="General"
+          aria-label={t("settings.tabs.general")}
           hidden={tab !== "general"}
           className="space-y-6"
         >
-          {/* Theme Settings */}
+          {/* Theme & Language Settings */}
           <Card className="space-y-4">
             <div className="flex items-center gap-3 pb-3 border-b border-zinc-800">
               <Palette className="w-5 h-5 text-indigo-400" />
               <div>
-                <h3 className="font-semibold text-white">Appearance & Theme</h3>
-                <p className="text-xs text-zinc-400">Switch color theme for application interface</p>
+                <h3 className="font-semibold text-white">{t("settings.appearance.title")}</h3>
+                <p className="text-xs text-zinc-400">{t("settings.appearance.subtitle")}</p>
               </div>
             </div>
 
             <div className="flex items-center justify-between py-2">
               <div>
-                <span className="font-medium text-sm text-zinc-200 block">Theme Mode</span>
+                <span className="font-medium text-sm text-zinc-200 block">{t("settings.appearance.theme.label")}</span>
                 <span className="text-xs text-zinc-400 block mt-0.5">
-                  Choose between Dark, Light or System default
+                  {t("settings.appearance.theme.desc")}
                 </span>
               </div>
               <select
@@ -466,9 +471,32 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                 }}
                 className="h-10 px-3 rounded-none bg-zinc-900 border border-zinc-800 text-xs text-white focus:outline-none focus:border-blue-500 cursor-pointer"
               >
-                <option value="dark">Dark Theme</option>
-                <option value="light">Light Theme</option>
-                <option value="system">System Default</option>
+                <option value="dark">{t("settings.appearance.theme.dark")}</option>
+                <option value="light">{t("settings.appearance.theme.light")}</option>
+                <option value="system">{t("settings.appearance.theme.system")}</option>
+              </select>
+            </div>
+
+            <div className="flex items-center justify-between py-2 border-t border-zinc-800/70 pt-4">
+              <div>
+                <span className="font-medium text-sm text-zinc-200 block">{t("settings.appearance.language.label")}</span>
+                <span className="text-xs text-zinc-400 block mt-0.5">
+                  {t("settings.appearance.language.desc")}
+                </span>
+              </div>
+              <select
+                value={lang}
+                aria-label={t("settings.appearance.language.label")}
+                onChange={(e) => {
+                  const val = e.target.value as Language;
+                  setLanguage(val);
+                  setConfig({ ...config, language: val });
+                  api.patchAppConfig({ language: val }).catch(() => {});
+                }}
+                className="h-10 px-3 rounded-none bg-zinc-900 border border-zinc-800 text-xs text-white focus:outline-none focus:border-blue-500 cursor-pointer"
+              >
+                <option value="en">{t("settings.appearance.language.en")}</option>
+                <option value="vi">{t("settings.appearance.language.vi")}</option>
               </select>
             </div>
           </Card>
@@ -480,21 +508,21 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
             <div className="flex items-center gap-3 pb-3 border-b border-zinc-800">
               <Terminal className="w-5 h-5 text-emerald-400" />
               <div>
-                <h3 className="font-semibold text-white">Interactive Terminal</h3>
+                <h3 className="font-semibold text-white">{t("settings.terminal.title")}</h3>
                 <p className="text-xs text-zinc-400">
-                  Shell and font used by the container terminal and the Debug action
+                  {t("settings.terminal.subtitle")}
                 </p>
               </div>
             </div>
 
             <div className="space-y-2">
               <label className="text-sm font-medium text-zinc-200 block">
-                Default Shell
+                {t("settings.terminal.shell.label")}
               </label>
               <span className="text-xs text-zinc-400 block -mt-1">
-                Opened when you attach a terminal or debug a stopped container. The
-                shell must exist inside the container — <code className="text-zinc-300">sh</code>{" "}
-                is the safe default for minimal images.
+                {t("settings.terminal.shell.descBefore")}
+                <code className="text-zinc-300">sh</code>
+                {t("settings.terminal.shell.descAfter")}
               </span>
               <input
                 list="terminal-shell-presets"
@@ -515,10 +543,10 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
             <div className="flex items-center justify-between py-1">
               <div>
                 <span className="font-medium text-sm text-zinc-200 block">
-                  Terminal Font Size
+                  {t("settings.terminal.fontSize.label")}
                 </span>
                 <span className="text-xs text-zinc-400 block mt-0.5">
-                  Font size in pixels for terminal panes (8–32)
+                  {t("settings.terminal.fontSize.desc")}
                 </span>
               </div>
               <input
@@ -537,25 +565,25 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
             <div className="flex items-center gap-3 pb-3 border-b border-zinc-800">
               <Minimize2 className="w-5 h-5 text-indigo-400" />
               <div>
-                <h3 className="font-semibold text-white">Window Behaviour</h3>
+                <h3 className="font-semibold text-white">{t("settings.window.title")}</h3>
                 <p className="text-xs text-zinc-400">
-                  How the app behaves when you close it or sign in
+                  {t("settings.window.subtitle")}
                 </p>
               </div>
             </div>
 
             <div className="divide-y divide-zinc-800/70">
               <ToggleRow
-                title="Close to tray icon"
-                desc="Closing the window keeps Hsx2Dock and its Docker engine running in the background. Reopen from the tray icon; use the tray's Quit to exit completely."
+                title={t("settings.window.closeToTray.title")}
+                desc={t("settings.window.closeToTray.desc")}
                 on={!!config.close_to_tray}
                 onToggle={() =>
                   setConfig({ ...config, close_to_tray: !config.close_to_tray })
                 }
               />
               <ToggleRow
-                title="Auto startup on boot"
-                desc="Launch Hsx2Dock (and its Docker engine) when you sign in. Needs a desktop session with XDG autostart support."
+                title={t("settings.window.autoStartBoot.title")}
+                desc={t("settings.window.autoStartBoot.desc")}
                 on={!!config.auto_start_on_boot}
                 onToggle={() => {
                   const next = !config.auto_start_on_boot;
@@ -568,11 +596,11 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                 }}
               />
               <ToggleRow
-                title="Start minimized"
+                title={t("settings.window.startMinimized.title")}
                 desc={
                   config.auto_start_on_boot
-                    ? "Boot launches go straight to the tray instead of opening the window."
-                    : "Enable Auto startup on boot first — there is no boot launch to minimize."
+                    ? t("settings.window.startMinimized.descOn")
+                    : t("settings.window.startMinimized.descOff")
                 }
                 on={!!config.start_minimized}
                 disabled={!config.auto_start_on_boot}
@@ -588,7 +616,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
         <div
           id="settings-panel-engine"
           role="tabpanel"
-          aria-label="Engine"
+          aria-label={t("settings.tabs.engine")}
           hidden={tab !== "engine"}
           className="space-y-6"
         >
@@ -597,10 +625,9 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
             <div className="flex items-center gap-3 pb-3 border-b border-zinc-800">
               <Power className="w-5 h-5 text-amber-400" />
               <div>
-                <h3 className="font-semibold text-white">Docker Engine</h3>
+                <h3 className="font-semibold text-white">{t("settings.engine.title")}</h3>
                 <p className="text-xs text-zinc-400">
-                  Which engine this app drives — the bundled one or a remote daemon —
-                  plus auto-start and updates for the bundled engine.
+                  {t("settings.engine.subtitle")}
                 </p>
               </div>
             </div>
@@ -612,14 +639,14 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
             <div className="flex items-center justify-between py-2">
               <div>
                 <span className="font-medium text-sm text-zinc-200 block">
-                  Auto-start on App Launch
+                  {t("settings.engine.autoStart.title")}
                 </span>
                 <span className="text-xs text-zinc-400 block mt-0.5">
-                  Boot the rootless dockerd when this app opens
+                  {t("settings.engine.autoStart.desc")}
                 </span>
               </div>
               <Switch
-                label="Auto-start on App Launch"
+                label={t("settings.engine.autoStart.title")}
                 hideLabel
                 checked={!!config.auto_start_daemon}
                 onChange={(next) => setConfig({ ...config, auto_start_daemon: next })}
@@ -629,17 +656,15 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
             {/* Resource limits */}
             <div className="pt-3 mt-1 border-t border-zinc-800/60">
               <span className="font-medium text-sm text-zinc-200 block">
-                Engine Resource Limits
+                {t("settings.engine.resources.title")}
               </span>
               <span className="text-xs text-zinc-400 block mt-0.5">
-                Caps host RAM/CPU dockerd and all its containers may use, so a
-                heavy build or runaway container cannot starve the OS. 0 / empty =
-                unlimited.
+                {t("settings.engine.resources.desc")}
               </span>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
                 <label className="space-y-1">
                   <span className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider">
-                    Memory cap (MiB)
+                    {t("settings.engine.resources.memoryLabel")}
                   </span>
                   <input
                     type="number"
@@ -647,14 +672,14 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                     step={128}
                     value={memoryLimitDraft}
                     onChange={(e) => setMemoryLimitDraft(e.target.value)}
-                    placeholder="0 = unlimited"
-                    aria-label="Engine memory cap in MiB"
+                    placeholder={t("settings.engine.resources.memoryPlaceholder")}
+                    aria-label={t("settings.engine.resources.memoryAria")}
                     className="h-9 w-full rounded-none bg-zinc-900 border border-zinc-800 px-3 text-sm text-white focus:outline-none focus:border-blue-500 transition-colors"
                   />
                 </label>
                 <label className="space-y-1">
                   <span className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider">
-                    CPU cap (cores)
+                    {t("settings.engine.resources.cpuLabel")}
                   </span>
                   <input
                     type="text"
@@ -663,8 +688,8 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                     onChange={(e) =>
                       setConfig({ ...config, engine_cpu_cores: e.target.value })
                     }
-                    placeholder="e.g. 2.5 — empty = unlimited"
-                    aria-label="Engine CPU cap in cores"
+                    placeholder={t("settings.engine.resources.cpuPlaceholder")}
+                    aria-label={t("settings.engine.resources.cpuAria")}
                     className="h-9 w-full rounded-none bg-zinc-900 border border-zinc-800 px-3 text-sm text-white focus:outline-none focus:border-blue-500 transition-colors"
                   />
                 </label>
@@ -680,10 +705,10 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
               description={
                 binaries.engine.info?.updateAvailable &&
                 binaries.engine.info.latest !== binaries.engine.info.pinned
-                  ? "Checksums for this version come from Docker over TLS (not pinned in the app)."
-                  : "Rootless dockerd, containerd and runc bundled with the app."
+                  ? t("settings.engine.update.descUnpinned")
+                  : t("settings.engine.update.descDefault")
               }
-              impact="Stops the engine while it is replaced, then starts it again."
+              impact={t("settings.engine.update.impact")}
               confirm={confirmEngineUpdate}
             />
           </Card>
@@ -693,23 +718,23 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
             <div className="flex items-center gap-3 pb-3 border-b border-zinc-800">
               <HardDrive className="w-5 h-5 text-emerald-400" />
               <div>
-                <h3 className="font-semibold text-white">Engine Storage Location (Data Root)</h3>
+                <h3 className="font-semibold text-white">{t("settings.dataRoot.title")}</h3>
                 <p className="text-xs text-zinc-400">
-                  Custom directory path for images, containers, and volumes (`dockerd --data-root`)
+                  {t("settings.dataRoot.subtitle")}
                 </p>
               </div>
             </div>
 
             <div>
               <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-2">
-                Current Data Root Path
+                {t("settings.dataRoot.currentLabel")}
               </label>
               <div className="flex items-center gap-3">
                 <input
                   type="text"
                   readOnly
                   disabled
-                  value={config.data_root || "Default: ~/.local/share/hsx2dock/data"}
+                  value={config.data_root || t("settings.dataRoot.defaultValue")}
                   className="flex-1 h-10 px-3.5 rounded-none bg-zinc-950/80 border border-zinc-800 text-sm text-zinc-300 font-mono cursor-not-allowed select-text opacity-90"
                 />
                 <Button
@@ -727,11 +752,11 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                   className="gap-2 h-10 px-4 shrink-0 font-medium"
                 >
                   <FolderEdit className="w-4 h-4 text-emerald-400" />
-                  <span>Change Path</span>
+                  <span>{t("settings.dataRoot.changePath")}</span>
                 </Button>
               </div>
               <p className="text-xs text-zinc-500 mt-2">
-                * Note: Modifying the path uses an interactive wizard to safely check folder contents, offer data migration, and switch paths seamlessly.
+                {t("settings.dataRoot.note")}
               </p>
             </div>
           </Card>
@@ -743,11 +768,9 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
             <div className="flex items-center gap-3 pb-3 border-b border-zinc-800">
               <Stethoscope className="w-5 h-5 text-cyan-400" />
               <div>
-                <h3 className="font-semibold text-white">Engine Diagnostics</h3>
+                <h3 className="font-semibold text-white">{t("settings.diagnostics.title")}</h3>
                 <p className="text-xs text-zinc-400">
-                  Diagnose and repair the engine's install, storage and containerd
-                  plugins — the failures that otherwise surface as opaque
-                  &ldquo;unknown service&rdquo; errors.
+                  {t("settings.diagnostics.subtitle")}
                 </p>
               </div>
             </div>
@@ -762,7 +785,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
         <div
           id="settings-panel-tools"
           role="tabpanel"
-          aria-label="Tools"
+          aria-label={t("settings.tabs.tools")}
           hidden={tab !== "tools"}
           className="space-y-6"
         >
@@ -773,9 +796,9 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                 <Terminal className="w-5 h-5 text-emerald-400" />
               </div>
               <div className="flex-1">
-                <h3 className="font-semibold text-white">Docker CLI</h3>
+                <h3 className="font-semibold text-white">{t("settings.cli.title")}</h3>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Prefer a docker CLI you already have, or use the one bundled with the app.
+                  {t("settings.cli.subtitle")}
                 </p>
               </div>
             </div>
@@ -790,27 +813,32 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                         : "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
                     }`}
                   >
-                    Using {cliResolution.source === "system" ? "system docker" : "bundled docker"}{" "}
-                    {cliResolution.version}
+                    {t("settings.cli.using", {
+                      source:
+                        cliResolution.source === "system"
+                          ? t("settings.cli.sourceSystem")
+                          : t("settings.cli.sourceBundled"),
+                      version: cliResolution.version ?? "",
+                    })}
                   </span>
                   <span className="text-xs text-zinc-400">{cliResolution.reason}</span>
                 </div>
 
                 <div className="grid gap-2 text-xs">
                   <div className="flex items-center justify-between gap-3 p-2.5 rounded-none bg-zinc-950 border border-zinc-800">
-                    <span className="text-zinc-400">System</span>
+                    <span className="text-zinc-400">{t("settings.cli.systemLabel")}</span>
                     <span className="font-mono text-zinc-300 truncate">
                       {cliResolution.system_path
                         ? `${cliResolution.system_path} · ${cliResolution.system_version}`
-                        : "not installed"}
+                        : t("settings.cli.notInstalled")}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-3 p-2.5 rounded-none bg-zinc-950 border border-zinc-800">
-                    <span className="text-zinc-400">Bundled</span>
+                    <span className="text-zinc-400">{t("settings.cli.bundledLabel")}</span>
                     <span className="font-mono text-zinc-300 truncate">
                       {cliResolution.bundled_version
                         ? `${cliResolution.bundled_path} · ${cliResolution.bundled_version}`
-                        : "no engine installed"}
+                        : t("settings.cli.noEngine")}
                     </span>
                   </div>
                 </div>
@@ -819,19 +847,19 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                     updates the bundled copy only. */}
               </div>
             ) : (
-              <p className="text-xs text-zinc-500">Checking which docker CLI is available…</p>
+              <p className="text-xs text-zinc-500">{t("settings.cli.checking")}</p>
             )}
 
             <div className="space-y-2">
-              <label className="text-xs font-medium text-zinc-300">Preference</label>
+              <label className="text-xs font-medium text-zinc-300">{t("settings.cli.preferenceLabel")}</label>
               <select
                 value={config?.cli_mode ?? "auto"}
                 onChange={(e) => setConfig((c) => (c ? { ...c, cli_mode: e.target.value } : c))}
                 className="w-full px-3 py-2 rounded-none bg-zinc-950 border border-zinc-800 text-sm text-white focus:border-blue-500 focus:outline-none"
               >
-                <option value="auto">Automatic — use whichever is newer</option>
-                <option value="system">Always use the system docker</option>
-                <option value="bundled">Always use the bundled docker</option>
+                <option value="auto">{t("settings.cli.modeAuto")}</option>
+                <option value="system">{t("settings.cli.modeSystem")}</option>
+                <option value="bundled">{t("settings.cli.modeBundled")}</option>
               </select>
             </div>
 
@@ -840,20 +868,22 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                 shim only when there is none to bridge. */}
             <div className="space-y-3 pt-1">
               <p className="text-xs font-medium text-zinc-400 uppercase tracking-wide">
-                Terminal access
+                {t("settings.cli.terminalAccess")}
               </p>
 
               <div className="flex items-start justify-between gap-4 p-3 rounded-none bg-zinc-950 border border-zinc-800">
                 <div className="flex-1">
-                  <p className="text-sm text-zinc-200">Socket bridge</p>
+                  <p className="text-sm text-zinc-200">{t("settings.cli.bridge.title")}</p>
                   <p className="text-xs text-zinc-500 mt-0.5">
-                    Symlinks <span className="font-mono">$XDG_RUNTIME_DIR/docker.sock</span> and
-                    registers a docker context, so your existing{" "}
-                    <span className="font-mono">docker</span> reaches this app's engine.
+                    {t("settings.cli.bridge.descBefore")}
+                    <span className="font-mono">$XDG_RUNTIME_DIR/docker.sock</span>
+                    {t("settings.cli.bridge.descMid")}
+                    <span className="font-mono">docker</span>
+                    {t("settings.cli.bridge.descAfter")}
                   </p>
                 </div>
                 <Switch
-                  label="Socket bridge"
+                  label={t("settings.cli.bridge.title")}
                   hideLabel
                   checked={!!config.cli_bridge_enabled}
                   onChange={(next) => void handleToggleCliBridge(next)}
@@ -861,7 +891,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
               </div>
 
               <div className="flex items-center justify-between px-3 py-2 text-xs">
-                <span className="text-zinc-400">Bridge status</span>
+                <span className="text-zinc-400">{t("settings.cli.bridge.statusLabel")}</span>
                 <span
                   className={`font-mono font-medium ${
                     !config.cli_bridge_enabled
@@ -871,50 +901,51 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                         : "text-amber-400"
                   }`}
                 >
-                  {/* Three distinct states: the toggle is off (nothing to
-                      report), the link is live, or the toggle is on but the
-                      symlink/context is missing — which IS a problem. */}
                   {!config.cli_bridge_enabled
-                    ? "Off"
+                    ? t("settings.cli.bridge.statusOff")
                     : cliStatus?.link_state
-                      ? "Connected & Active"
-                      : "Enabled, but not connected"}
+                      ? t("settings.cli.bridge.statusConnected")
+                      : t("settings.cli.bridge.statusDisconnected")}
                 </span>
               </div>
             </div>
 
             <div className="flex items-start justify-between gap-4 p-3 rounded-none bg-zinc-950 border border-zinc-800">
               <div className="flex-1">
-                <p className="text-sm text-zinc-200">Expose docker in your terminal</p>
+                <p className="text-sm text-zinc-200">{t("settings.cli.shim.title")}</p>
                 <p className="text-xs text-zinc-500 mt-0.5">
-                  Installs <span className="font-mono">{shimStatus?.path ?? "~/.local/bin/docker"}</span>{" "}
-                  so the <span className="font-mono">docker</span> command reaches this app's engine —
-                  useful when no docker is installed system-wide.
+                  {t("settings.cli.shim.descBefore")}
+                  <span className="font-mono">{shimStatus?.path ?? "~/.local/bin/docker"}</span>
+                  {t("settings.cli.shim.descMid")}
+                  <span className="font-mono">docker</span>
+                  {t("settings.cli.shim.descAfter")}
                 </p>
                 {shimStatus?.installed && shimStatus.effect === "shadowed" && (
                   <p className="text-xs text-amber-400 mt-1">
-                    Inactive — <span className="font-mono">{shimStatus.shadows}</span> comes
-                    first on your PATH, so the shell still uses that docker.
+                    {t("settings.cli.shim.shadowedBefore")}
+                    <span className="font-mono">{shimStatus.shadows}</span>
+                    {t("settings.cli.shim.shadowedAfter")}
                   </p>
                 )}
                 {shimStatus?.installed && shimStatus.stale && (
                   <p className="text-xs text-amber-400/90">
-                    This shim still points at{" "}
-                    <span className="font-mono">{shimStatus.target}</span>, not the CLI
-                    selected above. Re-install it to pick up the new choice.
+                    {t("settings.cli.shim.staleBefore")}
+                    <span className="font-mono">{shimStatus.target}</span>
+                    {t("settings.cli.shim.staleAfter")}
                   </p>
                 )}
                 {shimStatus?.installed && shimStatus.effect === "not_on_path" && (
                   <p className="text-xs text-amber-400 mt-1">
-                    Inactive — <span className="font-mono">~/.local/bin</span> is not on your
-                    PATH, so a shell will not find this shim.
+                    {t("settings.cli.shim.notOnPathBefore")}
+                    <span className="font-mono">~/.local/bin</span>
+                    {t("settings.cli.shim.notOnPathAfter")}
                   </p>
                 )}
                 {!shimStatus?.installed && shimStatus?.shadows && (
                   <p className="text-xs text-amber-400 mt-1">
-                    You already have <span className="font-mono">{shimStatus.shadows}</span>.
-                    Installing the shim would hide it from your terminal — prefer the socket
-                    bridge above instead.
+                    {t("settings.cli.shim.alreadyHaveBefore")}
+                    <span className="font-mono">{shimStatus.shadows}</span>
+                    {t("settings.cli.shim.alreadyHaveAfter")}
                   </p>
                 )}
               </div>
@@ -928,7 +959,11 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                     : "bg-zinc-800 text-zinc-300 border-zinc-700 hover:bg-zinc-700"
                 } disabled:opacity-50`}
               >
-                {shimBusy ? "Working…" : shimStatus?.installed ? "Remove" : "Install"}
+                {shimBusy
+                  ? t("settings.cli.shim.working")
+                  : shimStatus?.installed
+                    ? t("settings.cli.shim.remove")
+                    : t("settings.cli.shim.install")}
               </button>
             </div>
 
@@ -941,10 +976,9 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                 <DownloadCloud className="w-5 h-5 text-sky-400" />
               </div>
               <div className="flex-1">
-                <h3 className="font-semibold text-white">Bundled CLI tools</h3>
+                <h3 className="font-semibold text-white">{t("settings.tools.title")}</h3>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  The docker CLI and Compose plugin shipped with the app. A system-wide docker is
-                  never touched — it needs root.
+                  {t("settings.tools.subtitle")}
                 </p>
               </div>
             </div>
@@ -957,7 +991,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
               description={cliResolution?.bundled_path ?? undefined}
               blockedReason={
                 binaries.cli.info && !binaries.cli.info.installed
-                  ? "Install Docker Engine first — the bundled CLI comes with it."
+                  ? t("settings.tools.cliBlocked")
                   : null
               }
             />
@@ -967,7 +1001,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
               icon={FileCode2}
               iconClass="text-purple-400"
               autoCheck={tab === "tools"}
-              description="The compose plugin used by the Compose page and `docker compose`."
+              description={t("settings.tools.composeDesc")}
             />
             <BinaryUpdatePanel
               target="buildx"
@@ -975,7 +1009,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
               icon={Hammer}
               iconClass="text-amber-400"
               autoCheck={tab === "tools"}
-              description="BuildKit client plugin used by the Builder page. Without it, builds fall back to the classic builder."
+              description={t("settings.tools.buildxDesc")}
             />
             <BinaryUpdatePanel
               target="trivy"
@@ -983,7 +1017,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
               icon={ShieldCheck}
               iconClass="text-emerald-400"
               autoCheck={tab === "tools"}
-              description="Image vulnerability scanner and SBOM generator used by the Builder scan dialog. Optional; installed on demand."
+              description={t("settings.tools.trivyDesc")}
             />
           </Card>
 
@@ -995,9 +1029,9 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                   <Globe className="w-5 h-5 text-sky-400" />
                 </div>
                 <div>
-                  <h3 className="font-semibold text-white">Caddy Gateway</h3>
+                  <h3 className="font-semibold text-white">{t("settings.caddy.title")}</h3>
                   <p className="text-xs text-zinc-400 mt-0.5">
-                    Embedded reverse proxy and HTTPS domain router for container web apps.
+                    {t("settings.caddy.subtitle")}
                   </p>
                 </div>
               </div>
@@ -1016,7 +1050,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                       caddyStatus?.running ? "bg-emerald-400" : "bg-zinc-500"
                     }`}
                   />
-                  {caddyStatus?.running ? "Running" : "Stopped"}
+                  {caddyStatus?.running ? t("common.status.running") : t("common.status.stopped")}
                 </span>
 
                 <Button
@@ -1028,7 +1062,13 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                   className="gap-1.5"
                 >
                   <Power className="w-3.5 h-3.5" />
-                  <span>{togglingCaddy ? "Switching…" : caddyStatus?.running ? "Stop Gateway" : "Start Gateway"}</span>
+                  <span>
+                    {togglingCaddy
+                      ? t("settings.caddy.switching")
+                      : caddyStatus?.running
+                        ? t("settings.caddy.stop")
+                        : t("settings.caddy.start")}
+                  </span>
                 </Button>
               </div>
             </div>
@@ -1040,14 +1080,14 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
               iconClass="text-sky-400"
               autoCheck={tab === "tools"}
               description={caddyStatus?.path ?? "~/.local/share/hsx2dock/versions/caddy"}
-              impact={caddyStatus?.running ? "The running gateway restarts on the new binary with its routes." : undefined}
+              impact={caddyStatus?.running ? t("settings.caddy.impactRunning") : undefined}
             />
 
             {/* Port Management */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
               <div className="space-y-1.5">
                 <label className="text-xs font-medium text-zinc-300 block">
-                  HTTP Port
+                  {t("settings.caddy.httpPort")}
                 </label>
                 <div className="flex items-center gap-2">
                   <input
@@ -1060,13 +1100,13 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                   />
                 </div>
                 <span className="text-[11px] text-zinc-500 block">
-                  Default: 80. Used for plain HTTP and redirecting to HTTPS.
+                  {t("settings.caddy.httpHint")}
                 </span>
               </div>
 
               <div className="space-y-1.5">
                 <label className="text-xs font-medium text-zinc-300 block">
-                  HTTPS Port
+                  {t("settings.caddy.httpsPort")}
                 </label>
                 <div className="flex items-center gap-2">
                   <input
@@ -1079,14 +1119,14 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                   />
                 </div>
                 <span className="text-[11px] text-zinc-500 block">
-                  Default: 443. Used for encrypted TLS virtual hosts.
+                  {t("settings.caddy.httpsHint")}
                 </span>
               </div>
             </div>
 
             <div className="flex items-center justify-between pt-2">
               <p className="text-xs text-zinc-500">
-                Modifying ports will update Gateway config and reload Caddy if running.
+                {t("settings.caddy.portsNote")}
               </p>
               <Button
                 type="button"
@@ -1101,7 +1141,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                 className="gap-1.5"
               >
                 <Save className="w-3.5 h-3.5" />
-                <span>{savingPorts ? "Saving…" : "Apply Ports"}</span>
+                <span>{savingPorts ? t("common.app.saving") : t("settings.caddy.applyPorts")}</span>
               </Button>
             </div>
           </Card>
@@ -1111,18 +1151,18 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
             <div className="flex items-center gap-3 pb-3 border-b border-zinc-800">
               <FileCode2 className="w-5 h-5 text-purple-400" />
               <div>
-                <h3 className="font-semibold text-white">Compose Workspace</h3>
-                <p className="text-xs text-zinc-400">Default project file location</p>
+                <h3 className="font-semibold text-white">{t("settings.composeWorkspace.title")}</h3>
+                <p className="text-xs text-zinc-400">{t("settings.composeWorkspace.subtitle")}</p>
               </div>
             </div>
 
             <div>
               <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-2">
-                Default Compose YAML Path
+                {t("settings.composeWorkspace.label")}
               </label>
               <input
                 type="text"
-                placeholder="e.g. ~/projects/my-app/docker-compose.yml"
+                placeholder={t("settings.composeWorkspace.placeholder")}
                 value={config.compose_file}
                 onChange={(e) => setConfig({ ...config, compose_file: e.target.value })}
                 className="w-full h-10 px-3.5 rounded-none bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500 font-mono"
@@ -1135,7 +1175,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
         <div
           id="settings-panel-registry"
           role="tabpanel"
-          aria-label="Registry"
+          aria-label={t("settings.tabs.registry")}
           hidden={tab !== "registry"}
           className="space-y-6"
         >
@@ -1150,13 +1190,13 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
           <div className="max-w-4xl mx-auto flex items-center justify-between gap-4">
             <p className="text-xs text-zinc-500">
               {saved
-                ? "All changes saved."
-                : "Engine, terminal and workspace preferences apply on save."}
+                ? t("settings.page.saveBar.saved")
+                : t("settings.page.saveBar.hint")}
             </p>
             <div className="flex items-center gap-3 shrink-0">
               <Button type="submit" variant="primary" isLoading={saving} className="gap-2">
                 {saved ? <Check className="w-4 h-4 text-emerald-400" /> : <Save className="w-4 h-4" />}
-                <span>{saved ? "Saved Changes" : "Save Settings"}</span>
+                <span>{saved ? t("settings.page.saveBar.savedButton") : t("settings.page.saveBar.saveButton")}</span>
               </Button>
             </div>
           </div>
@@ -1171,12 +1211,13 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
             <div className="h-14 px-6 border-b border-zinc-800 flex items-center justify-between">
               <div className="flex items-center gap-2.5">
                 <HardDrive className="w-5 h-5 text-emerald-400" />
-                <h3 className="font-semibold text-white">Change Engine Data Root Path</h3>
+                <h3 className="font-semibold text-white">{t("settings.dataRoot.modal.title")}</h3>
               </div>
               {step !== "migrating" && (
                 <button
                   type="button"
                   onClick={() => setIsModalOpen(false)}
+                  aria-label={t("common.app.close")}
                   className="text-zinc-400 hover:text-white"
                 >
                   <X className="w-5 h-5" />
@@ -1197,24 +1238,24 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
               {step === "input" && (
                 <div className="space-y-4">
                   <p className="text-sm text-zinc-300">
-                    Enter the new absolute destination folder for storing all container layers, images, and volumes:
+                    {t("settings.dataRoot.modal.step1Prompt")}
                   </p>
                   <div>
                     <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-2">
-                      New Directory Path
+                      {t("settings.dataRoot.modal.newPathLabel")}
                     </label>
                     <input
                       type="text"
-                      placeholder="e.g. /mnt/data/docker-storage"
+                      placeholder={t("settings.dataRoot.modal.newPathPlaceholder")}
                       value={newPathInput}
                       onChange={(e) => setNewPathInput(e.target.value)}
                       className="w-full h-11 px-3.5 rounded-none bg-zinc-950 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500 font-mono"
                     />
                   </div>
                   <div className="text-xs text-zinc-400 bg-zinc-950/60 p-3.5 rounded-none border border-zinc-800/60 flex flex-col gap-1.5">
-                    <span className="font-semibold text-zinc-300 block mb-0.5">Note:</span>
-                    <p className="m-0 block leading-relaxed">• The folder will be checked to determine if it is brand new or already has files.</p>
-                    <p className="m-0 block leading-relaxed">• If the folder is empty or not yet created, you can choose to transfer existing data.</p>
+                    <span className="font-semibold text-zinc-300 block mb-0.5">{t("settings.dataRoot.modal.noteTitle")}</span>
+                    <p className="m-0 block leading-relaxed">{t("settings.dataRoot.modal.note1")}</p>
+                    <p className="m-0 block leading-relaxed">{t("settings.dataRoot.modal.note2")}</p>
                   </div>
                 </div>
               )}
@@ -1225,15 +1266,20 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                   <div className="p-4 bg-blue-500/10 border border-blue-500/20 rounded-none space-y-2">
                     <div className="flex items-center gap-2 font-medium text-sm text-blue-300">
                       <Check className="w-4 h-4 text-blue-400" />
-                      <span>Destination Directory is Empty / New</span>
+                      <span>{t("settings.dataRoot.modal.emptyTitle")}</span>
                     </div>
                     <p className="text-xs text-zinc-300">
-                      Target location: <span className="font-mono text-white">{newPathInput}</span>
+                      {t("settings.dataRoot.modal.targetLocation")}{" "}
+                      <span className="font-mono text-white">{newPathInput}</span>
                     </p>
                   </div>
 
                   <p className="text-sm text-zinc-200">
-                    Do you want to <span className="font-semibold text-emerald-400">transfer (clone/move) your existing containers, images and volumes</span> to this new location?
+                    {t("settings.dataRoot.modal.movePromptBefore")}
+                    <span className="font-semibold text-emerald-400">
+                      {t("settings.dataRoot.modal.movePromptHighlight")}
+                    </span>
+                    {t("settings.dataRoot.modal.movePromptAfter")}
                   </p>
 
                   <div className="grid grid-cols-2 gap-3 pt-2">
@@ -1246,10 +1292,10 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                       className="p-4 rounded-none border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-left transition-colors group cursor-pointer"
                     >
                       <span className="font-semibold text-sm text-white block group-hover:text-emerald-300">
-                        Yes, Move Data
+                        {t("settings.dataRoot.modal.moveYesTitle")}
                       </span>
                       <span className="text-xs text-zinc-400 mt-1 block">
-                        Preserves all current images, volumes, and containers.
+                        {t("settings.dataRoot.modal.moveYesDesc")}
                       </span>
                     </button>
 
@@ -1262,10 +1308,10 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                       className="p-4 rounded-none border border-zinc-800 bg-zinc-950 hover:bg-zinc-800/60 text-left transition-colors group cursor-pointer"
                     >
                       <span className="font-semibold text-sm text-white block group-hover:text-zinc-200">
-                        No, Start Fresh
+                        {t("settings.dataRoot.modal.moveNoTitle")}
                       </span>
                       <span className="text-xs text-zinc-400 mt-1 block">
-                        Initialize a fresh empty Docker data root environment.
+                        {t("settings.dataRoot.modal.moveNoDesc")}
                       </span>
                     </button>
                   </div>
@@ -1278,15 +1324,22 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                   <div className="p-4 bg-amber-500/10 border border-amber-500/20 rounded-none space-y-2">
                     <div className="flex items-center gap-2 font-medium text-sm text-amber-300">
                       <AlertTriangle className="w-4 h-4 text-amber-400" />
-                      <span>Clean Up Old Storage</span>
+                      <span>{t("settings.dataRoot.modal.cleanTitle")}</span>
                     </div>
                     <p className="text-xs text-zinc-300">
-                      Old location: <span className="font-mono text-zinc-200">{pathInspection?.current_data_root || "default data root"}</span>
+                      {t("settings.dataRoot.modal.oldLocation")}{" "}
+                      <span className="font-mono text-zinc-200">
+                        {pathInspection?.current_data_root || t("settings.dataRoot.modal.defaultRootFallback")}
+                      </span>
                     </p>
                   </div>
 
                   <p className="text-sm text-zinc-200">
-                    Do you want to <span className="font-semibold text-amber-400">delete and clear all files at the old data root path</span> to reclaim disk space?
+                    {t("settings.dataRoot.modal.cleanPromptBefore")}
+                    <span className="font-semibold text-amber-400">
+                      {t("settings.dataRoot.modal.cleanPromptHighlight")}
+                    </span>
+                    {t("settings.dataRoot.modal.cleanPromptAfter")}
                   </p>
 
                   <div className="grid grid-cols-2 gap-3 pt-2">
@@ -1299,10 +1352,10 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                       className="p-4 rounded-none border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-left transition-colors group cursor-pointer"
                     >
                       <span className="font-semibold text-sm text-white block group-hover:text-rose-300">
-                        Yes, Delete Old Files
+                        {t("settings.dataRoot.modal.cleanYesTitle")}
                       </span>
                       <span className="text-xs text-zinc-400 mt-1 block">
-                        Reclaim storage on the previous filesystem.
+                        {t("settings.dataRoot.modal.cleanYesDesc")}
                       </span>
                     </button>
 
@@ -1315,10 +1368,10 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                       className="p-4 rounded-none border border-zinc-800 bg-zinc-950 hover:bg-zinc-800/60 text-left transition-colors group cursor-pointer"
                     >
                       <span className="font-semibold text-sm text-white block group-hover:text-zinc-200">
-                        Keep Old Files
+                        {t("settings.dataRoot.modal.cleanNoTitle")}
                       </span>
                       <span className="text-xs text-zinc-400 mt-1 block">
-                        Leave files intact as a backup.
+                        {t("settings.dataRoot.modal.cleanNoDesc")}
                       </span>
                     </button>
                   </div>
@@ -1330,9 +1383,9 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                 <div className="py-8 flex flex-col items-center justify-center space-y-4">
                   <div className="w-10 h-10 border-4 border-emerald-500 border-t-transparent rounded-full animate-spin" />
                   <div className="text-center">
-                    <p className="font-semibold text-white">Applying Data Root Changes...</p>
+                    <p className="font-semibold text-white">{t("settings.dataRoot.modal.migratingTitle")}</p>
                     <p className="text-xs text-zinc-400 mt-1">
-                      Stopping daemon, migrating storage directories, updating configurations, and restarting engine.
+                      {t("settings.dataRoot.modal.migratingDesc")}
                     </p>
                   </div>
                 </div>
@@ -1347,7 +1400,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                   variant="ghost"
                   onClick={() => setIsModalOpen(false)}
                 >
-                  Cancel
+                  {t("common.app.cancel")}
                 </Button>
                 <Button
                   type="button"
@@ -1355,7 +1408,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                   onClick={async () => {
                     const clean = newPathInput.trim();
                     if (!clean) {
-                      setMigrationError("Please specify a valid folder path");
+                      setMigrationError(t("settings.dataRoot.modal.invalidPath"));
                       return;
                     }
                     try {
@@ -1371,7 +1424,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                       }
                       const normalize = (s: string) => s.replace(/\/+$/, "");
                       if (normalize(clean) === normalize(inspection.current_data_root)) {
-                        setMigrationError("This path is already the active data root — nothing to migrate.");
+                        setMigrationError(t("settings.dataRoot.modal.samePath"));
                         return;
                       }
                       if (!inspection.exists || inspection.is_empty) {
@@ -1387,7 +1440,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                   }}
                   className="gap-2"
                 >
-                  <span>Continue</span>
+                  <span>{t("settings.dataRoot.modal.continue")}</span>
                   <ArrowRight className="w-4 h-4" />
                 </Button>
               </div>

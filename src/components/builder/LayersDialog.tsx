@@ -3,6 +3,7 @@ import { Layers } from "lucide-react";
 import { DialogShell } from "../compose/composeUi";
 import { api } from "../../lib/api";
 import { formatBytes } from "../../lib/utils";
+import { useTranslation } from "../../i18n";
 import type { ImageHistoryEntry } from "../../types";
 import { formatWhen, shortImageId } from "./builderUi";
 
@@ -14,6 +15,7 @@ const TOP_LAYERS = 3;
  * instruction that created it with a size bar; the biggest layers are marked.
  */
 export const LayersDialog: React.FC<{ image: string; onClose: () => void }> = ({ image, onClose }) => {
+  const { t } = useTranslation();
   const [rows, setRows] = useState<ImageHistoryEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -45,8 +47,8 @@ export const LayersDialog: React.FC<{ image: string; onClose: () => void }> = ({
 
   return (
     <DialogShell
-      title={`Layers of ${image}`}
-      subtitle={rows ? `${rows.length} layers · ${formatBytes(view?.total ?? 0)} in total` : "Reading the image history…"}
+      title={t("builder.layers.title", { image })}
+      subtitle={rows ? t("builder.layers.subtitle", { count: rows.length, total: formatBytes(view?.total ?? 0) }) : t("builder.layers.loading")}
       icon={<Layers className="h-4 w-4" />}
       onClose={onClose}
       className="max-w-4xl"
@@ -57,10 +59,10 @@ export const LayersDialog: React.FC<{ image: string; onClose: () => void }> = ({
           <table className="w-full min-w-[640px] text-left text-xs">
             <thead className="bg-zinc-900/80 text-[10px] uppercase tracking-wider text-zinc-500">
               <tr>
-                <th className="px-3 py-2 font-medium">Created by</th>
-                <th className="w-40 px-3 py-2 font-medium">Size</th>
-                <th className="w-32 px-3 py-2 font-medium">Layer</th>
-                <th className="w-36 px-3 py-2 font-medium">Created</th>
+                <th className="px-3 py-2 font-medium">{t("builder.layers.col.createdBy")}</th>
+                <th className="w-40 px-3 py-2 font-medium">{t("builder.layers.col.size")}</th>
+                <th className="w-32 px-3 py-2 font-medium">{t("builder.layers.col.layer")}</th>
+                <th className="w-36 px-3 py-2 font-medium">{t("builder.layers.col.created")}</th>
               </tr>
             </thead>
             <tbody>
@@ -71,12 +73,12 @@ export const LayersDialog: React.FC<{ image: string; onClose: () => void }> = ({
                     <td className="max-w-[360px] px-3 py-2">
                       <div className="flex items-center gap-2">
                         {big && (
-                          <span role="img" aria-label="One of the largest layers" title="One of the largest layers" className="inline-flex h-4 w-4 shrink-0 items-center justify-center border border-amber-500/50 bg-amber-500/10 text-amber-300">
+                          <span role="img" aria-label={t("builder.layers.largestHint")} title={t("builder.layers.largestHint")} className="inline-flex h-4 w-4 shrink-0 items-center justify-center border border-amber-500/50 bg-amber-500/10 text-amber-300">
                             <Layers className="h-2.5 w-2.5" />
                           </span>
                         )}
                         <span className="truncate font-mono text-[11px] text-zinc-200" title={r.created_by}>
-                          {r.created_by || "(no command)"}
+                          {r.created_by || t("builder.layers.noCommand")}
                         </span>
                       </div>
                       {r.comment && <p className="truncate text-[10px] text-zinc-500" title={r.comment}>{r.comment}</p>}

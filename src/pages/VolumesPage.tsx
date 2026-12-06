@@ -1,6 +1,7 @@
 import { useModal } from "../components/ui/ModalContext";
 import { useToast } from "../components/ui/Toast";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
+import { useTranslation } from "../i18n";
 import { motion, AnimatePresence } from "framer-motion";
 import { HardDrive, Plus, Trash2, Search, X, AlertTriangle, Copy, Check } from "lucide-react";
 import { Card } from "../components/ui/Card";
@@ -20,13 +21,6 @@ import { SortControl } from "../components/ui/SortControl";
 import { sortItems } from "../lib/listSort";
 
 const VOLUME_SORT_KEYS = ["name", "size", "driver", "in_use"] as const;
-type VolumeSortKey = (typeof VOLUME_SORT_KEYS)[number];
-const VOLUME_SORT_OPTIONS: { key: VolumeSortKey; label: string }[] = [
-  { key: "name", label: "name" },
-  { key: "size", label: "size" },
-  { key: "driver", label: "driver" },
-  { key: "in_use", label: "in use" },
-];
 const VOLUME_SORT_GETTERS = {
   name: (v: VolumeItem) => v.name,
   size: (v: VolumeItem) => v.size,
@@ -44,8 +38,18 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
   refreshKey,
   daemonState = "Running",
 }) => {
+  const { t } = useTranslation();
   const modal = useModal();
   const toast = useToast();
+  const volumeSortOptions = useMemo(
+    () => [
+      { key: "name" as const, label: t("volumes.sort.name") },
+      { key: "size" as const, label: t("volumes.sort.size") },
+      { key: "driver" as const, label: t("volumes.sort.driver") },
+      { key: "in_use" as const, label: t("volumes.sort.inUse") },
+    ],
+    [t]
+  );
   const [volumes, setVolumes] = useState<VolumeItem[]>([]);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
@@ -82,8 +86,10 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
             const count = await api.pruneVolumes();
             if (count > 0) {
               toast.success(
-                "Auto-cleared Anonymous Volumes",
-                `Cleaned ${count} unused anonymous volume${count === 1 ? "" : "s"}`
+                t("volumes.autoPrune.cleanedTitle"),
+                count === 1
+                  ? t("volumes.autoPrune.cleanedBodyOne")
+                  : t("volumes.autoPrune.cleanedBodyMany", { count })
               );
               const updated = await api.listVolumes();
               setVolumes(updated);
@@ -98,7 +104,7 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
     } catch (e) {
       const msg = String(e);
       setLoadError(msg);
-      toast.error("Failed to load volumes", msg);
+      toast.error(t("volumes.loadError.toastTitle"), msg);
     } finally {
       setLoading(false);
     }
@@ -111,7 +117,7 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
   const handleCopyPath = (path: string) => {
     navigator.clipboard.writeText(path);
     setCopiedPath(path);
-    toast.success("Path Copied", path);
+    toast.success(t("volumes.copyPath.toastTitle"), path);
     setTimeout(() => {
       setCopiedPath((current) => (current === path ? null : current));
     }, 2000);
@@ -123,15 +129,15 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
     try {
       await api.patchAppConfig({ auto_prune_isolated_volumes: next });
       toast.success(
-        next ? "Auto-clean Anonymous Enabled" : "Auto-clean Anonymous Disabled",
-        next ? "Unused anonymous volumes will be cleaned automatically" : "Automatic cleaning turned off"
+        next ? t("volumes.autoPrune.enabledTitle") : t("volumes.autoPrune.disabledTitle"),
+        next ? t("volumes.autoPrune.enabledBody") : t("volumes.autoPrune.disabledBody")
       );
       if (next) {
         await loadVolumes(true);
       }
     } catch (e) {
       setAutoPrune(!next);
-      toast.error("Failed to update setting", String(e));
+      toast.error(t("volumes.autoPrune.updateFailed"), String(e));
     }
   };
 
@@ -147,14 +153,18 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
       setNewDriver("local");
       await loadVolumes();
     } catch (err) {
-      toast.error("Create Volume Failed", String(err));
+      toast.error(t("volumes.create.failedTitle"), String(err));
     } finally {
       setCreating(false);
     }
   };
 
   const handleRemove = async (name: string) => {
-    const confirmed = await modal.showConfirm(`Are you sure you want to remove volume '${name}'?`, "Remove Volume", "danger");
+    const confirmed = await modal.showConfirm(
+      t("volumes.remove.confirmBody", { name }),
+      t("volumes.remove.confirmTitle"),
+      "danger"
+    );
     if (!confirmed) return;
     try {
       // Never force on the first attempt; an in-use refusal offers the forced path.
@@ -162,19 +172,19 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
     } catch (err) {
       const message = String(err);
       if (!/in use|being used|must be forced|conflict|referenced/i.test(message)) {
-        toast.error("Remove Volume Failed", message);
+        toast.error(t("volumes.remove.failedTitle"), message);
         return;
       }
       const forced = await modal.showConfirm(
-        `${message}\n\nForce removal can break containers that mount this volume and deletes its data. Remove it anyway?`,
-        "Force Remove Volume",
+        t("volumes.remove.forceBody", { error: message }),
+        t("volumes.remove.forceTitle"),
         "danger"
       );
       if (!forced) return;
       try {
         await api.removeVolume(name, true);
       } catch (forceErr) {
-        toast.error("Remove Volume Failed", String(forceErr));
+        toast.error(t("volumes.remove.failedTitle"), String(forceErr));
         return;
       }
     }
@@ -184,18 +194,19 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
   const totalSize = volumes.reduce((sum, v) => sum + (v.size ?? 0), 0);
 
   const handlePrune = async () => {
+    const hint = totalSize > 0 ? t("volumes.prune.confirmSizeHint", { size: formatBytes(totalSize) }) : "";
     const confirmed = await modal.showConfirm(
-      `Prune all unused Docker volumes?${totalSize > 0 ? `\n\nTotal size of all volumes (including in-use): ${formatBytes(totalSize)}. Only unused volumes are removed.` : ""}`,
-      "Prune Volumes",
+      t("volumes.prune.confirmBody", { hint }),
+      t("volumes.prune.confirmTitle"),
       "warning"
     );
     if (!confirmed) return;
     try {
       const deletedCount = await api.pruneVolumes();
-      toast.success("Volumes Pruned", `Pruned ${deletedCount} unused volumes.`);
+      toast.success(t("volumes.prune.doneTitle"), t("volumes.prune.doneBody", { count: deletedCount }));
       await loadVolumes();
     } catch (err) {
-      toast.error("Prune Error", String(err));
+      toast.error(t("volumes.prune.errorTitle"), String(err));
     }
   };
 
@@ -224,9 +235,9 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
     <div className="p-8 space-y-6 max-w-7xl mx-auto h-full flex flex-col">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold tracking-tight text-white">Volumes</h2>
+          <h2 className="text-2xl font-bold tracking-tight text-white">{t("volumes.title")}</h2>
           <p className="text-sm text-zinc-400 mt-1">
-            Manage persistent storage volumes and host directory mountpoints
+            {t("volumes.subtitle")}
           </p>
         </div>
 
@@ -235,14 +246,14 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
             <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
             <input
               type="text"
-              placeholder="Search volumes..."
+              placeholder={t("volumes.searchPlaceholder")}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="w-full h-9 pl-9 pr-4 rounded-none bg-zinc-900 border border-zinc-800 text-sm text-white placeholder-zinc-400 focus:outline-none focus:border-blue-500"
             />
           </div>
 
-          <SortControl value={sort} options={VOLUME_SORT_OPTIONS} onChange={setSort} label="Sort volumes" />
+          <SortControl value={sort} options={volumeSortOptions} onChange={setSort} label={t("volumes.sort.label")} />
 
           {/* Auto-prune Anonymous Volumes Toggle */}
           <button
@@ -250,8 +261,8 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
             onClick={handleToggleAutoPrune}
             title={
               autoPrune
-                ? "Auto-clean anonymous volumes is ON (automatically removes unused anonymous volumes)"
-                : "Auto-clean anonymous volumes is OFF (click to enable)"
+                ? t("volumes.autoPrune.onTooltip")
+                : t("volumes.autoPrune.offTooltip")
             }
             className={`flex items-center gap-2 h-9 px-3 rounded-none border text-xs font-medium transition-all ${
               autoPrune
@@ -268,7 +279,7 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
                   : "bg-zinc-600"
               }`}
             />
-            <span className="whitespace-nowrap font-medium">Auto-clean Anonymous</span>
+            <span className="whitespace-nowrap font-medium">{t("volumes.autoPrune.label")}</span>
             <div
               className={`relative inline-flex h-4 w-7 shrink-0 cursor-pointer rounded-none border-2 border-transparent transition-colors duration-200 ease-in-out ${
                 autoPrune ? "bg-emerald-500" : "bg-zinc-700"
@@ -284,7 +295,7 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
 
           <Button variant="outline" size="sm" onClick={handlePrune} className="gap-2">
             <Trash2 className="w-4 h-4 text-rose-400" />
-            <span>Prune</span>
+            <span>{t("volumes.prune.button")}</span>
           </Button>
 
           <Button
@@ -298,7 +309,7 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
             className="gap-2"
           >
             <Plus className="w-4 h-4" />
-            <span>Create Volume</span>
+            <span>{t("volumes.create.button")}</span>
           </Button>
         </div>
       </div>
@@ -308,9 +319,9 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
         {loading && volumes.length === 0 && <SkeletonList rows={4} actions={4} />}
         {loadError && (
           <div className="p-4 border border-rose-500/30 bg-rose-500/10 rounded-none flex items-center justify-between gap-3 text-xs text-rose-300">
-            <span className="truncate">Could not load volumes: {loadError}</span>
+            <span className="truncate">{t("volumes.loadError.inline", { error: loadError })}</span>
             <Button variant="outline" size="sm" onClick={() => loadVolumes(false)} className="shrink-0">
-              Retry
+              {t("common.app.retry")}
             </Button>
           </div>
         )}
@@ -333,16 +344,16 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
                     <div className="flex items-center gap-2">
                       {vol.in_use ? (
                         <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-none bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 shrink-0">
-                          in use
+                          {t("volumes.badge.inUse")}
                         </span>
                       ) : (
                         <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-none bg-zinc-800 text-zinc-400 border border-zinc-700/60 shrink-0">
-                          isolated
+                          {t("volumes.badge.isolated")}
                         </span>
                       )}
                       {vol.protected && (
                         <span className="text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded-none bg-sky-500/10 text-sky-300 border border-sky-500/30 shrink-0">
-                          kind
+                          {t("volumes.badge.kind")}
                         </span>
                       )}
                       <span className="font-semibold text-white tracking-tight text-sm truncate">
@@ -360,10 +371,10 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
                           {vol.restricted_dirs && vol.restricted_dirs > 0 ? (
                             <span
                               className="flex items-center gap-1 text-amber-400"
-                              title={`Size is incomplete: ${vol.restricted_dirs} subtrees skipped due to restricted permissions`}
+                              title={t("volumes.badge.partialTooltip", { count: vol.restricted_dirs })}
                             >
                               <AlertTriangle className="w-3 h-3" />
-                              partial
+                              {t("volumes.badge.partial")}
                             </span>
                           ) : null}
                         </span>
@@ -374,7 +385,7 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
                         <button
                           type="button"
                           onClick={() => handleCopyPath(vol.mountpoint)}
-                          title="Copy mountpoint path"
+                          title={t("volumes.copyPath.tooltip")}
                           className="p-1 rounded-none text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 transition-all shrink-0 opacity-70 group-hover/path:opacity-100"
                         >
                           {copiedPath === vol.mountpoint ? (
@@ -402,8 +413,8 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
                     disabled={vol.protected}
                     title={
                       vol.protected
-                        ? "Managed by kind — remove the cluster in Kubernetes"
-                        : "Remove Volume"
+                        ? t("volumes.actions.protectedTooltip")
+                        : t("volumes.actions.removeTooltip")
                     }
                     className={
                       vol.protected
@@ -423,9 +434,9 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
         {!loading && !loadError && filteredVolumes.length === 0 && (
           <div className="py-16 text-center text-zinc-400">
             <HardDrive className="w-10 h-10 mx-auto text-zinc-400 mb-3" />
-            <p className="font-medium text-white">No volumes found</p>
+            <p className="font-medium text-white">{t("volumes.empty.title")}</p>
             <p className="text-xs text-zinc-400 mt-1">
-              Create a named volume for persistent container data
+              {t("volumes.empty.subtitle")}
             </p>
           </div>
         )}
@@ -436,17 +447,17 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
         open={modalOpen}
         onClose={() => setModalOpen(false)}
         busy={creating}
-        ariaLabel="Create Volume"
+        ariaLabel={t("volumes.createModal.title")}
         className="w-full max-w-md bg-zinc-950 border border-zinc-800 rounded-none shadow-2xl p-6 space-y-5"
       >
         <div className="flex items-center justify-between">
-          <h3 className="font-semibold text-lg text-white">Create Volume</h3>
+          <h3 className="font-semibold text-lg text-white">{t("volumes.createModal.title")}</h3>
           <Button
             variant="ghost"
             size="icon"
             onClick={() => setModalOpen(false)}
             disabled={creating}
-            title="Close"
+            title={t("common.app.close")}
           >
             <X className="w-5 h-5" />
           </Button>
@@ -455,11 +466,11 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
         <form onSubmit={handleCreate} className="space-y-4">
           <div>
             <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-              Volume Name *
+              {t("volumes.createModal.nameLabel")}
             </label>
             <input
               type="text"
-              placeholder="e.g. pg_data, app_uploads"
+              placeholder={t("volumes.createModal.namePlaceholder")}
               value={newVolumeName}
               onChange={(e) => setNewVolumeName(e.target.value)}
               required
@@ -469,7 +480,7 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
 
           <div>
             <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-              Driver
+              {t("volumes.createModal.driverLabel")}
             </label>
             <input
               type="text"
@@ -481,10 +492,10 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
 
           <div className="pt-2 flex justify-end gap-3">
             <Button type="button" variant="ghost" onClick={() => setModalOpen(false)} disabled={creating}>
-              Cancel
+              {t("common.app.cancel")}
             </Button>
             <Button type="submit" variant="primary" isLoading={creating}>
-              Create
+              {t("common.app.create")}
             </Button>
           </div>
         </form>

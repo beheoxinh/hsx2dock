@@ -7,6 +7,7 @@ import { clearEditorDraft, saveEditorDraft, takeEditorDraft } from "../../lib/co
 import { duplicateKeys, isSecretKey, isValidEnvKey, parseEnv, serializeEnv, type EnvRow } from "../../lib/dotenv";
 import { cn } from "../../lib/utils";
 import { inputClass } from "./composeUi";
+import { useTranslation } from "../../i18n";
 
 /** How often the open env file is checked for changes made outside the editor. */
 const POLL_MS = 3000;
@@ -31,6 +32,7 @@ export const EnvTab: React.FC<{
   active?: boolean;
 }> = ({ filePath, busy, onSaved, onApply, onDirtyChange, active = true }) => {
   const toast = useToast();
+  const { t } = useTranslation();
   const [envName, setEnvName] = useState(".env");
   const [nameDraft, setNameDraft] = useState(".env");
   const [path, setPath] = useState("");
@@ -216,7 +218,7 @@ export const EnvTab: React.FC<{
   const save = async (apply: boolean) => {
     if (original === null) return;
     if (mode === "table" && invalid) {
-      toast.error("Not saved", "Variable names may contain letters, digits, _ . - and must not start with a digit.");
+      toast.error(t("compose.env.notSavedToast"), t("compose.env.invalidKeyDesc"));
       return;
     }
     setSaving(true);
@@ -228,11 +230,11 @@ export const EnvTab: React.FC<{
       setExists(true);
       setDiskConflict(null);
       clearEditorDraft(draftKey);
-      toast.success("Env file saved", path);
+      toast.success(t("compose.env.savedToast"), path);
       onSaved();
       if (apply) onApply();
     } catch (e) {
-      toast.error("Save failed", String(e));
+      toast.error(t("compose.env.saveFailedToast"), String(e));
     } finally {
       setSaving(false);
     }
@@ -252,10 +254,10 @@ export const EnvTab: React.FC<{
               if (!dirty) setEnvName(nameDraft.trim() || ".env");
               else setNameDraft(envName);
             }}
-            title={dirty ? "Save or revert before opening another env file" : "Env file, relative to the project folder"}
+            title={dirty ? t("compose.env.fileInputTitleDirty") : t("compose.env.fileInputTitle")}
             disabled={dirty}
             className={cn(inputClass, "w-44 rounded-none font-mono")}
-            aria-label="Env file name"
+            aria-label={t("compose.env.fileInputAria")}
           />
         </div>
         <div className="flex border border-zinc-700">
@@ -264,14 +266,14 @@ export const EnvTab: React.FC<{
             onClick={() => switchMode("table")}
             className={cn("flex items-center gap-1 rounded-none px-2 py-1 text-xs", mode === "table" ? "bg-zinc-800 text-white" : "text-zinc-400")}
           >
-            <Table2 className="h-3.5 w-3.5" /> Table
+            <Table2 className="h-3.5 w-3.5" /> {t("compose.env.modeTable")}
           </button>
           <button
             type="button"
             onClick={() => switchMode("raw")}
             className={cn("flex items-center gap-1 rounded-none border-l border-zinc-700 px-2 py-1 text-xs", mode === "raw" ? "bg-zinc-800 text-white" : "text-zinc-400")}
           >
-            <FileText className="h-3.5 w-3.5" /> Raw
+            <FileText className="h-3.5 w-3.5" /> {t("compose.env.modeRaw")}
           </button>
         </div>
         <Button
@@ -286,15 +288,15 @@ export const EnvTab: React.FC<{
           }}
           disabled={!dirty}
         >
-          <RotateCcw className="h-3.5 w-3.5" /> Revert
+          <RotateCcw className="h-3.5 w-3.5" /> {t("compose.env.revert")}
         </Button>
         <Button className="rounded-none" size="sm" variant="ghost" onClick={() => void load()} disabled={dirty}>
-          <RefreshCw className="h-3.5 w-3.5" /> Reload
+          <RefreshCw className="h-3.5 w-3.5" /> {t("compose.env.reload")}
         </Button>
         <div className="ml-auto flex gap-2">
           <Button className="rounded-none" size="sm" onClick={() => void save(false)} disabled={!dirty || saving}>
             {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-            Save
+            {t("common.app.save")}
           </Button>
           <Button
             className="rounded-none"
@@ -302,9 +304,9 @@ export const EnvTab: React.FC<{
             variant="primary"
             onClick={() => void save(true)}
             disabled={!dirty || saving || busy}
-            title="Save, then docker compose up -d so containers pick up the new values"
+            title={t("compose.env.saveApplyTitle")}
           >
-            <Play className="h-3.5 w-3.5" /> Save &amp; apply
+            <Play className="h-3.5 w-3.5" /> {t("compose.env.saveApply")}
           </Button>
         </div>
       </div>
@@ -312,24 +314,24 @@ export const EnvTab: React.FC<{
       {diskConflict !== null && (
         <div className="flex flex-wrap items-center gap-2 border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-          <span className="mr-auto">Env file changed on disk. Your unsaved edits are kept until you choose.</span>
+          <span className="mr-auto">{t("compose.env.conflict")}</span>
           <Button
             className="rounded-none"
             size="sm"
             variant="outline"
-            title="Replace your unsaved edits with the text now on disk"
+            title={t("compose.env.reloadDiscardTitle")}
             onClick={() => {
               applyLoaded(diskConflict.content, diskConflict.exists, path);
               setReloadedNote(true);
             }}
           >
-            Reload (discard mine)
+            {t("compose.env.reloadDiscard")}
           </Button>
           <Button
             className="rounded-none"
             size="sm"
             variant="outline"
-            title="Keep your edits. The disk text becomes the save baseline, so the next Save overwrites it"
+            title={t("compose.env.keepMineTitle")}
             onClick={() => {
               originalRef.current = diskConflict.content;
               setOriginal(diskConflict.content);
@@ -337,7 +339,7 @@ export const EnvTab: React.FC<{
               setDiskConflict(null);
             }}
           >
-            Keep mine
+            {t("compose.env.keepMine")}
           </Button>
         </div>
       )}
@@ -346,14 +348,14 @@ export const EnvTab: React.FC<{
         <p className="border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{error}</p>
       ) : loading ? (
         <div className="flex items-center gap-2 p-6 text-sm text-zinc-500">
-          <Loader2 className="h-4 w-4 animate-spin" /> Loading…
+          <Loader2 className="h-4 w-4 animate-spin" /> {t("common.app.loading")}
         </div>
       ) : mode === "raw" ? (
         <textarea
           value={raw}
           onChange={(e) => setRaw(e.target.value)}
           spellCheck={false}
-          aria-label="Env file"
+          aria-label={t("compose.env.rawAria")}
           placeholder="KEY=value"
           className="min-h-0 flex-1 resize-none rounded-none border border-zinc-800 bg-zinc-950 p-3 font-mono text-[11px] leading-5 text-zinc-100 outline-none"
         />
@@ -361,7 +363,7 @@ export const EnvTab: React.FC<{
         <div className="min-h-0 flex-1 overflow-auto border border-zinc-800">
           {!exists && rows.length === 0 && (
             <p className="px-3 py-4 text-xs text-zinc-500">
-              {envName} does not exist yet. Add a variable and save to create it.
+              {t("compose.env.notExist", { name: envName })}
             </p>
           )}
           {rows.map((r) => {
@@ -380,13 +382,13 @@ export const EnvTab: React.FC<{
                 <input
                   value={r.key}
                   onChange={(e) => update(r.uid, { key: e.target.value })}
-                  aria-label="Variable name"
+                  aria-label={t("compose.env.varNameAria")}
                   className={cn(
                     inputClass,
                     "h-7 w-56 shrink-0 rounded-none font-mono",
                     (!isValidEnvKey(r.key) || dups.has(r.key)) && "border-amber-500/60"
                   )}
-                  title={dups.has(r.key) ? "Defined more than once; the last one wins" : undefined}
+                  title={dups.has(r.key) ? t("compose.env.dupTitle") : undefined}
                 />
                 <span className="pt-1 text-zinc-600">=</span>
                 {multiline && !masked ? (
@@ -394,7 +396,7 @@ export const EnvTab: React.FC<{
                     value={r.value}
                     rows={Math.min(6, r.value.split("\n").length)}
                     onChange={(e) => update(r.uid, { value: e.target.value })}
-                    aria-label={`Value of ${r.key}`}
+                    aria-label={t("compose.env.valueOfAria", { key: r.key })}
                     spellCheck={false}
                     className={cn(inputClass, "h-auto min-h-[3.5rem] min-w-0 flex-1 resize-y rounded-none py-1 font-mono leading-4")}
                   />
@@ -403,7 +405,7 @@ export const EnvTab: React.FC<{
                     value={r.value}
                     type={masked ? "password" : "text"}
                     onChange={(e) => update(r.uid, { value: e.target.value })}
-                    aria-label={`Value of ${r.key}`}
+                    aria-label={t("compose.env.valueOfAria", { key: r.key })}
                     className={cn(inputClass, "h-7 min-w-0 flex-1 rounded-none font-mono")}
                   />
                 )}
@@ -418,8 +420,8 @@ export const EnvTab: React.FC<{
                         return next;
                       })
                     }
-                    title={revealed.has(r.uid) ? "Hide value" : "Show value"}
-                    aria-label={revealed.has(r.uid) ? "Hide value" : "Show value"}
+                    title={revealed.has(r.uid) ? t("compose.env.hideValue") : t("compose.env.showValue")}
+                    aria-label={revealed.has(r.uid) ? t("compose.env.hideValue") : t("compose.env.showValue")}
                     className="rounded-none p-1 text-zinc-500 hover:text-zinc-200"
                   >
                     {revealed.has(r.uid) ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
@@ -428,8 +430,8 @@ export const EnvTab: React.FC<{
                 <button
                   type="button"
                   onClick={() => setRows((prev) => prev.filter((x) => x.uid !== r.uid))}
-                  title={`Remove ${r.key}`}
-                  aria-label={`Remove ${r.key}`}
+                  title={t("compose.env.removeVar", { key: r.key })}
+                  aria-label={t("compose.env.removeVar", { key: r.key })}
                   className="rounded-none p-1 text-zinc-500 hover:text-rose-300"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -444,17 +446,18 @@ export const EnvTab: React.FC<{
               variant="outline"
               onClick={() => setRows((prev) => [...prev, { kind: "var", key: "", value: "", exported: false, uid: nextUid++ }])}
             >
-              <Plus className="h-3.5 w-3.5" /> Add variable
+              <Plus className="h-3.5 w-3.5" /> {t("compose.env.addVar")}
             </Button>
           </div>
         </div>
       )}
       <p className="flex flex-wrap items-center gap-x-1 text-[10px] text-zinc-600">
         <span>
-          {path || envName} · values are used for <code>${"{VAR}"}</code> interpolation in the compose file; recreate
-          containers (Save &amp; apply) for changes to take effect.
+          {t("compose.env.footerBefore", { path: path || envName })}
+          <code>${"{VAR}"}</code>
+          {t("compose.env.footerAfter")}
         </span>
-        {reloadedNote && <span className="text-emerald-400">· Reloaded from disk</span>}
+        {reloadedNote && <span className="text-emerald-400">{t("compose.env.reloadedDisk")}</span>}
       </p>
     </div>
   );

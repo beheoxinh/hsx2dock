@@ -5,6 +5,7 @@ import { ModalShell } from "../ui/ModalShell";
 import { openExternalUrl } from "../../lib/api";
 import { cn } from "../../lib/utils";
 import type { ComposeProjectStatus, HostPort } from "../../lib/composeProject";
+import { useTranslation, type TranslationKey } from "../../i18n";
 
 export type BadgeTone = "neutral" | "info" | "warning" | "danger" | "success" | "accent" | "muted";
 
@@ -20,30 +21,30 @@ export const BADGE_TONE: Record<BadgeTone, string> = {
 
 export const STATUS_STYLE: Record<
   ComposeProjectStatus,
-  { icon: string; box: string; label: string; dot: string }
+  { icon: string; box: string; labelKey: TranslationKey; dot: string }
 > = {
   running: {
     icon: "text-emerald-400",
     box: "bg-emerald-500/10 border-emerald-500/40",
-    label: "Running",
+    labelKey: "compose.status.running",
     dot: "bg-emerald-400",
   },
   partial: {
     icon: "text-amber-400",
     box: "bg-amber-500/10 border-amber-500/40",
-    label: "Partially running",
+    labelKey: "compose.status.partial",
     dot: "bg-amber-400",
   },
   stopped: {
     icon: "text-zinc-500",
     box: "bg-zinc-800/60 border-zinc-700",
-    label: "Stopped",
+    labelKey: "compose.status.stopped",
     dot: "bg-zinc-500",
   },
   error: {
     icon: "text-rose-400",
     box: "bg-rose-500/10 border-rose-500/40",
-    label: "Compose file error",
+    labelKey: "compose.status.error",
     dot: "bg-rose-500",
   },
 };
@@ -116,6 +117,7 @@ export function openUrl(url: string): void {
 
 /** A published port as a link to http://localhost:PORT (tcp) or a plain chip. */
 export const PortChip: React.FC<{ port: HostPort; small?: boolean }> = ({ port, small }) => {
+  const { t } = useTranslation();
   const chip = cn(
     "inline-flex items-center gap-1 border font-mono",
     small ? "px-1 py-0 text-[10px]" : "px-1.5 py-0.5 text-[10px]"
@@ -132,7 +134,10 @@ export const PortChip: React.FC<{ port: HostPort; small?: boolean }> = ({ port, 
   );
   if (port.protocol !== "tcp") {
     return (
-      <span className={cn(chip, "border-zinc-700 bg-zinc-800/80 text-zinc-300")} title={`Host port ${port.published}/${port.protocol}`}>
+      <span
+        className={cn(chip, "border-zinc-700 bg-zinc-800/80 text-zinc-300")}
+        title={t("compose.port.udpTitle", { published: port.published, protocol: port.protocol })}
+      >
         {body}
       </span>
     );
@@ -154,7 +159,7 @@ export const PortChip: React.FC<{ port: HostPort; small?: boolean }> = ({ port, 
         chip,
         "border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 hover:border-sky-500/50 transition-colors"
       )}
-      title={`Open ${url} (container port ${port.target})`}
+      title={t("compose.port.tcpTitle", { url, target: port.target })}
     >
       {body}
     </a>
@@ -170,40 +175,43 @@ export const DialogShell: React.FC<{
   footer?: React.ReactNode;
   className?: string;
   children: React.ReactNode;
-}> = ({ title, subtitle, icon, onClose, footer, className, children }) => (
-  <ModalShell
-    open
-    onClose={onClose}
-    ariaLabel={title}
-    zIndexClass="z-[60]"
-    backdropClassName="bg-black/70"
-    className={cn("flex max-h-[85vh] w-full max-w-lg flex-col rounded-none border border-zinc-800 bg-zinc-950 shadow-2xl", className)}
-  >
-    <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3">
-      {icon && (
-        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-none border border-zinc-700 bg-zinc-900 text-zinc-300">
-          {icon}
-        </span>
-      )}
-      <div className="min-w-0 flex-1">
-        <h2 className="truncate text-sm font-semibold text-white">{title}</h2>
-        {subtitle && <p className="truncate text-xs text-zinc-500">{subtitle}</p>}
+}> = ({ title, subtitle, icon, onClose, footer, className, children }) => {
+  const { t } = useTranslation();
+  return (
+    <ModalShell
+      open
+      onClose={onClose}
+      ariaLabel={title}
+      zIndexClass="z-[60]"
+      backdropClassName="bg-black/70"
+      className={cn("flex max-h-[85vh] w-full max-w-lg flex-col rounded-none border border-zinc-800 bg-zinc-950 shadow-2xl", className)}
+    >
+      <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3">
+        {icon && (
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-none border border-zinc-700 bg-zinc-900 text-zinc-300">
+            {icon}
+          </span>
+        )}
+        <div className="min-w-0 flex-1">
+          <h2 className="truncate text-sm font-semibold text-white">{title}</h2>
+          {subtitle && <p className="truncate text-xs text-zinc-500">{subtitle}</p>}
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label={t("common.app.close")}
+          className="rounded-none p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+        >
+          <X className="h-4 w-4" />
+        </button>
       </div>
-      <button
-        type="button"
-        onClick={onClose}
-        aria-label="Close"
-        className="rounded-none p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
-      >
-        <X className="h-4 w-4" />
-      </button>
-    </div>
-    <div className="min-h-0 flex-1 overflow-y-auto p-4">{children}</div>
-    {footer && (
-      <div className="flex items-center justify-end gap-2 border-t border-zinc-800 px-4 py-3">{footer}</div>
-    )}
-  </ModalShell>
-);
+      <div className="min-h-0 flex-1 overflow-y-auto p-4">{children}</div>
+      {footer && (
+        <div className="flex items-center justify-end gap-2 border-t border-zinc-800 px-4 py-3">{footer}</div>
+      )}
+    </ModalShell>
+  );
+};
 
 export const inputClass =
   "h-8 w-full rounded-none border border-zinc-700 bg-zinc-900 px-2.5 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-blue-500";

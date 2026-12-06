@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { highlightDockerfile, type TokenKind } from "../../lib/dockerfileHighlight";
 import type { LintSeverity } from "../../types";
 import { cn } from "../../lib/utils";
+import { useTranslation } from "../../i18n";
 
 /** Pixel height of one editor line; the gutter, the highlight and the textarea share it. */
 export const EDITOR_LINE_PX = 20;
@@ -56,6 +57,7 @@ export const DockerfileEditor: React.FC<{
   onSave?: () => void;
   height?: string;
 }> = ({ value, onChange, language, ariaLabel, markers = [], jump = null, onSave, height = "h-[360px]" }) => {
+  const { t } = useTranslation();
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const pendingCaret = useRef<number | null>(null);
@@ -122,8 +124,11 @@ export const DockerfileEditor: React.FC<{
       <div className="sticky left-0 z-10 w-12 shrink-0 select-none border-r border-zinc-800 bg-zinc-900 text-right text-zinc-600">
         {lines.map((_, i) => {
           const mark = markAt.get(i + 1);
+          const markTitle = mark
+            ? t("builder.editor.markerTitle", { severity: t(`builder.files.lint.${mark}`), line: i + 1 })
+            : undefined;
           return (
-            <div key={i} className="relative h-5 pr-2" title={mark ? `${mark} on line ${i + 1}` : undefined}>
+            <div key={i} className="relative h-5 pr-2" title={markTitle}>
               {mark && <span className={cn("absolute left-1 top-1.5 h-1.5 w-1.5", MARK_CLASS[mark])} aria-hidden />}
               {i + 1}
             </div>
@@ -135,9 +140,9 @@ export const DockerfileEditor: React.FC<{
           {lines.map((line, i) => (
             <div key={i} className="h-5">
               {tokens
-                ? tokens[i].map((t, j) => (
-                    <span key={j} className={TOKEN_CLASS[t.kind]}>
-                      {t.text}
+                ? tokens[i].map((tok, j) => (
+                    <span key={j} className={TOKEN_CLASS[tok.kind]}>
+                      {tok.text}
                     </span>
                   ))
                 : <span className="text-zinc-200">{line}</span>}

@@ -8,6 +8,7 @@ import {
   XCircle,
 } from "lucide-react";
 import type { RunStatus, UpdateRun } from "../../lib/binaryUpdateModel";
+import { useTranslation, type TranslationKey } from "../../i18n";
 
 export type { RunStatus, UpdateRun } from "../../lib/binaryUpdateModel";
 
@@ -17,10 +18,10 @@ function elapsed(run: UpdateRun): string {
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
 }
 
-const STATUS_COPY: Record<RunStatus, string> = {
-  running: "Updating",
-  done: "Complete",
-  error: "Failed",
+const STATUS_KEY: Record<RunStatus, TranslationKey> = {
+  running: "settings.binary.progress.running",
+  done: "settings.binary.progress.done",
+  error: "settings.binary.progress.error",
 };
 
 const STATUS_STYLE: Record<RunStatus, string> = {
@@ -62,6 +63,7 @@ export const UpdateProgressPanel: React.FC<{
   /** Rendered inside a BinaryUpdatePanel: no outer frame, a divider on top. */
   embedded?: boolean;
 }> = ({ run, onDismiss, className, embedded = false }) => {
+  const { t } = useTranslation();
   const logRef = useRef<HTMLDivElement>(null);
   const terminal = run.status !== "running";
   const active = run.step ?? 0;
@@ -87,7 +89,7 @@ export const UpdateProgressPanel: React.FC<{
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-sm font-medium text-zinc-100 truncate">
-              {run.version ? `v${run.version.replace(/^v/, "")}` : "Update run"}
+              {run.version ? `v${run.version.replace(/^v/, "")}` : t("settings.binary.progress.defaultTitle")}
             </span>
             <span
               className={`text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 border ${
@@ -96,7 +98,7 @@ export const UpdateProgressPanel: React.FC<{
               role="status"
               aria-live="polite"
             >
-              {STATUS_COPY[run.status]}
+              {t(STATUS_KEY[run.status])}
             </span>
             {run.status === "running" && run.fraction != null && (
               <span className="text-[11px] font-mono text-zinc-400">
@@ -106,14 +108,14 @@ export const UpdateProgressPanel: React.FC<{
             <span className="text-[11px] font-mono text-zinc-500">{elapsed(run)}</span>
           </div>
           <p className="text-[11px] text-zinc-500 mt-0.5 truncate">
-            {run.error ?? run.detail ?? run.label ?? "Waiting for the first step…"}
+            {run.error ?? run.detail ?? run.label ?? t("settings.binary.progress.waiting")}
           </p>
         </div>
         {terminal && onDismiss && (
           <button
             type="button"
             onClick={onDismiss}
-            aria-label="Dismiss update log"
+            aria-label={t("settings.binary.progress.dismissAria")}
             className="p-1 text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 transition-colors shrink-0"
           >
             <X className="w-4 h-4" />
@@ -127,7 +129,7 @@ export const UpdateProgressPanel: React.FC<{
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={percent}
-        aria-label="Update progress"
+        aria-label={t("settings.binary.progress.progressAria")}
       >
         <div
           className={`h-full transition-[width] duration-300 ease-out ${
@@ -164,10 +166,10 @@ export const UpdateProgressPanel: React.FC<{
       <div
         ref={logRef}
         className="mx-4 mb-3 max-h-44 overflow-y-auto bg-black/60 border border-zinc-800/80 px-3 py-2 font-mono text-[11px] leading-relaxed select-text"
-        aria-label="Update log"
+        aria-label={t("settings.binary.progress.logAria")}
       >
         {run.logs.length === 0 ? (
-          <p className="text-zinc-600">Waiting for the first step…</p>
+          <p className="text-zinc-600">{t("settings.binary.progress.waiting")}</p>
         ) : (
           run.logs.map((line, index) => (
             <div key={`${line.at}-${index}`} className="flex gap-2">

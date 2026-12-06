@@ -4,6 +4,7 @@
  */
 import type { ClusterSnapshot } from "../types";
 import { validateClusterName } from "./clusterSpec.ts";
+import { t } from "../i18n/core.ts";
 
 /**
  * kind names control-plane nodes `<cluster>-control-plane`, then
@@ -32,6 +33,6 @@ export function validateCloneName(name: string, existing: readonly string[]): st
   const value = name.trim();
   const formatIssue = validateClusterName(value);
   if (formatIssue) return formatIssue;
-  if (existing.includes(value)) return `A cluster named "${value}" already exists.`;
+  if (existing.includes(value)) return t("kubernetes.lib.snapshots.cloneExists", { name: value });
   return null;
 }

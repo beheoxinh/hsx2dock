@@ -18,6 +18,7 @@ import { Switch } from "../components/ui/Switch";
 import { useToast } from "../components/ui/Toast";
 import { api } from "../lib/api";
 import type { McpPromptInfo, McpResourceInfo, McpStatus, McpToolInfo } from "../types";
+import { useTranslation } from "../i18n";
 
 /** One copy-to-clipboard block: a command line or a config file body. */
 const CopyBlock: React.FC<{
@@ -26,6 +27,7 @@ const CopyBlock: React.FC<{
   language?: string;
   onCopied?: () => void;
 }> = ({ label, body, onCopied }) => {
+  const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
 
   const copy = async () => {
@@ -49,11 +51,11 @@ const CopyBlock: React.FC<{
           variant="ghost"
           size="sm"
           onClick={copy}
-          aria-label={`Copy ${label}`}
+          aria-label={t("mcp.copyAria", { label })}
           className="text-xs"
         >
           {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-          {copied ? "Copied" : "Copy"}
+          {copied ? t("common.app.copied") : t("common.app.copy")}
         </Button>
       </div>
       <pre className="p-3 text-[12px] leading-relaxed text-zinc-300 overflow-x-auto whitespace-pre-wrap break-words font-mono max-h-96">
@@ -64,18 +66,27 @@ const CopyBlock: React.FC<{
 };
 
 const AccessBadge: React.FC<{ access: string }> = ({ access }) => {
+  const { t } = useTranslation();
   const styles: Record<string, string> = {
     read: "bg-emerald-500/15 text-emerald-400 border-emerald-500/30",
     write: "bg-amber-500/15 text-amber-400 border-amber-500/30",
     destructive: "bg-rose-500/15 text-rose-400 border-rose-500/30",
   };
+  const label =
+    access === "read"
+      ? t("mcp.access.read")
+      : access === "write"
+      ? t("mcp.access.write")
+      : access === "destructive"
+      ? t("mcp.access.destructive")
+      : access;
   return (
     <span
       className={`px-1.5 py-0.5 rounded-none border text-[10px] font-semibold uppercase tracking-wide ${
         styles[access] ?? styles.write
       }`}
     >
-      {access}
+      {label}
     </span>
   );
 };
@@ -102,6 +113,7 @@ const Section: React.FC<{
 );
 
 export const McpPage: React.FC = () => {
+  const { t } = useTranslation();
   const { success: toastSuccess, error: toastError } = useToast();
   const [status, setStatus] = useState<McpStatus | null>(null);
   const [tools, setTools] = useState<McpToolInfo[]>([]);
@@ -131,7 +143,7 @@ export const McpPage: React.FC = () => {
       setResources(r);
       setPrompts(p);
     } catch (e) {
-      toastError("Could not read MCP status", String(e));
+      toastError(t("mcp.toast.statusError"), String(e));
     }
   };
 
@@ -151,13 +163,13 @@ export const McpPage: React.FC = () => {
       setStatus(s);
       setPortInput(String(s.port));
       toastSuccess(
-        next ? "MCP HTTP server enabled" : "MCP HTTP server disabled",
-        next ? s.url : "The stdio binary keeps working."
+        next ? t("mcp.toast.enabledTitle") : t("mcp.toast.disabledTitle"),
+        next ? s.url : t("mcp.toast.disabledBody")
       );
     } catch (e) {
       const msg = String(e);
       setBindError(msg);
-      toastError("Could not change the MCP server", msg);
+      toastError(t("mcp.toast.toggleError"), msg);
       try {
         const s = await api.mcpStatus();
         setStatus(s);
@@ -174,7 +186,7 @@ export const McpPage: React.FC = () => {
     const trimmed = portInput.trim();
     const parsed = Number(trimmed);
     if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
-      toastError("Invalid port", "Enter a TCP port between 1 and 65535.");
+      toastError(t("mcp.toast.invalidPortTitle"), t("mcp.toast.invalidPortBody"));
       return;
     }
     try {
@@ -184,13 +196,13 @@ export const McpPage: React.FC = () => {
       setStatus(s);
       setPortInput(String(s.port));
       toastSuccess(
-        "MCP port updated",
-        s.running ? `Listening on ${s.url}` : `Saved port ${s.port} (HTTP server stopped).`
+        t("mcp.toast.portUpdatedTitle"),
+        s.running ? t("mcp.toast.portListening", { url: s.url }) : t("mcp.toast.portSavedStopped", { port: s.port })
       );
     } catch (e) {
       const msg = String(e);
       setBindError(msg);
-      toastError("Could not bind MCP HTTP port", msg);
+      toastError(t("mcp.toast.portBindError"), msg);
       try {
         const s = await api.mcpStatus();
         setStatus(s);
@@ -209,13 +221,13 @@ export const McpPage: React.FC = () => {
       const s = await api.mcpSetReadOnly(next);
       setStatus(s);
       toastSuccess(
-        next ? "MCP is read-only" : "MCP can change things again",
+        next ? t("mcp.toast.readOnlyOnTitle") : t("mcp.toast.readOnlyOffTitle"),
         next
-          ? "Agents can list and inspect, nothing else."
-          : "Destructive tools still need the agent to pass confirm: true."
+          ? t("mcp.toast.readOnlyOnBody")
+          : t("mcp.toast.readOnlyOffBody")
       );
     } catch (e) {
-      toastError("Could not change read-only mode", String(e));
+      toastError(t("mcp.toast.readOnlyError"), String(e));
     } finally {
       setBusy(false);
     }
@@ -227,9 +239,9 @@ export const McpPage: React.FC = () => {
       const s = await api.mcpRotateToken();
       setStatus(s);
       setToken(null);
-      toastSuccess("Token rotated", "Update every agent that used the old token.");
+      toastSuccess(t("mcp.toast.rotateTitle"), t("mcp.toast.rotateBody"));
     } catch (e) {
-      toastError("Could not rotate the token", String(e));
+      toastError(t("mcp.toast.rotateError"), String(e));
     } finally {
       setBusy(false);
     }
@@ -239,7 +251,7 @@ export const McpPage: React.FC = () => {
     try {
       setToken(await api.mcpToken());
     } catch (e) {
-      toastError("Could not read the token", String(e));
+      toastError(t("mcp.toast.tokenReadError"), String(e));
     }
   };
 
@@ -274,7 +286,7 @@ export const McpPage: React.FC = () => {
   const effectivePort = status?.port ?? 45123;
   const httpUrl = status?.url || `http://127.0.0.1:${effectivePort}/mcp`;
 
-  const claudeCodeSnippet = `# Claude Code — register the app's MCP server (stdio)
+  const claudeCodeSnippet = `${t("mcp.setup.claudeCodeComment")}
 claude mcp add hsx2dock -- ${quotedStdioPath}`;
 
   const desktopSnippet = JSON.stringify(
@@ -344,13 +356,16 @@ user's request matches one of those jobs.`;
       <div className="p-8 space-y-6 max-w-7xl mx-auto">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-2xl font-bold tracking-tight text-white">MCP Server</h2>
+          <h2 className="text-2xl font-bold tracking-tight text-white">{t("mcp.title")}</h2>
           <p className="text-sm text-zinc-400 mt-1">
-            Expose Hsx2Dock to AI agents — {status?.toolCount ?? 0} tools,{" "}
-            {status?.resourceCount ?? 0} resources, {status?.promptCount ?? 0} prompts.
+            {t("mcp.subtitle", {
+              tools: status?.toolCount ?? 0,
+              resources: status?.resourceCount ?? 0,
+              prompts: status?.promptCount ?? 0,
+            })}
           </p>
         </div>
-        <Button variant="ghost" size="icon" onClick={load} title="Reload" aria-label="Reload MCP status">
+        <Button variant="ghost" size="icon" onClick={load} title={t("mcp.reloadTitle")} aria-label={t("mcp.reloadAria")}>
           <RefreshCw className="w-4 h-4" />
         </Button>
       </div>
@@ -358,30 +373,29 @@ user's request matches one of those jobs.`;
       {/* ---------- Live status ---------- */}
       <Section
         icon={Plug}
-        title="Transports"
-        subtitle="stdio needs no setup and no network. HTTP is opt-in and stays on loopback."
+        title={t("mcp.transports.title")}
+        subtitle={t("mcp.transports.subtitle")}
       >
         <div className="grid gap-4 md:grid-cols-2">
           <div className="rounded-none border border-zinc-800/80 bg-zinc-950/50 p-4 space-y-3">
             <div className="flex items-center gap-2">
               <Terminal className="w-4 h-4 text-emerald-400" />
-              <span className="font-medium text-white text-sm">stdio binary</span>
+              <span className="font-medium text-white text-sm">{t("mcp.transports.stdioTitle")}</span>
               <span className="px-1.5 py-0.5 rounded-none border border-emerald-500/30 bg-emerald-500/15 text-emerald-400 text-[10px] font-semibold uppercase">
-                recommended
+                {t("mcp.transports.recommended")}
               </span>
             </div>
             <p className="text-xs text-zinc-400">
-              Launched by the agent itself; no port, no token, no listener. The process
-              that owns the pipe is the only thing that can call a tool.
+              {t("mcp.transports.stdioDesc")}
             </p>
-            <CopyBlock label="Binary" body={`$ ${quotedStdioPath}`} />
+            <CopyBlock label={t("mcp.transports.binaryLabel")} body={`$ ${quotedStdioPath}`} />
           </div>
 
           <div className="rounded-none border border-zinc-800/80 bg-zinc-950/50 p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Globe className="w-4 h-4 text-blue-400" />
-                <span className="font-medium text-white text-sm">Loopback HTTP</span>
+                <span className="font-medium text-white text-sm">{t("mcp.transports.httpTitle")}</span>
                 <span
                   className={`px-1.5 py-0.5 rounded-none border text-[10px] font-semibold uppercase ${
                     status?.running
@@ -389,24 +403,24 @@ user's request matches one of those jobs.`;
                       : "border-zinc-700 bg-zinc-800/60 text-zinc-400"
                   }`}
                 >
-                  {status?.running ? "running" : "stopped"}
+                  {status?.running ? t("mcp.transports.statusRunning") : t("mcp.transports.statusStopped")}
                 </span>
               </div>
               <Switch
                 checked={!!status?.enabled}
                 disabled={busy}
                 onChange={toggleEnabled}
-                label="Enable the MCP HTTP server"
+                label={t("mcp.transports.enableHttpLabel")}
               />
             </div>
             <p className="text-xs text-zinc-400">
-              Binds <span className="font-mono text-zinc-300">127.0.0.1:{status?.port ?? 45123}</span>{" "}
-              only, and every request must carry the bearer token. Use it for agents that
-              cannot spawn a child process.
+              {t("mcp.transports.httpDescBefore")}{" "}
+              <span className="font-mono text-zinc-300">127.0.0.1:{status?.port ?? 45123}</span>{" "}
+              {t("mcp.transports.httpDescAfter")}
             </p>
             <div className="flex flex-wrap items-center gap-2">
               <label className="text-xs text-zinc-400" htmlFor="mcp-port-input">
-                Port
+                {t("mcp.transports.portLabel")}
               </label>
               <input
                 id="mcp-port-input"
@@ -416,7 +430,7 @@ user's request matches one of those jobs.`;
                 value={portInput}
                 onChange={(e) => setPortInput(e.target.value)}
                 disabled={busy}
-                aria-label="MCP HTTP port"
+                aria-label={t("mcp.transports.portAria")}
                 className="w-28 rounded-none border border-zinc-800 bg-zinc-950/70 px-2.5 py-1.5 text-xs font-mono text-zinc-200 focus:outline-none focus:border-blue-500/50"
               />
               <Button
@@ -425,33 +439,32 @@ user's request matches one of those jobs.`;
                 onClick={savePort}
                 disabled={busy || portInput.trim() === String(status?.port ?? 45123)}
               >
-                Save port
+                {t("mcp.transports.savePort")}
               </Button>
             </div>
             {(bindError || (status?.enabled && !status?.running)) && (
               <div className="rounded-none border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
                 {bindError
-                  ? `HTTP listener bind failed: ${bindError}`
-                  : `HTTP server is enabled on 127.0.0.1:${status?.port ?? 45123} but is not listening (port may be in use). Choose another port and save.`}
+                  ? t("mcp.transports.bindError", { error: bindError })
+                  : t("mcp.transports.notListeningError", { port: status?.port ?? 45123 })}
               </div>
             )}
-            {status?.running && <CopyBlock label="Endpoint" body={status.url} />}
+            {status?.running && <CopyBlock label={t("mcp.transports.endpointLabel")} body={status.url} />}
           </div>
 
           <div className="rounded-none border border-zinc-800/80 bg-zinc-950/50 p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-medium text-white text-sm">Read-only mode</span>
+              <span className="font-medium text-white text-sm">{t("mcp.transports.readOnlyTitle")}</span>
               <Switch
                 checked={!!status?.readOnly}
                 disabled={busy}
                 onChange={toggleReadOnly}
-                label="Allow agents to read only"
+                label={t("mcp.transports.readOnlyLabel")}
               />
             </div>
             <p className="text-xs text-zinc-400">
-              Applies to both transports. Agents can list and inspect but cannot start, stop,
-              create or remove anything. With it off, destructive tools still refuse unless the
-              agent passes <span className="font-mono text-zinc-300">confirm: true</span>.
+              {t("mcp.transports.readOnlyDescBefore")}{" "}
+              <span className="font-mono text-zinc-300">confirm: true</span>.
             </p>
           </div>
         </div>
@@ -460,28 +473,28 @@ user's request matches one of those jobs.`;
       {/* ---------- Token ---------- */}
       <Section
         icon={KeyRound}
-        title="Access token"
-        subtitle="Required by the HTTP transport. Generated locally, never leaves this machine."
+        title={t("mcp.token.title")}
+        subtitle={t("mcp.token.subtitle")}
       >
         <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="secondary" size="sm" onClick={revealToken} disabled={busy}>
               <KeyRound className="w-3.5 h-3.5" />
-              {token ? "Token shown below" : "Reveal token"}
+              {token ? t("mcp.token.shown") : t("mcp.token.reveal")}
             </Button>
             <Button variant="outline" size="sm" onClick={rotate} disabled={busy}>
               <RefreshCw className="w-3.5 h-3.5" />
-              Rotate token
+              {t("mcp.token.rotate")}
             </Button>
             <span className="text-xs text-zinc-500">
-              Stored at <span className="font-mono">{status?.tokenPath || "~/.config/hsx2dock/mcp.json"}</span>{" "}
-              with owner-only permissions.
+              {t("mcp.token.storedAtBefore")}{" "}
+              <span className="font-mono">{status?.tokenPath || "~/.config/hsx2dock/mcp.json"}</span>{" "}
+              {t("mcp.token.storedAtAfter")}
             </span>
           </div>
-          {token && <CopyBlock label="Bearer token" body={token} />}
+          {token && <CopyBlock label={t("mcp.token.bearerLabel")} body={token} />}
           <p className="text-xs text-zinc-500">
-            Rotating invalidates every agent already configured against the HTTP transport.
-            Disabling the server keeps the token so re-enabling changes nothing for them.
+            {t("mcp.token.rotateNote")}
           </p>
         </div>
       </Section>
@@ -489,28 +502,28 @@ user's request matches one of those jobs.`;
       {/* ---------- Setup ---------- */}
       <Section
         icon={BookOpen}
-        title="Connect an agent"
-        subtitle="Pick the transport your agent supports and paste the snippet."
+        title={t("mcp.setup.title")}
+        subtitle={t("mcp.setup.subtitle")}
       >
         <div className="space-y-4">
           <div className="space-y-2">
-            <h4 className="text-sm font-semibold text-zinc-200">1 · stdio — Claude Code</h4>
-            <CopyBlock label="Shell command" body={claudeCodeSnippet} />
+            <h4 className="text-sm font-semibold text-zinc-200">{t("mcp.setup.step1")}</h4>
+            <CopyBlock label={t("mcp.setup.shellCommand")} body={claudeCodeSnippet} />
           </div>
           <div className="space-y-2">
             <h4 className="text-sm font-semibold text-zinc-200">
-              2 · stdio — Claude Desktop / Cursor / any JSON-configured client
+              {t("mcp.setup.step2")}
             </h4>
-            <CopyBlock label="mcpServers config" body={desktopSnippet} />
+            <CopyBlock label={t("mcp.setup.mcpServersConfig")} body={desktopSnippet} />
           </div>
           <div className="space-y-2">
             <h4 className="text-sm font-semibold text-zinc-200">
-              3 · HTTP — for agents that cannot spawn a process
+              {t("mcp.setup.step3")}
             </h4>
             <p className="text-xs text-zinc-500">
-              Enable the loopback server above first, then reveal the token and copy this.
+              {t("mcp.setup.step3Note")}
             </p>
-            <CopyBlock label="HTTP server config" body={httpSnippet} />
+            <CopyBlock label={t("mcp.setup.httpConfig")} body={httpSnippet} />
           </div>
         </div>
       </Section>
@@ -518,40 +531,40 @@ user's request matches one of those jobs.`;
       {/* ---------- Skill prompt ---------- */}
       <Section
         icon={MessageSquareText}
-        title="Agent instructions"
-        subtitle="Paste this into the agent's system prompt, custom instructions, or project rules."
+        title={t("mcp.instructions.title")}
+        subtitle={t("mcp.instructions.subtitle")}
       >
         <CopyBlock
-          label="Skill prompt"
+          label={t("mcp.instructions.skillPromptLabel")}
           body={skillPrompt}
-          onCopied={() => toastSuccess("Skill prompt copied", "Paste it into your agent's instructions.")}
+          onCopied={() => toastSuccess(t("mcp.toast.promptCopiedTitle"), t("mcp.toast.promptCopiedBody"))}
         />
         <p className="text-xs text-zinc-500">
-          The same rules ship inside the server itself: every client receives them on
-          connect, and they are readable as the{" "}
-          <span className="font-mono text-zinc-400">hsx2dock://guide</span> resource.
+          {t("mcp.instructions.noteBefore")}{" "}
+          <span className="font-mono text-zinc-400">hsx2dock://guide</span>
+          {t("mcp.instructions.noteAfter") !== "." ? ` ${t("mcp.instructions.noteAfter")}` : t("mcp.instructions.noteAfter")}
         </p>
       </Section>
 
       {/* ---------- Safety ---------- */}
       <Section
         icon={ShieldAlert}
-        title="What an agent can do"
-        subtitle="Every tool is annotated, and the annotations are enforced — not advisory."
+        title={t("mcp.safety.title")}
+        subtitle={t("mcp.safety.subtitle")}
       >
         <div className="grid gap-3 sm:grid-cols-3">
           {[
             {
               access: "read",
-              detail: "Lists, inspections, status reads. Safe to call freely, never mutate.",
+              detail: t("mcp.safety.read"),
             },
             {
               access: "write",
-              detail: "Starts, creates, pulls, tags. Reversible, but not free.",
+              detail: t("mcp.safety.write"),
             },
             {
               access: "destructive",
-              detail: "Removals, prunes, cluster deletes, engine repair. Cannot be undone.",
+              detail: t("mcp.safety.destructive"),
             },
           ].map((r) => (
             <div
@@ -564,30 +577,25 @@ user's request matches one of those jobs.`;
           ))}
         </div>
         <p className="text-xs text-zinc-500">
-          Engine lifecycle and self-repair tools are refused outright while a remote
-          endpoint is active — they would otherwise touch the bundled engine's own files
-          through someone else's daemon.
+          {t("mcp.safety.remoteNote")}
         </p>
         <p className="text-xs text-zinc-500">
-          stdio is the safer transport: the agent owns the process, so only it can call a
-          tool. The loopback HTTP listener is what makes the same surface reachable by any
-          process on this machine that holds the token — leave it off unless an agent
-          cannot spawn a child process.
+          {t("mcp.safety.stdioNote")}
         </p>
       </Section>
 
       {/* ---------- Tool catalogue ---------- */}
       <Section
         icon={Bot}
-        title={`Tool catalogue (${tools.length})`}
-        subtitle="Exactly what an agent sees when it lists tools."
+        title={t("mcp.catalogue.title", { count: tools.length })}
+        subtitle={t("mcp.catalogue.subtitle")}
       >
         <input
           type="text"
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
-          placeholder="Filter by name, title, or description…"
-          aria-label="Filter tools"
+          placeholder={t("mcp.catalogue.filterPlaceholder")}
+          aria-label={t("mcp.catalogue.filterAria")}
           className="w-full rounded-none border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-sm text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-blue-500/50"
         />
 
@@ -598,18 +606,18 @@ user's request matches one of those jobs.`;
                 {prefix} · {items.length}
               </h4>
               <div className="rounded-none border border-zinc-800/80 divide-y divide-zinc-800/60 overflow-hidden">
-                {items.map((t) => (
-                  <div key={t.name} className="px-3 py-2 hover:bg-zinc-900/40">
+                {items.map((tool) => (
+                  <div key={tool.name} className="px-3 py-2 hover:bg-zinc-900/40">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-[12px] text-zinc-100">{t.name}</span>
-                      <AccessBadge access={t.access} />
-                      {t.engineOnly && (
+                      <span className="font-mono text-[12px] text-zinc-100">{tool.name}</span>
+                      <AccessBadge access={tool.access} />
+                      {tool.engineOnly && (
                         <span className="px-1.5 py-0.5 rounded-none border border-fuchsia-500/30 bg-fuchsia-500/15 text-fuchsia-300 text-[10px] font-semibold uppercase">
-                          local engine only
+                          {t("mcp.catalogue.localEngineOnly")}
                         </span>
                       )}
                     </div>
-                    <p className="text-xs text-zinc-400 mt-1">{t.description}</p>
+                    <p className="text-xs text-zinc-400 mt-1">{tool.description}</p>
                   </div>
                 ))}
               </div>
@@ -619,7 +627,7 @@ user's request matches one of those jobs.`;
 
         {groups.length > 6 && (
           <Button variant="ghost" size="sm" onClick={() => setShowAllTools((v) => !v)}>
-            {showAllTools ? "Show fewer groups" : `Show all ${groups.length} groups`}
+            {showAllTools ? t("mcp.catalogue.showFewer") : t("mcp.catalogue.showAll", { count: groups.length })}
           </Button>
         )}
       </Section>
@@ -628,8 +636,8 @@ user's request matches one of those jobs.`;
       <div className="grid gap-6 lg:grid-cols-2">
         <Section
           icon={BookOpen}
-          title={`Resources (${resources.length})`}
-          subtitle="Read-only JSON and markdown an agent can pull instead of calling tools."
+          title={t("mcp.resources.title", { count: resources.length })}
+          subtitle={t("mcp.resources.subtitle")}
         >
           <div className="rounded-none border border-zinc-800/80 divide-y divide-zinc-800/60 overflow-hidden">
             {resources.map((r) => (
@@ -643,8 +651,8 @@ user's request matches one of those jobs.`;
 
         <Section
           icon={MessageSquareText}
-          title={`Prompts (${prompts.length})`}
-          subtitle="Ready-made briefs for the jobs this app exists to do."
+          title={t("mcp.prompts.title", { count: prompts.length })}
+          subtitle={t("mcp.prompts.subtitle")}
         >
           <div className="rounded-none border border-zinc-800/80 divide-y divide-zinc-800/60 overflow-hidden">
             {prompts.map((p) => (
@@ -670,8 +678,10 @@ user's request matches one of those jobs.`;
       </div>
 
         <p className="text-xs text-zinc-600 pb-4">
-          {status ? `${status.serverName} v${status.serverVersion}` : "hsx2dock"} ·{" "}
-          {tools.length} tools · protocol: Model Context Protocol (stdio + streamable HTTP)
+          {t("mcp.footer.summary", {
+            server: status ? `${status.serverName} v${status.serverVersion}` : "hsx2dock",
+            count: tools.length,
+          })}
         </p>
       </div>
     </div>

@@ -5,6 +5,7 @@
  * No DOM, no IPC. Run tests with:
  *   node --test src/lib/portForward.test.ts
  */
+import { t } from "../i18n/core.ts";
 
 /** Ports below the ephemeral range are always reachable on this host. */
 export const MAX_LOCAL_PORT = 32767;
@@ -22,15 +23,15 @@ export function parseLocalPort(input: string): PortParse {
   const text = input.trim();
   if (text === "") return { ok: true, port: 0 };
   if (!/^\d+$/.test(text)) {
-    return { ok: false, error: "Local port must be a whole number, or empty for auto." };
+    return { ok: false, error: t("kubernetes.lib.portForward.localNotInt") };
   }
   const port = Number(text);
   if (port === 0) return { ok: true, port: 0 };
   if (port > 65535) {
-    return { ok: false, error: "Local port must be between 1 and 65535." };
+    return { ok: false, error: t("kubernetes.lib.portForward.localRange") };
   }
   if (port >= EPHEMERAL_PORT_MIN && port <= EPHEMERAL_PORT_MAX) {
-    return { ok: false, error: "Ports 32768–60999 are in the ephemeral range and not reachable on this host." };
+    return { ok: false, error: t("kubernetes.lib.portForward.localEphemeral") };
   }
   return { ok: true, port };
 }
@@ -38,13 +39,13 @@ export function parseLocalPort(input: string): PortParse {
 /** Parses the remote (container or service) port. Must be 1..65535. */
 export function parseRemotePort(input: string): PortParse {
   const text = input.trim();
-  if (text === "") return { ok: false, error: "Remote port is required." };
+  if (text === "") return { ok: false, error: t("kubernetes.lib.portForward.remoteRequired") };
   if (!/^\d+$/.test(text)) {
-    return { ok: false, error: "Remote port must be a whole number." };
+    return { ok: false, error: t("kubernetes.lib.portForward.remoteNotInt") };
   }
   const port = Number(text);
   if (port < 1 || port > 65535) {
-    return { ok: false, error: "Remote port must be between 1 and 65535." };
+    return { ok: false, error: t("kubernetes.lib.portForward.remoteRange") };
   }
   return { ok: true, port };
 }

@@ -18,24 +18,20 @@ import {
 import type { BuildLogLine, BuildRun, BuildStepState } from "../../types";
 import {
   PostActionRow,
-  RUN_STATUS_LABEL,
   RunMetaChips,
   RunStatusBadge,
   StepStatusBadge,
   TagBadge,
   runLoadedImage,
+  runStatusLabel,
   shortImageId,
 } from "./builderUi";
 import { PostBuildActions } from "./PostBuildActions";
 import { useVisibleInterval } from "../../lib/useVisibleInterval";
+import { useTranslation } from "../../i18n";
 
 const NO_STEPS: BuildStepState[] = [];
 const NO_LOGS: BuildLogLine[] = [];
-
-const ENGINE_LABEL: Record<BuildRun["engine"], string> = {
-  buildkit: "BuildKit",
-  classic: "Classic builder",
-};
 
 /**
  * One run in detail: summary bar, the step tree grouped by stage (failed step
@@ -43,6 +39,7 @@ const ENGINE_LABEL: Record<BuildRun["engine"], string> = {
  * The store owns the data; this view only holds the run open while mounted.
  */
 export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
+  const { t } = useTranslation();
   const data = useBuilderSelector((s) => s.data[run.id]);
   const steps = data?.steps ?? NO_STEPS;
   const logs = data?.logs ?? NO_LOGS;
@@ -88,6 +85,8 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
     return next;
   };
 
+  const engineLabel = run.engine === "buildkit" ? t("builder.run.engine.buildkit") : t("builder.run.engine.classic");
+
   return (
     <div className="space-y-3">
       {/* Summary bar */}
@@ -95,24 +94,24 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
         <div className="flex min-w-0 items-center gap-2 px-3 py-2">
           <RunStatusBadge status={run.status} />
           <div className="min-w-0">
-            <p className="text-[10px] uppercase tracking-wider text-zinc-500">Status</p>
-            <p className="text-xs text-zinc-200">{RUN_STATUS_LABEL[run.status]}</p>
+            <p className="text-[10px] uppercase tracking-wider text-zinc-500">{t("builder.run.status")}</p>
+            <p className="text-xs text-zinc-200">{runStatusLabel(run.status)}</p>
           </div>
         </div>
         <div className="min-w-0 px-3 py-2">
-          <p className="text-[10px] uppercase tracking-wider text-zinc-500">Engine · elapsed</p>
+          <p className="text-[10px] uppercase tracking-wider text-zinc-500">{t("builder.run.engineElapsed")}</p>
           <p className="font-mono text-xs text-zinc-200">
-            {ENGINE_LABEL[run.engine]} · {formatMs(elapsed)}
+            {engineLabel} · {formatMs(elapsed)}
           </p>
         </div>
         <div className="min-w-0 px-3 py-2">
-          <p className="text-[10px] uppercase tracking-wider text-zinc-500">Cached steps</p>
+          <p className="text-[10px] uppercase tracking-wider text-zinc-500">{t("builder.run.cachedSteps")}</p>
           <p className="font-mono text-xs text-zinc-200">
             {cached}/{total || "—"}
           </p>
         </div>
         <div className="min-w-0 px-3 py-2">
-          <p className="text-[10px] uppercase tracking-wider text-zinc-500">Image</p>
+          <p className="text-[10px] uppercase tracking-wider text-zinc-500">{t("builder.run.image")}</p>
           <p className="truncate font-mono text-xs text-zinc-200" title={run.image_id ?? undefined}>
             {shortImageId(run.image_id)}
             {run.image_size != null ? ` · ${formatBytes(run.image_size)}` : ""}
@@ -124,8 +123,8 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
 
       {run.tags.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
-          {run.tags.map((t) => (
-            <TagBadge key={t} tag={t} />
+          {run.tags.map((tag) => (
+            <TagBadge key={tag} tag={tag} />
           ))}
         </div>
       )}
@@ -148,7 +147,7 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
 
       {/* View switch */}
       <div className="flex items-center justify-between">
-        <div className="flex border border-zinc-700" role="group" aria-label="Log view">
+        <div className="flex border border-zinc-700" role="group" aria-label={t("builder.run.logViewAria")}>
           <button
             type="button"
             aria-pressed={!showRaw}
@@ -159,7 +158,7 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
               !showRaw ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
             )}
           >
-            <ListTree className="h-3.5 w-3.5" /> Steps
+            <ListTree className="h-3.5 w-3.5" /> {t("builder.run.steps")}
           </button>
           <button
             type="button"
@@ -170,11 +169,12 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
               showRaw ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
             )}
           >
-            <ScrollText className="h-3.5 w-3.5" /> Raw log
+            <ScrollText className="h-3.5 w-3.5" /> {t("builder.run.rawLog")}
           </button>
         </div>
         <span className="text-[11px] text-zinc-500">
-          {logs.length.toLocaleString()} log lines{run.engine === "classic" ? " · classic builder has no step tree" : ""}
+          {t("builder.run.logLines", { count: logs.length.toLocaleString() })}
+          {run.engine === "classic" ? t("builder.run.classicNoStepTree") : ""}
         </span>
       </div>
 
@@ -182,7 +182,7 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
         <div className="h-[360px] overflow-hidden border border-zinc-800 bg-zinc-950 p-2">
           {logs.length === 0 && steps.length === 0 ? (
             <p className="text-xs text-zinc-500">
-              {run.status === "queued" ? "Waiting for a free build slot…" : "No output yet."}
+              {run.status === "queued" ? t("builder.run.waitingSlot") : t("builder.run.noOutput")}
             </p>
           ) : (
             <TerminalViewer logs={rawText} />
@@ -203,7 +203,7 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
                   {isCollapsed ? <ChevronRight className="h-3.5 w-3.5 text-zinc-500" /> : <ChevronDown className="h-3.5 w-3.5 text-zinc-500" />}
                   <StepStatusBadge status={g.status} />
                   <span className="font-mono text-xs text-zinc-200">{g.label}</span>
-                  <span className="ml-auto text-[11px] text-zinc-500">{g.steps.length} steps</span>
+                  <span className="ml-auto text-[11px] text-zinc-500">{t("builder.run.groupSteps", { count: g.steps.length })}</span>
                 </button>
                 {!isCollapsed &&
                   g.steps.map((s) => {
@@ -231,14 +231,14 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
                             </span>
                           )}
                           <span className="w-16 shrink-0 text-right font-mono text-[11px] text-zinc-500">
-                            {s.status === "cached" ? "CACHED" : formatMs(dur)}
+                            {s.status === "cached" ? t("builder.run.stepCached") : formatMs(dur)}
                           </span>
                         </button>
                         {isOpen && (
                           <div className="bg-zinc-950 px-3 py-2 pl-8">
                             {s.error && <p className="mb-1 font-mono text-[11px] text-rose-300">{s.error}</p>}
                             {stepLogs.length === 0 ? (
-                              <p className="text-[11px] text-zinc-600">{s.status === "cached" ? "Served from cache." : "No output for this step."}</p>
+                              <p className="text-[11px] text-zinc-600">{s.status === "cached" ? t("builder.run.servedFromCache") : t("builder.run.noStepOutput")}</p>
                             ) : (
                               <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-4 text-zinc-300">
                                 {stepLogs.map((l) => l.text).join("\n")}
@@ -252,7 +252,7 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
               </div>
             );
           })}
-          {groups.length === 0 && <p className="text-xs text-zinc-500">Waiting for the first step…</p>}
+          {groups.length === 0 && <p className="text-xs text-zinc-500">{t("builder.run.waitingFirstStep")}</p>}
         </div>
       )}
     </div>

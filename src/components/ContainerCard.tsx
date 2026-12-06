@@ -28,6 +28,7 @@ import { formatBytes, sortNames, truncateId } from "../lib/utils";
 import { portChipsDetailed, type DetailedPortChip } from "../lib/portExposure";
 import { useContainerOp, type PendingOp } from "../lib/containerOps";
 import { useContainerStats } from "../lib/containerStore";
+import { useTranslation, type TranslationKey } from "../i18n";
 import type { ContainerItem, ContainerStats } from "../types";
 
 export type ContainerAction =
@@ -69,6 +70,7 @@ const PortChipBadge: React.FC<{ chip: DetailedPortChip; containerName: string }>
   containerName,
 }) => {
   const toast = useToast();
+  const { t } = useTranslation();
   const base =
     "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[11px] leading-none";
   const tone = chip.public || chip.ephemeral
@@ -78,14 +80,14 @@ const PortChipBadge: React.FC<{ chip: DetailedPortChip; containerName: string }>
       : "border-zinc-700/60 bg-zinc-800/60 text-zinc-200";
   const scopeNote =
     chip.hostPort === null
-      ? "exposed, not published"
+      ? t("containers.card.port.exposedNotPublished")
       : chip.scope === "wildcard"
-        ? "published on every interface, reachable from your network"
+        ? t("containers.card.port.wildcard")
         : chip.scope === "specific"
-          ? `bound to ${chip.hostIp} (LAN interface)`
-          : "loopback only (localhost)";
+          ? t("containers.card.port.specific", { ip: chip.hostIp ?? "" })
+          : t("containers.card.port.loopback");
   const ephemeralNote = chip.ephemeral
-    ? "; ephemeral port (32768-60999) — may not forward on rootless pasta"
+    ? t("containers.card.port.ephemeralNote")
     : "";
   const title = `${chip.label}/${chip.protocol} — ${scopeNote}${ephemeralNote}`;
 
@@ -113,7 +115,7 @@ const PortChipBadge: React.FC<{ chip: DetailedPortChip; containerName: string }>
       )}
       {chip.ephemeral && (
         <span className="rounded bg-amber-500/20 px-1 py-0.5 text-[9px] uppercase tracking-wider text-amber-300">
-          ephemeral
+          {t("containers.card.port.ephemeralBadge")}
         </span>
       )}
       {chip.url && <ExternalLink className="w-2.5 h-2.5 opacity-60" />}
@@ -134,10 +136,10 @@ const PortChipBadge: React.FC<{ chip: DetailedPortChip; containerName: string }>
       openExternalUrl(chip.url).catch((err) => {
         // A failed open used to be invisible; say what happened and hand the
         // user the URL so the click is never a dead end.
-        toast.error("Could not open the browser", `${chip.url} — ${err}`);
+        toast.error(t("containers.card.openBrowserError"), `${chip.url} — ${err}`);
       });
     },
-    [chip.url, toast]
+    [chip.url, toast, t]
   );
 
   if (!chip.url) {
@@ -153,8 +155,11 @@ const PortChipBadge: React.FC<{ chip: DetailedPortChip; containerName: string }>
       href={chip.url}
       target="_blank"
       rel="noreferrer"
-      title={`${title} — click to open in the browser`}
-      aria-label={`Open ${containerName} port ${chip.hostPort} in the browser`}
+      title={t("containers.card.port.openTitle", { title })}
+      aria-label={t("containers.card.port.openAria", {
+        name: containerName,
+        port: String(chip.hostPort ?? ""),
+      })}
       onClick={openInBrowser}
       className={`${base} ${tone} hover:border-blue-500/60 hover:text-white transition-colors`}
     >
@@ -163,14 +168,33 @@ const PortChipBadge: React.FC<{ chip: DetailedPortChip; containerName: string }>
   );
 };
 
-const PENDING_LABEL: Record<string, [string, string]> = {
-  start: ["Starting…", "Waiting to start"],
-  stop: ["Stopping…", "Waiting to stop"],
-  restart: ["Restarting…", "Waiting to restart"],
-  pause: ["Pausing…", "Waiting to pause"],
-  unpause: ["Resuming…", "Waiting to resume"],
-  remove: ["Removing…", "Waiting to remove"],
+const PENDING_KEYS: Record<string, [TranslationKey, TranslationKey]> = {
+  start: ["containers.card.pending.starting", "containers.card.pending.waitingStart"],
+  stop: ["containers.card.pending.stopping", "containers.card.pending.waitingStop"],
+  restart: ["containers.card.pending.restarting", "containers.card.pending.waitingRestart"],
+  pause: ["containers.card.pending.pausing", "containers.card.pending.waitingPause"],
+  unpause: ["containers.card.pending.resuming", "containers.card.pending.waitingResume"],
+  remove: ["containers.card.pending.removing", "containers.card.pending.waitingRemove"],
 };
+
+function translateOpVerb(op: string, t: (k: TranslationKey) => string): string {
+  switch (op) {
+    case "start":
+      return t("containers.ops.verb.start");
+    case "stop":
+      return t("containers.ops.verb.stop");
+    case "restart":
+      return t("containers.ops.verb.restart");
+    case "pause":
+      return t("containers.ops.verb.pause");
+    case "unpause":
+      return t("containers.ops.verb.unpause");
+    case "remove":
+      return t("containers.ops.verb.remove");
+    default:
+      return op;
+  }
+}
 
 /**
  * Replaces the lifecycle buttons while an action is in flight: a spinning
@@ -181,9 +205,13 @@ const PendingIndicator: React.FC<{ pending: PendingOp; name: string }> = ({
   pending,
   name,
 }) => {
-  const [active, waiting] = PENDING_LABEL[pending.op] ?? ["Working…", "Waiting"];
+  const { t } = useTranslation();
+  const [activeKey, waitingKey] = PENDING_KEYS[pending.op] ?? [
+    "containers.card.pending.working",
+    "containers.card.pending.waiting",
+  ];
   const queued = pending.phase === "queued";
-  const label = queued ? waiting : active;
+  const label = t(queued ? waitingKey : activeKey);
   return (
     <span
       role="status"
@@ -228,6 +256,7 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
   const isRunning = c.state === "running";
   const name = c.name.replace(/^\//, "");
   const toast = useToast();
+  const { t, translateStatus } = useTranslation();
   // Subscribed per card, so a group pass or 2s stats tick only re-renders the
   // specific cards it touches.
   const pending = useContainerOp(c.id);
@@ -253,10 +282,10 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
       if (!isRunning) return;
       const url = `https://${domain}${path || ""}`;
       openExternalUrl(url).catch((err) => {
-        toast.error("Could not open browser", `${url} — ${err}`);
+        toast.error(t("containers.card.openBrowserError"), `${url} — ${err}`);
       });
     },
-    [isRunning, toast]
+    [isRunning, toast, t]
   );
 
   // One chip per published port: the host→container mapping is readable at a
@@ -291,7 +320,14 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
             {/* Status indicator dot positioned directly in front of the container name */}
             <span
               className="relative flex h-2.5 w-2.5 shrink-0"
-              title={pending ? `Status: ${c.state} (${pending.op} pending)` : `Status: ${c.state}`}
+              title={
+                pending
+                  ? t("containers.card.statusPending", {
+                      state: translateStatus(c.state),
+                      op: translateOpVerb(pending.op, t),
+                    })
+                  : t("containers.card.status", { state: translateStatus(c.state) })
+              }
             >
               {pending && (
                 <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-blue-400 opacity-60" />
@@ -341,19 +377,19 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
         <div className="flex items-center gap-2 flex-wrap">
           <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-950/60 border border-zinc-800/80 font-mono text-[11px] text-zinc-300">
             <Cpu className="w-3 h-3 text-blue-400 shrink-0" />
-            <span className="text-zinc-500 text-[10px] font-sans uppercase font-medium mr-0.5">CPU</span>
+            <span className="text-zinc-500 text-[10px] font-sans uppercase font-medium mr-0.5">{t("containers.card.cpu")}</span>
             <span>{isRunning && stats ? `${stats.cpu_percent.toFixed(1)}%` : "—"}</span>
           </div>
 
           <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-950/60 border border-zinc-800/80 font-mono text-[11px] text-zinc-300">
             <Activity className="w-3 h-3 text-emerald-400 shrink-0" />
-            <span className="text-zinc-500 text-[10px] font-sans uppercase font-medium mr-0.5">MEM</span>
+            <span className="text-zinc-500 text-[10px] font-sans uppercase font-medium mr-0.5">{t("containers.card.mem")}</span>
             <span>{isRunning && stats ? formatBytes(stats.mem_usage) : "—"}</span>
           </div>
 
           <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-950/60 border border-zinc-800/80 font-mono text-[11px] text-zinc-300">
             <HardDrive className="w-3 h-3 text-amber-400 shrink-0" />
-            <span className="text-zinc-500 text-[10px] font-sans uppercase font-medium mr-0.5">DISK</span>
+            <span className="text-zinc-500 text-[10px] font-sans uppercase font-medium mr-0.5">{t("containers.card.disk")}</span>
             <span>{sizeBytes === undefined ? "—" : formatBytes(sizeBytes)}</span>
           </div>
         </div>
@@ -371,10 +407,10 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
                   onRepairNetwork?.();
                 }}
                 className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 transition-colors font-mono text-[10px] font-medium cursor-pointer shadow-sm shadow-amber-950/30"
-                title={`Network "${net}" is broken (ID missing from Docker). Click to fix.`}
+                title={t("containers.card.brokenNetworkTitle", { net })}
               >
                 <AlertTriangle className="w-2.5 h-2.5 text-amber-400 shrink-0" />
-                <span className="font-semibold">Fix Network ({net})</span>
+                <span className="font-semibold">{t("containers.card.fixNetwork", { net })}</span>
                 <Wrench className="w-2.5 h-2.5 text-amber-300 shrink-0 opacity-80" />
               </button>
             ))
@@ -383,7 +419,7 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
               <span
                 key={net}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-500/10 border border-indigo-500/25 text-indigo-300 font-mono text-[10px] font-medium"
-                title={`Connected to network: ${net}`}
+                title={t("containers.card.connectedNetwork", { net })}
               >
                 <Network className="w-2.5 h-2.5 text-indigo-400" />
                 <span>{net}</span>
@@ -392,7 +428,7 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
           ) : (
             <span
               className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-900 border border-zinc-800 text-zinc-400 font-mono text-[10px]"
-              title="Default bridge network"
+              title={t("containers.card.defaultBridge")}
             >
               <Network className="w-2.5 h-2.5 text-zinc-500" />
               <span>bridge</span>
@@ -401,7 +437,7 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
 
           {/* Published port tags */}
           {chips.length === 0 ? (
-            <span className="text-[11px] text-zinc-600 font-mono italic">No published ports</span>
+            <span className="text-[11px] text-zinc-600 font-mono italic">{t("containers.card.noPublishedPorts")}</span>
           ) : (
             chips.map((chip, i) => (
               <div key={`${chip.hostPort}-${chip.containerPort}-${chip.protocol}-${i}`} className="inline-flex items-center gap-1">
@@ -418,12 +454,13 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
         {activeRoutes.length > 0 && (
           <div className="flex items-center gap-1.5 flex-wrap min-w-0">
             {activeRoutes.map((r: { domain: string; path?: string | null }, i: number) => {
+              const routeUrl = `https://${r.domain}${r.path || ""}`;
               if (!isRunning) {
                 return (
                   <span
                     key={`${r.domain}-${i}`}
                     className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-zinc-900/80 border border-zinc-800 text-zinc-500 font-mono text-[10px] font-medium cursor-not-allowed select-none opacity-60"
-                    title={`Gateway Route: https://${r.domain}${r.path || ""} (Container stopped — cannot connect)`}
+                    title={t("containers.card.gatewayStoppedTitle", { url: routeUrl })}
                   >
                     <Globe className="w-2.5 h-2.5 text-zinc-600 shrink-0" />
                     <span>{r.domain}{r.path || ""}</span>
@@ -434,12 +471,12 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
               return (
                 <a
                   key={`${r.domain}-${i}`}
-                  href={`https://${r.domain}${r.path || ""}`}
+                  href={routeUrl}
                   target="_blank"
                   rel="noreferrer"
                   onClick={handleOpenRoute(r.domain, r.path)}
                   className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-violet-500/15 border border-violet-500/30 text-violet-300 font-mono text-[10px] font-medium hover:bg-violet-500/25 hover:border-violet-400/50 hover:text-white transition cursor-pointer shadow-sm shadow-violet-950/30"
-                  title={`Gateway Route: https://${r.domain}${r.path || ""} — click to open in browser`}
+                  title={t("containers.card.gatewayOpenTitle", { url: routeUrl })}
                 >
                   <Globe className="w-2.5 h-2.5 text-violet-400 shrink-0" />
                   <span>{r.domain}{r.path || ""}</span>
@@ -465,8 +502,8 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
               variant="ghost"
               size="icon"
               onClick={() => onOpenDetails("terminal")}
-              title="Open container shell"
-              aria-label={`Open a shell in ${name}`}
+              title={t("containers.card.action.shellTitle")}
+              aria-label={t("containers.card.action.shellAria", { name })}
               disabled={busy}
               className="text-emerald-400 hover:text-emerald-300 hover:bg-emerald-500/10"
             >
@@ -477,8 +514,8 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
               size="icon"
               onClick={() => onAction("pause")}
               disabled={busy}
-              title="Pause container"
-              aria-label={`Pause ${name}`}
+              title={t("containers.card.action.pauseTitle")}
+              aria-label={t("containers.card.action.pauseAria", { name })}
               className="text-amber-400 hover:text-amber-300 hover:bg-amber-500/10"
             >
               <Pause className="w-4 h-4" />
@@ -488,8 +525,8 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
               size="icon"
               onClick={() => onAction("stop")}
               disabled={busy}
-              title="Stop container"
-              aria-label={`Stop ${name}`}
+              title={t("containers.card.action.stopTitle")}
+              aria-label={t("containers.card.action.stopAria", { name })}
               className="text-rose-400 hover:text-rose-300 hover:bg-rose-500/10"
             >
               <Square className="w-4 h-4 fill-current" />
@@ -502,8 +539,8 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
               size="icon"
               onClick={() => onAction("start")}
               disabled={busy}
-              title="Start container"
-              aria-label={`Start ${name}`}
+              title={t("containers.card.action.startTitle")}
+              aria-label={t("containers.card.action.startAria", { name })}
               className="text-emerald-400 hover:text-emerald-300 hover:bg-emerald-500/10"
             >
               <Play className="w-4 h-4 fill-current" />
@@ -513,8 +550,8 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
               size="icon"
               onClick={() => onOpenDetails("terminal", true)}
               disabled={busy}
-              title="Debug — start the container and attach a shell"
-              aria-label={`Debug ${name}`}
+              title={t("containers.card.action.debugTitle")}
+              aria-label={t("containers.card.action.debugAria", { name })}
               className="text-amber-400 hover:text-amber-300 hover:bg-amber-500/10"
             >
               <Bug className="w-4 h-4" />
@@ -527,8 +564,8 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
           size="icon"
           onClick={() => onAction("restart")}
           disabled={busy}
-          title="Restart container"
-          aria-label={`Restart ${name}`}
+          title={t("containers.card.action.restartTitle")}
+          aria-label={t("containers.card.action.restartAria", { name })}
           className="text-blue-400 hover:text-blue-300 hover:bg-blue-500/10"
         >
           <RotateCw className="w-4 h-4" />
@@ -538,8 +575,8 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
           variant="ghost"
           size="icon"
           onClick={() => onOpenDetails("logs")}
-          title="View logs"
-          aria-label={`View logs for ${name}`}
+          title={t("containers.card.action.logsTitle")}
+          aria-label={t("containers.card.action.logsAria", { name })}
           className="text-zinc-400 hover:text-white"
         >
           <FileText className="w-4 h-4" />
@@ -550,8 +587,8 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
             variant="ghost"
             size="icon"
             onClick={onEditContainer}
-            title="Edit & Recreate (ports, env, mounts...)"
-            aria-label={`Edit and recreate ${name}`}
+            title={t("containers.card.action.editTitle")}
+            aria-label={t("containers.card.action.editAria", { name })}
             className="text-amber-400 hover:text-amber-300 hover:bg-amber-500/10"
           >
             <Settings2 className="w-4 h-4" />
@@ -563,8 +600,8 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
           size="icon"
           onClick={() => onAction("remove")}
           disabled={busy}
-          title="Delete container"
-          aria-label={`Delete ${name}`}
+          title={t("containers.card.action.deleteTitle")}
+          aria-label={t("containers.card.action.deleteAria", { name })}
           className="text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10"
         >
           <Trash2 className="w-4 h-4" />

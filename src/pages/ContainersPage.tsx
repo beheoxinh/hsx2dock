@@ -25,6 +25,7 @@ import {
 import { api } from "../lib/api";
 import { isContainerBusy, trackContainerOp } from "../lib/containerOps";
 import { useStableCallback } from "../hooks/useStableCallback";
+import { useTranslation } from "../i18n";
 import {
   primeContainerStore,
   refreshContainers,
@@ -131,6 +132,7 @@ export const ContainersPage: React.FC<ContainersPageProps> = ({
   const [search, setSearch] = useState("");
   const toast = useToast();
   const modal = useModal();
+  const { t } = useTranslation();
   // Groups live in the shared store so the flat list can hide containers
   // already placed in one; the group bar edits and persists the same array.
 
@@ -159,8 +161,8 @@ export const ContainersPage: React.FC<ContainersPageProps> = ({
     try {
       if (action === "remove") {
         const confirmed = await modal.showConfirm(
-          `Are you sure you want to remove container '${cName}'?\n\nThis action cannot be undone.`,
-          "Remove Container",
+          t("containers.page.removeConfirmMessage", { name: cName }),
+          t("containers.page.removeConfirmTitle"),
           "danger"
         );
         if (!confirmed) return;
@@ -186,10 +188,16 @@ export const ContainersPage: React.FC<ContainersPageProps> = ({
         }
       });
       if (!ran) {
-        toast.error(`Could not ${action} ${cName}`, "Another action on this container is still running.");
+        toast.error(
+          t("containers.ops.containerFailedTitle", {
+            action: t(`containers.ops.verb.${action}`),
+            target: cName,
+          }),
+          t("containers.page.anotherActionRunning")
+        );
       }
     } catch (e) {
-      toast.error("Operation failed", String(e));
+      toast.error(t("containers.page.operationFailed"), String(e));
     }
   });
 
@@ -266,9 +274,9 @@ export const ContainersPage: React.FC<ContainersPageProps> = ({
       {/* Action Bar */}
       <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold tracking-tight text-white">Containers</h2>
+          <h2 className="text-2xl font-bold tracking-tight text-white">{t("containers.page.title")}</h2>
           <p className="text-sm text-zinc-400 mt-1">
-            Manage instances, stream live performance telemetry, and launch shells
+            {t("containers.page.subtitle")}
           </p>
         </div>
 
@@ -277,7 +285,7 @@ export const ContainersPage: React.FC<ContainersPageProps> = ({
             <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
             <input
               type="text"
-              placeholder="Search containers..."
+              placeholder={t("containers.page.searchPlaceholder")}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="w-full h-9 pl-9 pr-4 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder-zinc-400 focus:outline-none focus:border-blue-500 transition-colors"
@@ -286,7 +294,7 @@ export const ContainersPage: React.FC<ContainersPageProps> = ({
 
           <Button variant="primary" size="sm" onClick={onOpenWizard} className="gap-2">
             <Plus className="w-4 h-4" />
-            <span>Create Container</span>
+            <span>{t("containers.page.createButton")}</span>
           </Button>
         </div>
       </div>
@@ -301,7 +309,7 @@ export const ContainersPage: React.FC<ContainersPageProps> = ({
               <AlertTriangle className="w-6 h-6" />
             </div>
             <div className="space-y-1 max-w-md">
-              <h3 className="text-base font-semibold text-white">Failed to load containers</h3>
+              <h3 className="text-base font-semibold text-white">{t("containers.page.loadFailed")}</h3>
               <p className="text-xs text-zinc-400 break-words">{store.error}</p>
             </div>
             <Button
@@ -311,7 +319,7 @@ export const ContainersPage: React.FC<ContainersPageProps> = ({
               className="gap-2"
             >
               <RotateCw className="w-3.5 h-3.5" />
-              Retry
+              {t("common.app.retry")}
             </Button>
           </div>
         ) : !store.ready ? (
@@ -354,14 +362,14 @@ export const ContainersPage: React.FC<ContainersPageProps> = ({
             <div className="py-16 text-center text-zinc-400">
               <Layers className="w-10 h-10 mx-auto text-zinc-500 mb-3" />
               <p className="font-medium text-white">
-                {allGrouped ? "All matching containers are in groups" : "No containers matched"}
+                {allGrouped ? t("containers.page.allGroupedTitle") : t("containers.page.noMatchTitle")}
               </p>
               <p className="text-xs text-zinc-400 mt-1">
                 {allGrouped
-                  ? "Open a group card above to reach them"
+                  ? t("containers.page.allGroupedHint")
                   : search
-                    ? "Try searching with a different keyword"
-                    : "Get started by launching a new container image"}
+                    ? t("containers.page.searchEmptyHint")
+                    : t("containers.page.emptyHint")}
               </p>
             </div>
           )}

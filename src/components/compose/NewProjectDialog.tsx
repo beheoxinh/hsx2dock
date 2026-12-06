@@ -5,22 +5,23 @@ import { useToast } from "../ui/Toast";
 import { DialogShell, inputClass } from "./composeUi";
 import { api } from "../../lib/api";
 import {
-  COMPOSE_TEMPLATES,
   defaultProjectDir,
   formatEnvFile,
+  getComposeTemplates,
   slugProjectName,
   templateSecrets,
   type ComposeTemplate,
 } from "../../lib/composeTemplates";
 import { cn } from "../../lib/utils";
 import type { ContainerGroup } from "../../types";
+import { useTranslation, type TranslationKey } from "../../i18n";
 
 type Mode = "template" | "group" | "import";
 
-const MODES: { key: Mode; label: string }[] = [
-  { key: "template", label: "Template" },
-  { key: "group", label: "From container group" },
-  { key: "import", label: "Import archive" },
+const MODES: { key: Mode; labelKey: TranslationKey }[] = [
+  { key: "template", labelKey: "compose.newProject.mode.template" },
+  { key: "group", labelKey: "compose.newProject.mode.group" },
+  { key: "import", labelKey: "compose.newProject.mode.import" },
 ];
 
 const textareaClass =
@@ -40,6 +41,8 @@ export const NewProjectDialog: React.FC<{
   onCreated: (path: string, upNow: boolean) => void;
 }> = ({ onClose, onCreated }) => {
   const toast = useToast();
+  const { t } = useTranslation();
+  const templates = getComposeTemplates();
   const [mode, setMode] = useState<Mode>("template");
   const [busy, setBusy] = useState(false);
 
@@ -50,10 +53,10 @@ export const NewProjectDialog: React.FC<{
   const [upNow, setUpNow] = useState(false);
 
   // Template mode.
-  const [tplId, setTplId] = useState(COMPOSE_TEMPLATES[0].id);
+  const [tplId, setTplId] = useState(templates[0].id);
   const [yaml, setYaml] = useState("");
   const [secrets, setSecrets] = useState<Record<string, string>>({});
-  const tpl: ComposeTemplate = COMPOSE_TEMPLATES.find((t) => t.id === tplId) ?? COMPOSE_TEMPLATES[0];
+  const tpl: ComposeTemplate = templates.find((item) => item.id === tplId) ?? templates[0];
 
   // Group mode.
   const [groups, setGroups] = useState<ContainerGroup[] | null>(null);
@@ -75,7 +78,7 @@ export const NewProjectDialog: React.FC<{
 
   // Load the template on open, so the textarea is never empty.
   useEffect(() => {
-    pickTemplate(COMPOSE_TEMPLATES[0]);
+    pickTemplate(templates[0]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -90,9 +93,9 @@ export const NewProjectDialog: React.FC<{
       })
       .catch((e) => {
         setGroups([]);
-        toast.error("Could not load container groups", String(e));
+        toast.error(t("compose.newProject.groupsLoadError"), String(e));
       });
-  }, [mode, groups, toast]);
+  }, [mode, groups, toast, t]);
 
   // The folder follows the name until the user types a folder of their own.
   const onName = (v: string) => {
@@ -109,7 +112,7 @@ export const NewProjectDialog: React.FC<{
     try {
       setYaml(await api.composeFromContainers(group.container_ids, slug));
     } catch (e) {
-      toast.error("Could not describe the containers", String(e));
+      toast.error(t("compose.newProject.describeError"), String(e));
     } finally {
       setBusy(false);
     }
@@ -128,10 +131,10 @@ export const NewProjectDialog: React.FC<{
       // Only the template mode has generated secrets; a group's file takes no .env.
       const env = mode === "template" && envText ? envText : undefined;
       const path = await api.composeCreateProject(dir.trim(), yaml, env);
-      toast.success("Project created", path);
+      toast.success(t("compose.newProject.createdToast"), path);
       onCreated(path, upNow);
     } catch (e) {
-      toast.error("Could not create the project", String(e));
+      toast.error(t("compose.newProject.createError"), String(e));
     } finally {
       setBusy(false);
     }
@@ -141,10 +144,10 @@ export const NewProjectDialog: React.FC<{
     setBusy(true);
     try {
       const path = await api.composeImport(archive.trim(), importDir.trim());
-      toast.success("Project imported", path);
+      toast.success(t("compose.newProject.importedToast"), path);
       onCreated(path, false);
     } catch (e) {
-      toast.error("Import failed", String(e));
+      toast.error(t("compose.newProject.importError"), String(e));
     } finally {
       setBusy(false);
     }
@@ -153,7 +156,7 @@ export const NewProjectDialog: React.FC<{
   const footer = (
     <>
       <Button size="sm" variant="ghost" className="rounded-none" onClick={onClose}>
-        Cancel
+        {t("common.app.cancel")}
       </Button>
       {mode === "import" ? (
         <Button
@@ -164,12 +167,12 @@ export const NewProjectDialog: React.FC<{
           onClick={() => void importArchive()}
         >
           {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderInput className="h-3.5 w-3.5" />}
-          Import
+          {t("compose.newProject.importBtn")}
         </Button>
       ) : (
         <Button size="sm" variant="primary" className="rounded-none" disabled={!canCreate} onClick={() => void create()}>
           {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FilePlus2 className="h-3.5 w-3.5" />}
-          Create project
+          {t("compose.newProject.createBtn")}
         </Button>
       )}
     </>
@@ -177,15 +180,15 @@ export const NewProjectDialog: React.FC<{
 
   return (
     <DialogShell
-      title="New compose project"
-      subtitle="From a template, from running containers, or from an export archive"
+      title={t("compose.newProject.title")}
+      subtitle={t("compose.newProject.subtitle")}
       icon={<FilePlus2 className="h-4 w-4" />}
       onClose={onClose}
       className="max-w-3xl"
       footer={footer}
     >
       <div className="space-y-5">
-        <div className="flex border border-zinc-700" role="tablist" aria-label="How to create the project">
+        <div className="flex border border-zinc-700" role="tablist" aria-label={t("compose.newProject.modeAria")}>
           {MODES.map((m, i) => (
             <button
               key={m.key}
@@ -199,7 +202,7 @@ export const NewProjectDialog: React.FC<{
                 mode === m.key ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
               )}
             >
-              {m.label}
+              {t(m.labelKey)}
             </button>
           ))}
         </div>
@@ -208,7 +211,7 @@ export const NewProjectDialog: React.FC<{
           <div className="grid gap-3 sm:grid-cols-[1fr_1.6fr]">
             <div>
               <label className={label} htmlFor="new-project-name">
-                Project name
+                {t("compose.newProject.nameLabel")}
               </label>
               <input
                 id="new-project-name"
@@ -217,12 +220,16 @@ export const NewProjectDialog: React.FC<{
                 className={cn(inputClass, "font-mono")}
               />
               {nameChanged && (
-                <p className="mt-1 text-[11px] text-zinc-500">Saved as <code>{slug}</code> (compose name rules).</p>
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  {t("compose.newProject.slugNoteBefore")}
+                  <code>{slug}</code>
+                  {t("compose.newProject.slugNoteAfter")}
+                </p>
               )}
             </div>
             <div>
               <label className={label} htmlFor="new-project-dir">
-                Folder
+                {t("compose.newProject.folderLabel")}
               </label>
               <input
                 id="new-project-dir"
@@ -240,25 +247,25 @@ export const NewProjectDialog: React.FC<{
         {mode === "template" && (
           <div className="space-y-4">
             <div>
-              <p className={label}>Template</p>
+              <p className={label}>{t("compose.newProject.templateLabel")}</p>
               <div className="grid gap-2 sm:grid-cols-2">
-                {COMPOSE_TEMPLATES.map((t) => (
+                {templates.map((item) => (
                   <button
-                    key={t.id}
+                    key={item.id}
                     type="button"
-                    onClick={() => pickTemplate(t)}
-                    aria-pressed={tplId === t.id}
+                    onClick={() => pickTemplate(item)}
+                    aria-pressed={tplId === item.id}
                     className={cn(
                       "flex items-start gap-2 rounded-none border px-3 py-2 text-left",
-                      tplId === t.id
+                      tplId === item.id
                         ? "border-blue-500/60 bg-blue-500/10"
                         : "border-zinc-800 bg-zinc-900/60 hover:border-zinc-700"
                     )}
                   >
                     <FileCode2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-400" aria-hidden="true" />
                     <span className="min-w-0">
-                      <span className="block text-xs font-medium text-zinc-100">{t.title}</span>
-                      <span className="block text-[11px] text-zinc-500">{t.description}</span>
+                      <span className="block text-xs font-medium text-zinc-100">{item.title}</span>
+                      <span className="block text-[11px] text-zinc-500">{item.description}</span>
                     </span>
                   </button>
                 ))}
@@ -268,7 +275,7 @@ export const NewProjectDialog: React.FC<{
 
             <div>
               <label className={label} htmlFor="new-project-yaml">
-                compose.yaml (editable)
+                {t("compose.newProject.yamlLabel")}
               </label>
               <textarea
                 id="new-project-yaml"
@@ -282,13 +289,13 @@ export const NewProjectDialog: React.FC<{
             {tpl.secrets.length > 0 && (
               <div>
                 <div className="mb-1.5 flex items-center justify-between">
-                  <p className={label}>.env (generated secrets)</p>
+                  <p className={label}>{t("compose.newProject.envLabel")}</p>
                   <button
                     type="button"
                     onClick={() => setSecrets(templateSecrets(tpl))}
                     className="flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200"
                   >
-                    <RefreshCw className="h-3 w-3" aria-hidden="true" /> Regenerate
+                    <RefreshCw className="h-3 w-3" aria-hidden="true" /> {t("compose.newProject.regenerate")}
                   </button>
                 </div>
                 <pre className="max-h-32 overflow-auto border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-300">
@@ -296,7 +303,9 @@ export const NewProjectDialog: React.FC<{
                 </pre>
                 <p className="mt-1 text-[11px] text-zinc-500">
                   <Wand2 className="mr-1 inline h-3 w-3" aria-hidden="true" />
-                  Random values from the browser's crypto source. They are written to <code>.env</code> in the folder.
+                  {t("compose.newProject.cryptoNoteBefore")}
+                  <code>.env</code>
+                  {t("compose.newProject.cryptoNoteAfter")}
                 </p>
               </div>
             )}
@@ -306,16 +315,16 @@ export const NewProjectDialog: React.FC<{
         {mode === "group" && (
           <div className="space-y-4">
             {groups === null ? (
-              <p className="text-xs text-zinc-500">Loading container groups…</p>
+              <p className="text-xs text-zinc-500">{t("compose.newProject.loadingGroups")}</p>
             ) : groups.length === 0 ? (
               <p className="border border-dashed border-zinc-800 px-3 py-6 text-center text-xs text-zinc-500">
-                No container groups yet. Create one on the Containers page first.
+                {t("compose.newProject.noGroups")}
               </p>
             ) : (
               <>
                 <div className="flex flex-col gap-2 sm:flex-row">
                   <label className="sr-only" htmlFor="new-project-group">
-                    Container group
+                    {t("compose.newProject.groupSelectAria")}
                   </label>
                   <select
                     id="new-project-group"
@@ -340,24 +349,27 @@ export const NewProjectDialog: React.FC<{
                     onClick={() => void generateFromGroup()}
                   >
                     {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Layers className="h-3.5 w-3.5" />}
-                    Describe containers
+                    {t("compose.newProject.describeBtn")}
                   </Button>
                 </div>
                 <p className="flex items-start gap-2 border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  The original containers keep running. Stop and remove them before you run <code>Up</code>: their
-                  container names and host ports would clash with the new project.
+                  <span>
+                    {t("compose.newProject.groupWarningBefore")}
+                    <code>Up</code>
+                    {t("compose.newProject.groupWarningAfter")}
+                  </span>
                 </p>
                 <div>
                   <label className={label} htmlFor="new-project-group-yaml">
-                    compose.yaml (review and edit)
+                    {t("compose.newProject.groupYamlLabel")}
                   </label>
                   <textarea
                     id="new-project-group-yaml"
                     value={yaml}
                     onChange={(e) => setYaml(e.target.value)}
                     spellCheck={false}
-                    placeholder="Press Describe containers to generate the file from the group."
+                    placeholder={t("compose.newProject.groupYamlPlaceholder")}
                     className={textareaClass}
                   />
                 </div>
@@ -370,7 +382,7 @@ export const NewProjectDialog: React.FC<{
           <div className="space-y-4">
             <div>
               <label className={label} htmlFor="new-project-archive">
-                Archive path
+                {t("compose.newProject.archiveLabel")}
               </label>
               <input
                 id="new-project-archive"
@@ -382,7 +394,7 @@ export const NewProjectDialog: React.FC<{
             </div>
             <div>
               <label className={label} htmlFor="new-project-import-dir">
-                Destination folder
+                {t("compose.newProject.importDirLabel")}
               </label>
               <input
                 id="new-project-import-dir"
@@ -391,7 +403,9 @@ export const NewProjectDialog: React.FC<{
                 className={cn(inputClass, "font-mono")}
               />
               <p className="mt-1 text-[11px] text-zinc-500">
-                The archive unpacks into <code>&lt;folder&gt;/&lt;project&gt;</code> and is saved to the list.
+                {t("compose.newProject.importDirHintBefore")}
+                <code>&lt;folder&gt;/&lt;project&gt;</code>
+                {t("compose.newProject.importDirHintAfter")}
               </p>
             </div>
           </div>
@@ -405,7 +419,7 @@ export const NewProjectDialog: React.FC<{
               onChange={(e) => setUpNow(e.target.checked)}
               className="h-3.5 w-3.5 rounded-none accent-emerald-500"
             />
-            Start it now (docker compose up -d)
+            {t("compose.newProject.startNow")}
           </label>
         )}
       </div>

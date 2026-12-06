@@ -18,18 +18,31 @@ import { ModalShell } from "../ui/ModalShell";
 import { useModal } from "../ui/ModalContext";
 import { StatusBadge } from "../ui/StatusBadge";
 import { useToast } from "../ui/Toast";
+import { useTranslation, type TranslationKey } from "../../i18n";
 
 type OpResult<T> = { ok: true; value: T } | { ok: false; error: string };
 type ReleaseRef = { namespace: string; name: string };
 type DetailTab = "values" | "all" | "manifest" | "notes" | "history";
 
-const DETAIL_TABS: { id: DetailTab; label: string }[] = [
-  { id: "values", label: "Values" },
-  { id: "all", label: "All values" },
-  { id: "manifest", label: "Manifest" },
-  { id: "notes", label: "Notes" },
-  { id: "history", label: "History" },
+const DETAIL_TABS: { id: DetailTab; labelKey: TranslationKey }[] = [
+  { id: "values", labelKey: "kubernetes.helm.tab.values" },
+  { id: "all", labelKey: "kubernetes.helm.tab.all" },
+  { id: "manifest", labelKey: "kubernetes.helm.tab.manifest" },
+  { id: "notes", labelKey: "kubernetes.helm.tab.notes" },
+  { id: "history", labelKey: "kubernetes.helm.tab.history" },
 ];
+
+const HELM_STATUS_KEYS: Record<string, TranslationKey> = {
+  deployed: "kubernetes.helm.status.deployed",
+  "pending-install": "kubernetes.helm.status.pending-install",
+  "pending-upgrade": "kubernetes.helm.status.pending-upgrade",
+  "pending-rollback": "kubernetes.helm.status.pending-rollback",
+  failed: "kubernetes.helm.status.failed",
+  uninstalling: "kubernetes.helm.status.uninstalling",
+  superseded: "kubernetes.helm.status.superseded",
+  uninstalled: "kubernetes.helm.status.uninstalled",
+  unknown: "kubernetes.helm.status.unknown",
+};
 
 const INPUT_CLASS =
   "h-9 w-full px-3 rounded-none bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-600 focus:outline-none focus:border-indigo-500 disabled:opacity-60";
@@ -68,16 +81,28 @@ const ErrorBox: React.FC<{ message: string }> = ({ message }) => (
   </div>
 );
 
-const Pre: React.FC<{ text: string }> = ({ text }) => (
-  <pre className="max-h-[28rem] overflow-auto whitespace-pre rounded-none border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs leading-relaxed text-zinc-300">
-    {text.trim() ? text : "(empty)"}
-  </pre>
-);
+const Pre: React.FC<{ text: string }> = ({ text }) => {
+  const { t } = useTranslation();
+  return (
+    <pre className="max-h-[28rem] overflow-auto whitespace-pre rounded-none border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs leading-relaxed text-zinc-300">
+      {text.trim() ? text : t("kubernetes.helm.emptyPre")}
+    </pre>
+  );
+};
 
 /** Helm release or revision status rendered with the shared badge tone. */
-const HelmStatus: React.FC<{ status: string }> = ({ status }) => (
-  <StatusBadge status={status || "unknown"} tone={helmStatusTone(status)} />
-);
+const HelmStatus: React.FC<{ status: string }> = ({ status }) => {
+  const { t } = useTranslation();
+  const normalized = (status || "unknown").trim().toLowerCase();
+  const key = HELM_STATUS_KEYS[normalized];
+  return (
+    <StatusBadge
+      status={status || "unknown"}
+      label={key ? t(key) : status || t("kubernetes.helm.status.unknown")}
+      tone={helmStatusTone(status)}
+    />
+  );
+};
 
 // ---------------------------------------------------------------------------
 // Upgrade editor
@@ -102,6 +127,7 @@ const UpgradeForm: React.FC<UpgradeFormProps> = ({
   onCancel,
   onDone,
 }) => {
+  const { t } = useTranslation();
   const [chart, setChart] = useState(() => defaultChartRef(release.chart));
   const [version, setVersion] = useState("");
   const [values, setValues] = useState(() => cleanValuesText(initialValues));
@@ -131,7 +157,7 @@ const UpgradeForm: React.FC<UpgradeFormProps> = ({
   const submit = async () => {
     const ref = chart.trim();
     if (!ref) {
-      setError("Chart is required, for example bitnami/redis.");
+      setError(t("kubernetes.helm.upgrade.chartRequired"));
       return;
     }
     const r = await run("upgrade", () =>
@@ -155,10 +181,12 @@ const UpgradeForm: React.FC<UpgradeFormProps> = ({
 
   return (
     <div className="space-y-3 border-b border-zinc-800 bg-zinc-950/40 px-4 py-4">
-      <div className="text-sm font-medium text-white">Upgrade {release.name}</div>
+      <div className="text-sm font-medium text-white">
+        {t("kubernetes.helm.upgrade.title", { name: release.name })}
+      </div>
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         <label className="block">
-          <span className="mb-1 block text-xs text-zinc-400">Chart (repo/chart)</span>
+          <span className="mb-1 block text-xs text-zinc-400">{t("kubernetes.helm.upgrade.chartLabel")}</span>
           <input
             type="text"
             value={chart}
@@ -170,13 +198,14 @@ const UpgradeForm: React.FC<UpgradeFormProps> = ({
           {missingRepoPrefix && (
             <div className="mt-1.5 space-y-1 text-[11px] text-amber-300">
               <p>
-                Helm upgrades require a repository prefix (for example{" "}
-                <span className="font-mono">bitnami/{trimmedChart}</span>) unless using an{" "}
-                <span className="font-mono">oci://</span> or local chart path.
+                {t("kubernetes.helm.upgrade.repoPrefixHintBefore")}{" "}
+                <span className="font-mono">bitnami/{trimmedChart}</span>
+                {t("kubernetes.helm.upgrade.repoPrefixHintMiddle")}{" "}
+                <span className="font-mono">oci://</span> {t("kubernetes.helm.upgrade.repoPrefixHintAfter")}
               </p>
               {repos.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1">
-                  <span className="text-zinc-500">Prefix with:</span>
+                  <span className="text-zinc-500">{t("kubernetes.helm.upgrade.prefixWith")}</span>
                   {repos.map((r) => (
                     <button
                       key={r.name}
@@ -194,19 +223,19 @@ const UpgradeForm: React.FC<UpgradeFormProps> = ({
           )}
         </label>
         <label className="block">
-          <span className="mb-1 block text-xs text-zinc-400">Version (optional)</span>
+          <span className="mb-1 block text-xs text-zinc-400">{t("kubernetes.helm.upgrade.versionLabel")}</span>
           <input
             type="text"
             value={version}
             disabled={!!busy}
             onChange={(e) => setVersion(e.target.value)}
-            placeholder="latest"
+            placeholder={t("kubernetes.helm.upgrade.versionPlaceholder")}
             className={INPUT_CLASS}
           />
         </label>
       </div>
       <label className="block">
-        <span className="mb-1 block text-xs text-zinc-400">Values (YAML, pre-filled with the current overrides)</span>
+        <span className="mb-1 block text-xs text-zinc-400">{t("kubernetes.helm.upgrade.valuesLabel")}</span>
         <textarea
           value={values}
           disabled={!!busy}
@@ -218,10 +247,10 @@ const UpgradeForm: React.FC<UpgradeFormProps> = ({
       </label>
       {error && <ErrorBox message={error} />}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-[11px] text-zinc-500">Upgrades can take up to 10 minutes.</p>
+        <p className="text-[11px] text-zinc-500">{t("kubernetes.helm.upgrade.durationHint")}</p>
         <div className="flex gap-2">
           <Button variant="ghost" size="sm" className="rounded-none" onClick={onCancel} disabled={!!busy}>
-            Cancel
+            {t("common.app.cancel")}
           </Button>
           <Button
             variant="primary"
@@ -231,7 +260,7 @@ const UpgradeForm: React.FC<UpgradeFormProps> = ({
             disabled={!!busy}
             isLoading={busy === "upgrade"}
           >
-            {busy === "upgrade" ? "Upgrading…" : "Upgrade"}
+            {busy === "upgrade" ? t("kubernetes.helm.upgrade.upgrading") : t("kubernetes.helm.upgradeBtn")}
           </Button>
         </div>
       </div>
@@ -252,6 +281,7 @@ interface InstallDialogProps {
 }
 
 const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClose, onInstalled }) => {
+  const { t } = useTranslation();
   const toast = useToast();
   const modal = useModal();
 
@@ -294,7 +324,7 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
     const n = name.trim();
     const u = url.trim();
     if (!n || !u) {
-      setRepoError("Repository name and URL are required.");
+      setRepoError(t("kubernetes.helm.install.repoRequired"));
       return;
     }
     const r = await run("repo-add", () => api.helmRepoAdd(n, u));
@@ -306,7 +336,7 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
     setRepoError(null);
     setRepoName("");
     setRepoUrl("");
-    toast.success("Repository added", n);
+    toast.success(t("kubernetes.helm.install.repoAdded"), n);
     await loadRepos();
   };
 
@@ -315,8 +345,8 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
     let ok = false;
     try {
       ok = await modal.showConfirm(
-        `Remove the Helm repository "${name}"? Charts from it will no longer be searchable until it is added back.`,
-        "Remove repository",
+        t("kubernetes.helm.install.repoRemoveConfirm", { name }),
+        t("kubernetes.helm.install.repoRemoveTitle"),
         "warning"
       );
     } finally {
@@ -329,7 +359,7 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
       setRepoError(r.error);
       return;
     }
-    toast.success("Repository removed", name);
+    toast.success(t("kubernetes.helm.install.repoRemoved"), name);
     await loadRepos();
   };
 
@@ -341,7 +371,7 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
       return;
     }
     setRepoError(null);
-    toast.success("Repositories updated", r.value.trim() || undefined);
+    toast.success(t("kubernetes.helm.install.reposUpdated"), r.value.trim() || undefined);
   };
 
   const search = async () => {
@@ -401,7 +431,7 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
       setInstallError(r.error);
       return;
     }
-    toast.success("Chart installed", r.value);
+    toast.success(t("kubernetes.helm.install.installedToast"), r.value);
     await onInstalled();
   };
 
@@ -412,27 +442,27 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
       open
       onClose={onClose}
       busy={!!busy || confirmOpen}
-      ariaLabel="Install Helm chart"
+      ariaLabel={t("kubernetes.helm.install.title")}
       className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
     >
       <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
           <div>
             <span id="helm-install-title" className="text-sm font-semibold text-white">
-              Install Helm chart
+              {t("kubernetes.helm.install.title")}
             </span>
             <p className="mt-0.5 text-[11px] text-zinc-500">
-              The first Helm call may download the helm binary.
+              {t("kubernetes.helm.install.subtitle")}
             </p>
             {busy === "install" && (
-              <p className="mt-0.5 text-[11px] text-amber-400">Installing can take up to 10 minutes.</p>
+              <p className="mt-0.5 text-[11px] text-amber-400">{t("kubernetes.helm.install.durationHint")}</p>
             )}
           </div>
           <button
             type="button"
             onClick={onClose}
             disabled={!!busy}
-            aria-label="Close install dialog"
-            title="Close"
+            aria-label={t("kubernetes.helm.install.closeAria")}
+            title={t("common.app.close")}
             className="rounded-none text-zinc-400 outline-none hover:text-white focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50"
           >
             <X className="h-4 w-4" />
@@ -443,7 +473,9 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
           {/* Repositories */}
           <section className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">Repositories</h3>
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">
+                {t("kubernetes.helm.install.reposHeading")}
+              </h3>
               <div className="flex flex-wrap gap-2">
                 {QUICK_REPOS.map((q) => (
                   <Button
@@ -468,7 +500,7 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
                   onClick={() => void updateRepos()}
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
-                  Update repos
+                  {t("kubernetes.helm.install.updateRepos")}
                 </Button>
               </div>
             </div>
@@ -479,11 +511,11 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
               {repos === null && (
                 <div className="flex items-center gap-2 px-4 py-3 text-xs text-zinc-500">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Loading repositories…
+                  {t("kubernetes.helm.install.loadingRepos")}
                 </div>
               )}
               {repos !== null && repos.length === 0 && (
-                <div className="px-4 py-3 text-xs text-zinc-500">No repositories yet. Add one below or use a quick add.</div>
+                <div className="px-4 py-3 text-xs text-zinc-500">{t("kubernetes.helm.install.noRepos")}</div>
               )}
               {(repos ?? []).map((r) => (
                 <div key={r.name} className="flex items-stretch divide-x divide-zinc-800">
@@ -500,7 +532,7 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
                       onClick={() => void removeRepo(r.name)}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
-                      Remove
+                      {t("common.app.remove")}
                     </Button>
                   </div>
                 </div>
@@ -516,16 +548,16 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
             >
               <input
                 type="text"
-                aria-label="Repository name"
+                aria-label={t("kubernetes.helm.install.repoNameAria")}
                 value={repoName}
                 disabled={!!busy}
                 onChange={(e) => setRepoName(e.target.value)}
-                placeholder="name"
+                placeholder={t("kubernetes.helm.install.repoNamePlaceholder")}
                 className={INPUT_CLASS}
               />
               <input
                 type="text"
-                aria-label="Repository URL"
+                aria-label={t("kubernetes.helm.install.repoUrlAria")}
                 value={repoUrl}
                 disabled={!!busy}
                 onChange={(e) => setRepoUrl(e.target.value)}
@@ -540,14 +572,16 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
                 disabled={!!busy || !repoName.trim() || !repoUrl.trim()}
                 isLoading={busy === "repo-add"}
               >
-                Add repo
+                {t("kubernetes.helm.install.addRepo")}
               </Button>
             </form>
           </section>
 
           {/* Search */}
           <section className="space-y-3">
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">Search charts</h3>
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">
+              {t("kubernetes.helm.install.searchHeading")}
+            </h3>
             <form
               className="flex gap-2"
               onSubmit={(e) => {
@@ -557,11 +591,11 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
             >
               <input
                 type="text"
-                aria-label="Chart search"
+                aria-label={t("kubernetes.helm.install.chartSearchAria")}
                 value={query}
                 disabled={!!busy}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="redis, nginx, postgres…"
+                placeholder={t("kubernetes.helm.install.chartSearchPlaceholder")}
                 className={INPUT_CLASS}
               />
               <Button
@@ -573,7 +607,7 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
                 isLoading={busy === "search"}
               >
                 <Search className="h-4 w-4" />
-                Search
+                {t("common.app.search")}
               </Button>
             </form>
 
@@ -583,7 +617,7 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
               <div className="max-h-64 divide-y divide-zinc-800 overflow-y-auto rounded-none border border-zinc-800">
                 {results.length === 0 && (
                   <div className="px-4 py-3 text-xs text-zinc-500">
-                    No charts match. Add the repository that publishes it first.
+                    {t("kubernetes.helm.install.noChartsMatch")}
                   </div>
                 )}
                 {results.map((c) => (
@@ -613,12 +647,14 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
           {picked && (
             <section className="space-y-3 border-t border-zinc-800 pt-5">
               <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">
-                Configure {picked.name} {picked.version}
+                {t("kubernetes.helm.install.configureHeading", { name: picked.name, version: picked.version })}
               </h3>
 
               <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
                 <label className="block">
-                  <span className="mb-1 block text-xs text-zinc-400">Release name (required)</span>
+                  <span className="mb-1 block text-xs text-zinc-400">
+                    {t("kubernetes.helm.install.releaseNameLabel")}
+                  </span>
                   <input
                     type="text"
                     value={releaseName}
@@ -629,12 +665,14 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
                   />
                   {nameInvalid && (
                     <span className="mt-1 block text-[11px] text-rose-300">
-                      Lowercase letters, digits and '-', start with a letter, at most 53 characters.
+                      {t("kubernetes.helm.install.releaseNameInvalid")}
                     </span>
                   )}
                 </label>
                 <label className="block">
-                  <span className="mb-1 block text-xs text-zinc-400">Namespace</span>
+                  <span className="mb-1 block text-xs text-zinc-400">
+                    {t("kubernetes.helm.install.namespaceLabel")}
+                  </span>
                   <input
                     type="text"
                     value={namespace}
@@ -644,7 +682,9 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
                   />
                 </label>
                 <label className="block">
-                  <span className="mb-1 block text-xs text-zinc-400">Version (optional)</span>
+                  <span className="mb-1 block text-xs text-zinc-400">
+                    {t("kubernetes.helm.install.versionLabel")}
+                  </span>
                   <input
                     type="text"
                     value={version}
@@ -657,7 +697,8 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
 
               <label className="block">
                 <span className="mb-1 block text-xs text-zinc-400">
-                  Values (YAML){valuesLoading && " · loading chart defaults…"}
+                  {t("kubernetes.helm.install.valuesLabel")}
+                  {valuesLoading && t("kubernetes.helm.install.loadingDefaults")}
                 </span>
                 <textarea
                   value={valuesText}
@@ -668,7 +709,9 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
                   className={TEXTAREA_CLASS}
                 />
               </label>
-              {valuesError && <ErrorBox message={`Could not load default values: ${valuesError}`} />}
+              {valuesError && (
+                <ErrorBox message={t("kubernetes.helm.install.valuesLoadFailed", { error: valuesError })} />
+              )}
               {installError && <ErrorBox message={installError} />}
 
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -679,11 +722,11 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
                   disabled={!!busy}
                   onClick={() => setPicked(null)}
                 >
-                  Back to search
+                  {t("kubernetes.helm.install.backToSearch")}
                 </Button>
                 <div className="flex items-center gap-3">
                   {busy === "install" && (
-                    <span className="text-[11px] text-zinc-500">Installing can take up to 10 minutes.</span>
+                    <span className="text-[11px] text-zinc-500">{t("kubernetes.helm.install.durationHint")}</span>
                   )}
                   <Button
                     variant="primary"
@@ -693,7 +736,9 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
                     isLoading={busy === "install"}
                     onClick={() => void install()}
                   >
-                    {busy === "install" ? "Installing…" : "Install"}
+                    {busy === "install"
+                      ? t("kubernetes.helm.install.installing")
+                      : t("kubernetes.helm.install.installBtn")}
                   </Button>
                 </div>
               </div>
@@ -712,6 +757,7 @@ export const HelmPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
   cluster,
   refreshKey,
 }) => {
+  const { t } = useTranslation();
   const toast = useToast();
   const modal = useModal();
   const { busy, run } = useHelmOps();
@@ -802,8 +848,8 @@ export const HelmPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
 
   const uninstall = async (ref: ReleaseRef) => {
     const ok = await modal.showConfirm(
-      `Uninstall "${ref.name}" from namespace "${ref.namespace}" in ${cluster}? Its resources will be deleted.`,
-      "Uninstall release",
+      t("kubernetes.helm.uninstallConfirm", { name: ref.name, namespace: ref.namespace, cluster }),
+      t("kubernetes.helm.uninstallTitle"),
       "danger"
     );
     if (!ok) return;
@@ -814,15 +860,18 @@ export const HelmPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
       setActionError(r.error);
       return;
     }
-    toast.success("Release uninstalled", `${ref.name} removed from ${ref.namespace}`);
+    toast.success(
+      t("kubernetes.helm.uninstalledToast"),
+      t("kubernetes.helm.uninstalledDesc", { name: ref.name, namespace: ref.namespace })
+    );
     closeDetail();
     await refreshReleases();
   };
 
   const rollback = async (ref: ReleaseRef, revision: number) => {
     const ok = await modal.showConfirm(
-      `Roll back "${ref.name}" to revision ${revision}? Resources will be changed to match that revision.`,
-      "Roll back release",
+      t("kubernetes.helm.rollbackConfirm", { name: ref.name, revision }),
+      t("kubernetes.helm.rollbackTitle"),
       "warning"
     );
     if (!ok) return;
@@ -834,7 +883,10 @@ export const HelmPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
       return;
     }
     setActionError(null);
-    toast.success("Release rolled back", `${ref.name} is back at revision ${revision}`);
+    toast.success(
+      t("kubernetes.helm.rolledBackToast"),
+      t("kubernetes.helm.rolledBackDesc", { name: ref.name, revision })
+    );
     await loadDetail(ref);
     await refreshReleases();
   };
@@ -842,7 +894,7 @@ export const HelmPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
   const onUpgraded = async (ref: ReleaseRef, message: string) => {
     setUpgradeOpen(false);
     setActionError(null);
-    toast.success("Release upgraded", message);
+    toast.success(t("kubernetes.helm.upgradedToast"), message);
     await loadDetail(ref);
     await refreshReleases();
   };
@@ -853,9 +905,13 @@ export const HelmPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold text-white">Helm releases</h2>
+          <h2 className="text-sm font-semibold text-white">{t("kubernetes.helm.title")}</h2>
           <p className="text-[11px] text-zinc-500">
-            {releases ? `${releases.length} release${releases.length === 1 ? "" : "s"}` : "Loading…"} in {cluster}
+            {releases
+              ? releases.length === 1
+                ? t("kubernetes.helm.countOne", { cluster })
+                : t("kubernetes.helm.countMany", { count: releases.length, cluster })
+              : t("kubernetes.helm.loadingCount", { cluster })}
           </p>
         </div>
         <div className="flex gap-2">
@@ -868,7 +924,7 @@ export const HelmPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
             onClick={() => void refreshReleases()}
           >
             <RefreshCw className="h-3.5 w-3.5" />
-            Refresh
+            {t("common.app.refresh")}
           </Button>
           <Button
             variant="primary"
@@ -878,7 +934,7 @@ export const HelmPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
             onClick={() => setInstallOpen(true)}
           >
             <Plus className="h-3.5 w-3.5" />
-            Install chart
+            {t("kubernetes.helm.installChart")}
           </Button>
         </div>
       </div>
@@ -889,12 +945,12 @@ export const HelmPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
         {releases === null && !listError && (
           <div className="flex items-center gap-2 px-4 py-6 text-sm text-zinc-500">
             <Loader2 className="h-4 w-4 animate-spin" />
-            Loading releases…
+            {t("kubernetes.helm.loadingReleases")}
           </div>
         )}
         {releases !== null && releases.length === 0 && (
           <div className="px-4 py-6 text-sm text-zinc-500">
-            No Helm releases in this cluster. Install a chart to get started.
+            {t("kubernetes.helm.emptyReleases")}
           </div>
         )}
         {releases !== null && releases.length > 0 && (
@@ -920,9 +976,13 @@ export const HelmPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
                       <div className="truncate font-mono text-xs text-zinc-300" title={rel.chart}>
                         {rel.chart}
                       </div>
-                      <div className="truncate text-[11px] text-zinc-500">app {rel.app_version || "-"}</div>
+                      <div className="truncate text-[11px] text-zinc-500">
+                        {t("kubernetes.helm.appVersion", { version: rel.app_version || "-" })}
+                      </div>
                     </div>
-                    <div className="w-20 shrink-0 px-4 py-3 font-mono text-xs text-zinc-300">rev {rel.revision}</div>
+                    <div className="w-20 shrink-0 px-4 py-3 font-mono text-xs text-zinc-300">
+                      {t("kubernetes.helm.revisionShort", { rev: rel.revision })}
+                    </div>
                     <div className="flex w-40 shrink-0 items-center px-4 py-3">
                       <HelmStatus status={rel.status} />
                     </div>
@@ -964,7 +1024,7 @@ export const HelmPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
                   setUpgradeOpen(true);
                 }}
               >
-                Upgrade
+                {t("kubernetes.helm.upgradeBtn")}
               </Button>
               <Button
                 variant="danger"
@@ -975,28 +1035,28 @@ export const HelmPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
                 onClick={() => void uninstall(selected)}
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                Uninstall
+                {t("kubernetes.helm.uninstallBtn")}
               </Button>
               <Button variant="ghost" size="sm" className="rounded-none gap-1.5" onClick={closeDetail}>
                 <X className="h-3.5 w-3.5" />
-                Close
+                {t("common.app.close")}
               </Button>
             </div>
           </div>
 
           <div className="flex divide-x divide-zinc-800 overflow-x-auto border-b border-zinc-800">
-            {DETAIL_TABS.map((t) => (
+            {DETAIL_TABS.map((dt) => (
               <button
-                key={t.id}
+                key={dt.id}
                 type="button"
-                onClick={() => setTab(t.id)}
-                aria-pressed={tab === t.id}
+                onClick={() => setTab(dt.id)}
+                aria-pressed={tab === dt.id}
                 className={cn(
                   "shrink-0 rounded-none px-4 py-2 text-xs font-medium transition-colors",
-                  tab === t.id ? "bg-zinc-800/70 text-white" : "text-zinc-400 hover:bg-zinc-800/40 hover:text-zinc-200"
+                  tab === dt.id ? "bg-zinc-800/70 text-white" : "text-zinc-400 hover:bg-zinc-800/40 hover:text-zinc-200"
                 )}
               >
-                {t.label}
+                {t(dt.labelKey)}
               </button>
             ))}
           </div>
@@ -1020,7 +1080,7 @@ export const HelmPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
             {!detail && !detailError && (
               <div className="flex items-center gap-2 text-sm text-zinc-500">
                 <Loader2 className="h-4 w-4 animate-spin" />
-                Loading release details…
+                {t("kubernetes.helm.loadingDetail")}
               </div>
             )}
             {detail && tab === "values" && <Pre text={detail.values} />}
@@ -1061,11 +1121,12 @@ interface HistoryTableProps {
 }
 
 const HistoryTable: React.FC<HistoryTableProps> = ({ history, busy, onRollback }) => {
+  const { t } = useTranslation();
   const current = currentRevision(history);
   const rows = [...history].sort((a, b) => b.revision - a.revision);
 
   if (rows.length === 0) {
-    return <div className="text-sm text-zinc-500">No revisions recorded.</div>;
+    return <div className="text-sm text-zinc-500">{t("kubernetes.helm.noRevisions")}</div>;
   }
 
   return (
@@ -1093,7 +1154,7 @@ const HistoryTable: React.FC<HistoryTableProps> = ({ history, busy, onRollback }
                 onClick={() => onRollback(h.revision)}
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                Rollback
+                {t("kubernetes.helm.rollbackBtn")}
               </Button>
             )}
           </div>

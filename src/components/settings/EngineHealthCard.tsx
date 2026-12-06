@@ -21,35 +21,36 @@ import type {
   EngineDoctorReport,
   EngineHealth,
 } from "../../types";
+import { useTranslation, type TranslationKey } from "../../i18n";
 
 /** One colour language for checks and plugins, so the two lists read alike. */
 const TONE: Record<
   EngineHealth,
-  { border: string; bg: string; text: string; label: string }
+  { border: string; bg: string; text: string; labelKey: TranslationKey }
 > = {
   ok: {
     border: "border-emerald-500/30",
     bg: "bg-emerald-500/5",
     text: "text-emerald-400",
-    label: "Healthy",
+    labelKey: "settings.health.tone.ok",
   },
   warning: {
     border: "border-amber-500/30",
     bg: "bg-amber-500/5",
     text: "text-amber-400",
-    label: "Warning",
+    labelKey: "settings.health.tone.warning",
   },
   error: {
     border: "border-rose-500/30",
     bg: "bg-rose-500/5",
     text: "text-rose-400",
-    label: "Broken",
+    labelKey: "settings.health.tone.error",
   },
   missing: {
     border: "border-zinc-700/60",
     bg: "bg-zinc-900/40",
     text: "text-zinc-400",
-    label: "Not set up",
+    labelKey: "settings.health.tone.missing",
   },
 };
 
@@ -71,6 +72,7 @@ const HealthIcon: React.FC<{ health: EngineHealth; className?: string }> = ({
 
 /** A plugin row — containerd logs these one per line at startup. */
 const PluginRow: React.FC<{ plugin: ContainerdPlugin }> = ({ plugin }) => {
+  const { t } = useTranslation();
   const tone = TONE[plugin.health];
   // `io.containerd.grpc.v1.leases` → `grpc.v1.leases`; the prefix is noise.
   const shortId = plugin.id.replace(/^io\.containerd\./, "");
@@ -86,7 +88,7 @@ const PluginRow: React.FC<{ plugin: ContainerdPlugin }> = ({ plugin }) => {
         )}
       </div>
       <span className={`text-[10px] uppercase font-semibold ${tone.text} shrink-0`}>
-        {tone.label}
+        {t(tone.labelKey)}
       </span>
     </div>
   );
@@ -103,6 +105,7 @@ const CheckRow: React.FC<{
   running: boolean;
   onRepair: (id: string) => void;
 }> = ({ check, busy, running, onRepair }) => {
+  const { t } = useTranslation();
   const tone = TONE[check.health];
   return (
     <div className={`rounded-none border px-3 py-2.5 ${tone.border} ${tone.bg}`}>
@@ -113,14 +116,14 @@ const CheckRow: React.FC<{
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-sm font-medium text-white">{check.label}</span>
               <span className={`text-[10px] uppercase font-semibold ${tone.text}`}>
-                {tone.label}
+                {t(tone.labelKey)}
               </span>
               {check.auto && (
                 <span
                   className="text-[10px] uppercase font-semibold text-cyan-400/80"
-                  title="Applied automatically before every engine start"
+                  title={t("settings.health.autoTitle")}
                 >
-                  auto
+                  {t("settings.health.autoBadge")}
                 </span>
               )}
             </div>
@@ -143,14 +146,14 @@ const CheckRow: React.FC<{
             disabled={busy}
             onClick={() => onRepair(check.id)}
             className="shrink-0 whitespace-nowrap"
-            title={`Repair: ${check.label}`}
+            title={t("settings.health.repairTitle", { label: check.label })}
           >
             {running ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
             ) : (
               <Wrench className="w-3.5 h-3.5" />
             )}
-            <span>Repair</span>
+            <span>{t("settings.health.repair")}</span>
           </Button>
         )}
       </div>
@@ -170,6 +173,7 @@ const CheckRow: React.FC<{
  */
 export const EngineHealthCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0 }) => {
   const toast = useToast();
+  const { t } = useTranslation();
   const [report, setReport] = useState<EngineDoctorReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -217,20 +221,22 @@ export const EngineHealthCard: React.FC<{ refreshKey?: number }> = ({ refreshKey
       const failed = result.failed.length;
       if (failed === 0 && fixed > 0) {
         toast.success(
-          "Engine repaired",
-          `${fixed} check${fixed === 1 ? "" : "s"} fixed. Restart the engine to pick up the change.`
+          t("settings.health.toastRepairedTitle"),
+          fixed === 1
+            ? t("settings.health.toastRepairedOne")
+            : t("settings.health.toastRepairedMany", { count: fixed })
         );
       } else if (failed > 0) {
         toast.error(
-          "Repair incomplete",
+          t("settings.health.toastIncomplete"),
           result.failed.map(([id, why]) => `${id}: ${why}`).join("\n")
         );
       } else {
-        toast.info("Nothing to repair", "No check needed a fix.");
+        toast.info(t("settings.health.toastNothing"), t("settings.health.toastNothingBody"));
       }
       await load();
     } catch (e) {
-      toast.error("Repair failed", String(e));
+      toast.error(t("settings.health.toastFailed"), String(e));
     } finally {
       setRepairing(null);
       setRepairingAll(false);
@@ -250,12 +256,10 @@ export const EngineHealthCard: React.FC<{ refreshKey?: number }> = ({ refreshKey
         <div className="min-w-0 flex-1">
           <h4 className="text-sm font-semibold text-white flex items-center gap-2">
             <Stethoscope className="w-4 h-4 text-cyan-400 shrink-0" />
-            Engine Health &amp; Self-Repair
+            {t("settings.health.title")}
           </h4>
           <p className="text-xs text-zinc-500 mt-1">
-            Checks the engine's install, data root, snapshotter links and containerd
-            plugins. Repairs never delete images or containers, and the same safe
-            fixes run automatically before every engine start.
+            {t("settings.health.subtitle")}
           </p>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -264,11 +268,11 @@ export const EngineHealthCard: React.FC<{ refreshKey?: number }> = ({ refreshKey
             size="sm"
             onClick={load}
             disabled={loading || busy}
-            title="Run the checks again"
+            title={t("settings.health.recheckTitle")}
             className="whitespace-nowrap"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
-            <span>Re-check</span>
+            <span>{t("settings.health.recheck")}</span>
           </Button>
           {needsRepair.length > 0 && (
             <Button
@@ -277,14 +281,14 @@ export const EngineHealthCard: React.FC<{ refreshKey?: number }> = ({ refreshKey
               onClick={() => runRepair(needsRepair.map((c) => c.id))}
               disabled={busy}
               className="whitespace-nowrap"
-              title="Repair every failing check"
+              title={t("settings.health.repairAllTitle")}
             >
               {repairingAll ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
               ) : (
                 <Wrench className="w-4 h-4" />
               )}
-              <span>Repair {needsRepair.length}</span>
+              <span>{t("settings.health.repairCount", { count: needsRepair.length })}</span>
             </Button>
           )}
         </div>
@@ -292,22 +296,22 @@ export const EngineHealthCard: React.FC<{ refreshKey?: number }> = ({ refreshKey
 
       {remoteActive && (
         <div className="rounded-none border border-zinc-700/60 bg-zinc-900/40 px-3 py-2 text-xs text-zinc-400">
-          A remote endpoint is active, so the bundled engine is not the one in use.
-          Switch back to the bundled engine in <span className="text-zinc-300">Endpoints</span>{" "}
-          above to diagnose and repair it.
+          {t("settings.health.remoteBefore")}
+          <span className="text-zinc-300">{t("settings.health.remoteHighlight")}</span>
+          {t("settings.health.remoteAfter")}
         </div>
       )}
 
       {error && (
         <div className="rounded-none border border-rose-500/30 bg-rose-500/5 px-3 py-2 text-xs text-rose-300 break-words">
-          Could not run the engine checks: {error}
+          {t("settings.health.checkError", { error })}
         </div>
       )}
 
       {loading && !report ? (
         <div className="flex items-center gap-2 py-3 text-xs text-zinc-500">
           <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          Inspecting the engine…
+          {t("settings.health.inspecting")}
         </div>
       ) : remoteActive ? null : report ? (
         <>
@@ -317,16 +321,16 @@ export const EngineHealthCard: React.FC<{ refreshKey?: number }> = ({ refreshKey
           >
             <span className={`flex items-center gap-1.5 font-medium ${tone.text}`}>
               <HealthIcon health={report.health} className="w-4 h-4" />
-              {report.health === "ok" ? "All checks passed" : tone.label}
+              {report.health === "ok" ? t("settings.health.allPassed") : t(tone.labelKey)}
             </span>
             <span className="text-zinc-500">
-              Engine{" "}
+              {t("settings.health.engineLabel")}{" "}
               <span className={report.engine_running ? "text-emerald-400" : "text-zinc-400"}>
-                {report.engine_running ? "running" : "stopped"}
+                {report.engine_running ? t("settings.health.engineRunning") : t("settings.health.engineStopped")}
               </span>
             </span>
             <span className="font-mono text-[11px] text-zinc-500 truncate max-w-full" title={report.data_root}>
-              data root: {report.data_root}
+              {t("settings.health.dataRootPrefix", { path: report.data_root })}
             </span>
           </div>
 
@@ -356,15 +360,15 @@ export const EngineHealthCard: React.FC<{ refreshKey?: number }> = ({ refreshKey
                 ) : (
                   <ChevronRight className="w-4 h-4 text-zinc-400" />
                 )}
-                Containerd plugins
+                {t("settings.health.pluginsTitle")}
                 <span className="text-xs font-normal text-zinc-500">
                   {report.plugins.length === 0
-                    ? "no plugin data yet"
-                    : `${report.plugins.length} probed${
+                    ? t("settings.health.pluginsNone")
+                    : `${t("settings.health.pluginsProbed", { count: report.plugins.length })}${
                         failingPlugins.length > 0
-                          ? `, ${failingPlugins.length} broken`
+                          ? t("settings.health.pluginsBrokenSuffix", { count: failingPlugins.length })
                           : warningPlugins.length > 0
-                            ? `, ${warningPlugins.length} optional skipped`
+                            ? t("settings.health.pluginsSkippedSuffix", { count: warningPlugins.length })
                             : ""
                       }`}
                 </span>
@@ -372,12 +376,12 @@ export const EngineHealthCard: React.FC<{ refreshKey?: number }> = ({ refreshKey
               {failingPlugins.length > 0 ? (
                 <span className="flex items-center gap-1 text-[11px] text-rose-400 shrink-0">
                   <XCircle className="w-3.5 h-3.5" />
-                  {failingPlugins.length} broken
+                  {t("settings.health.pluginsBrokenCount", { count: failingPlugins.length })}
                 </span>
               ) : warningPlugins.length > 0 ? (
-                <span className="flex items-center gap-1 text-[11px] text-zinc-400 shrink-0" title="Optional platform snapshotters skipped">
+                <span className="flex items-center gap-1 text-[11px] text-zinc-400 shrink-0" title={t("settings.health.pluginsSkippedTitle")}>
                   <Info className="w-3.5 h-3.5 text-zinc-400" />
-                  {warningPlugins.length} skipped
+                  {t("settings.health.pluginsSkippedCount", { count: warningPlugins.length })}
                 </span>
               ) : null}
             </button>
@@ -386,8 +390,7 @@ export const EngineHealthCard: React.FC<{ refreshKey?: number }> = ({ refreshKey
               <div className="border-t border-zinc-800 px-3 py-2">
                 {report.plugins.length === 0 ? (
                   <p className="py-2 text-xs text-zinc-500">
-                    The engine has not logged its plugin startup yet. Start the engine
-                    and re-check.
+                    {t("settings.health.pluginsEmpty")}
                   </p>
                 ) : (
                   <div className="divide-y divide-zinc-800/60">

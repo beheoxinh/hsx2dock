@@ -29,6 +29,7 @@ import {
 import { lintGutter, setDiagnostics, type Diagnostic } from "@codemirror/lint";
 import { tags as t } from "@lezer/highlight";
 import { composeSuggestions } from "../../lib/composeSchema";
+import { useTranslation } from "../../i18n";
 
 export interface YamlEditorHandle {
   /** Moves the cursor to a 1-based line, scrolls it into view and focuses the editor. */
@@ -130,9 +131,11 @@ function composeCompletionSource(ctx: CompletionContext): CompletionResult | nul
  * pushed in without echoing back.
  */
 export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function YamlEditor(
-  { value, onChange, onSave, readOnly = false, errorLine = null, errorMessage = "", ariaLabel = "Compose file" },
+  { value, onChange, onSave, readOnly = false, errorLine = null, errorMessage = "", ariaLabel },
   ref
 ) {
+  const { t } = useTranslation();
+  const effectiveAriaLabel = ariaLabel ?? t("compose.config.editorAria");
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   // The listeners are created once, so they read the latest callbacks through refs.
@@ -162,7 +165,7 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
       syntaxHighlighting(highlight),
       search({ top: true }),
       theme,
-      EditorView.contentAttributes.of({ "aria-label": ariaLabel }),
+      EditorView.contentAttributes.of({ "aria-label": effectiveAriaLabel }),
     ];
     if (readOnly) {
       extensions.push(
@@ -206,7 +209,7 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
       viewRef.current = null;
     };
     // `value` is read once here; later changes are pushed by the effect below.
-  }, [readOnly, ariaLabel]);
+  }, [readOnly, effectiveAriaLabel]);
 
   useEffect(() => {
     const view = viewRef.current;

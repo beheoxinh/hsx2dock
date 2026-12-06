@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { formatBytes } from "../../lib/utils";
+import { useTranslation } from "../../i18n";
 
 interface Segment {
   label: string;
@@ -20,6 +21,7 @@ const DonutChartImpl: React.FC<DonutChartProps> = ({
   total,
   centerLabel,
 }) => {
+  const { t } = useTranslation();
   const ref = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState(120);
 
@@ -128,7 +130,7 @@ const DonutChartImpl: React.FC<DonutChartProps> = ({
             );
           })
         ) : (
-          <div className="text-xs text-zinc-600">No data</div>
+          <div className="text-xs text-zinc-600">{t("dashboard.charts.noData")}</div>
         )}
       </div>
     </div>

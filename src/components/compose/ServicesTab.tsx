@@ -26,6 +26,7 @@ import { api } from "../../lib/api";
 import { publishedPorts, type ComposeServiceRow } from "../../lib/composeProject";
 import { cn, formatBytes } from "../../lib/utils";
 import type { ComposeImageUpdate, ComposeServiceAction, ContainerStats, GatewayRoute } from "../../types";
+import { useTranslation } from "../../i18n";
 
 export interface ServicesTabProps {
   rows: ComposeServiceRow[];
@@ -45,15 +46,23 @@ export interface ServicesTabProps {
   onBuild: (row: ComposeServiceRow) => Promise<boolean>;
 }
 
-function rowState(row: ComposeServiceRow): { dot: string; label: string } {
+function rowState(
+  row: ComposeServiceRow,
+  t: ReturnType<typeof useTranslation>["t"],
+  translateStatus: ReturnType<typeof useTranslation>["translateStatus"]
+): { dot: string; label: string } {
   if (row.containers.length === 0)
     return row.optional
-      ? { dot: "bg-zinc-700", label: "Not created (behind a profile)" }
-      : { dot: "bg-zinc-600", label: "Not created" };
-  if (row.running === row.containers.length) return { dot: "bg-emerald-400", label: "Running" };
-  if (row.running > 0) return { dot: "bg-amber-400", label: `${row.running}/${row.containers.length} running` };
-  const states = [...new Set(row.containers.map((c) => c.state))].join(", ");
-  return { dot: "bg-zinc-500", label: states || "Stopped" };
+      ? { dot: "bg-zinc-700", label: t("compose.services.state.notCreatedProfile") }
+      : { dot: "bg-zinc-600", label: t("compose.services.state.notCreated") };
+  if (row.running === row.containers.length) return { dot: "bg-emerald-400", label: t("common.status.running") };
+  if (row.running > 0)
+    return {
+      dot: "bg-amber-400",
+      label: t("compose.services.state.partial", { running: row.running, total: row.containers.length }),
+    };
+  const states = [...new Set(row.containers.map((c) => translateStatus(c.state)))].join(", ");
+  return { dot: "bg-zinc-500", label: states || t("common.status.stopped") };
 }
 
 function health(row: ComposeServiceRow): string {
@@ -87,7 +96,8 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
   onPull,
   onBuild,
 }) => {
-  const needFile = "Needs the project's compose file";
+  const { t, translateStatus } = useTranslation();
+  const needFile = t("compose.services.needFile");
   const canCheck = hasFile && Boolean(filePath);
   // Image status per service name; loaded when the tab opens (the backend caches it).
   const [updates, setUpdates] = useState<Record<string, ComposeImageUpdate>>({});
@@ -140,13 +150,13 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
     });
 
   if (rows.length === 0) {
-    return <p className="p-6 text-center text-sm text-zinc-500">No services.</p>;
+    return <p className="p-6 text-center text-sm text-zinc-500">{t("compose.services.empty")}</p>;
   }
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-center gap-2">
         <p className="min-w-0 flex-1 text-[11px] text-zinc-500">
-          Image status compares the registry digest with the local image (cached for 15 minutes).
+          {t("compose.services.cacheNote")}
         </p>
         {checkError && (
           <span className="max-w-[40%] truncate text-[11px] text-rose-300" title={checkError}>
@@ -154,7 +164,7 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
           </span>
         )}
         <IconAction
-          title="Check images against the registry now (bypasses the cache)"
+          title={t("compose.services.checkNowTitle")}
           onClick={() => void checkImages(true)}
           disabled={!canCheck || checking}
         >
@@ -163,17 +173,18 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
       </div>
     <div className="divide-y divide-zinc-800 border border-zinc-800">
         <div className="hidden grid-cols-[minmax(0,1.4fr)_5rem_minmax(0,1fr)_6rem_5rem_6rem_auto] gap-3 bg-zinc-900/60 px-3 py-1.5 text-[10px] uppercase tracking-wider text-zinc-500 lg:grid">
-          <span>Service</span>
-          <span>Replicas</span>
-          <span>Ports</span>
-          <span>Health</span>
-          <span>CPU</span>
-          <span>Memory</span>
-          <span className="text-right">Actions</span>
+          <span>{t("compose.services.col.service")}</span>
+          <span>{t("compose.services.col.replicas")}</span>
+          <span>{t("compose.services.col.ports")}</span>
+          <span>{t("compose.services.col.health")}</span>
+          <span>{t("compose.services.col.cpu")}</span>
+          <span>{t("compose.services.col.memory")}</span>
+          <span className="text-right">{t("compose.services.col.actions")}</span>
         </div>
         {rows.map((row) => {
-          const st = rowState(row);
+          const st = rowState(row, t, translateStatus);
           const h = health(row);
+          const healthLabel = h === "defined" ? t("compose.services.health.defined") : h ? translateStatus(h) : "";
           const ports = row.containers.length
             ? row.containers.flatMap((c) => publishedPorts(c.ports)).filter(
                 (p, i, all) => all.findIndex((q) => q.published === p.published && q.protocol === p.protocol) === i
@@ -208,8 +219,13 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
                       type="button"
                       onClick={() => toggleHealth(row.name)}
                       aria-expanded={healthOpen}
-                      aria-label={`${healthOpen ? "Hide" : "Show"} healthcheck of ${row.name}`}
-                      title={`${healthOpen ? "Hide" : "Show"} healthcheck details`}
+                      aria-label={t("compose.services.health.aria", {
+                        action: healthOpen ? t("compose.services.health.hide") : t("compose.services.health.show"),
+                        service: row.name,
+                      })}
+                      title={t("compose.services.health.title", {
+                        action: healthOpen ? t("compose.services.health.hide") : t("compose.services.health.show"),
+                      })}
                       className="flex h-5 w-5 shrink-0 items-center justify-center text-zinc-400 hover:text-zinc-100"
                     >
                       {healthOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
@@ -229,36 +245,42 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
                         {row.name}
                       </span>
                       {row.spec?.build && (
-                        <IconBadge tone="neutral" hint="Built from a Dockerfile (build:)">
+                        <IconBadge tone="neutral" hint={t("compose.services.badge.build")}>
                           <Hammer className="h-3 w-3" aria-hidden="true" />
                         </IconBadge>
                       )}
                       {row.optional && (
-                        <IconBadge tone="accent" hint={`Profiles: ${row.spec!.profiles.join(", ")}`}>
+                        <IconBadge
+                          tone="accent"
+                          hint={t("compose.services.badge.profiles", { profiles: row.spec!.profiles.join(", ") })}
+                        >
                           <Tag className="h-3 w-3" aria-hidden="true" />
                         </IconBadge>
                       )}
                       {!row.spec && (
-                        <IconBadge tone="warning" hint="Not in the compose file (orphaned or the file is unknown)">
+                        <IconBadge tone="warning" hint={t("compose.services.badge.orphan")}>
                           <Box className="h-3 w-3" aria-hidden="true" />
                         </IconBadge>
                       )}
                       {/* Registry check: "local" and "current" need no badge. */}
                       {img?.status === "update" && (
-                        <IconBadge tone="warning" hint="Registry has a newer image (digest differs)">
+                        <IconBadge tone="warning" hint={t("compose.services.badge.update")}>
                           <ArrowUpCircle className="h-3 w-3" aria-hidden="true" />
                         </IconBadge>
                       )}
                       {img?.status === "missing" && (
                         <span
                           className="shrink-0 border border-zinc-700 px-1 font-mono text-[10px] text-zinc-400"
-                          title="The image is not on this machine yet"
+                          title={t("compose.services.badge.notPulledTitle")}
                         >
-                          not pulled
+                          {t("compose.services.badge.notPulled")}
                         </span>
                       )}
                       {img?.status === "error" && (
-                        <IconBadge tone="muted" hint={`Registry check failed: ${img.error}`}>
+                        <IconBadge
+                          tone="muted"
+                          hint={t("compose.services.badge.checkError", { error: img.error ?? "" })}
+                        >
                           <CloudOff className="h-3 w-3" aria-hidden="true" />
                         </IconBadge>
                       )}
@@ -270,7 +292,11 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
                             key={r.id}
                             type="button"
                             onClick={() => openUrl(url)}
-                            title={`Exposed at ${url} → ${r.target}${r.enabled ? "" : " (disabled)"}`}
+                            title={t("compose.services.exposedTitle", {
+                              url,
+                              target: r.target,
+                              disabled: r.enabled ? "" : t("compose.services.exposedDisabled"),
+                            })}
                             className="inline-flex max-w-[12rem] items-center gap-1 rounded-none border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300 hover:bg-indigo-500/20"
                           >
                             <Globe className="h-3 w-3 shrink-0" />
@@ -284,7 +310,14 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
                     </p>
                   </div>
                 </div>
-                <span className="font-mono text-zinc-300" title={`${row.running} running of ${row.containers.length} containers; the file asks for ${replicasWanted}`}>
+                <span
+                  className="font-mono text-zinc-300"
+                  title={t("compose.services.replicasTitle", {
+                    running: row.running,
+                    total: row.containers.length,
+                    wanted: replicasWanted,
+                  })}
+                >
                   {row.running}/{row.containers.length || replicasWanted}
                 </span>
                 <span className="flex min-w-0 flex-wrap gap-1">
@@ -292,7 +325,11 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
                     ? ports.map((p) => <PortChip key={`${p.published}/${p.protocol}`} port={p} small />)
                     : declaredPorts.length > 0
                       ? declaredPorts.map((p) => (
-                          <span key={`${p.published}-${p.target}-${p.protocol}`} className="font-mono text-[10px] text-zinc-500" title="Declared, not running">
+                          <span
+                            key={`${p.published}-${p.target}-${p.protocol}`}
+                            className="font-mono text-[10px] text-zinc-500"
+                            title={t("compose.services.declaredNotRunning")}
+                          >
                             {p.published}→{p.target}{p.protocol !== "tcp" ? `/${p.protocol}` : ""}
                           </span>
                         ))
@@ -302,7 +339,7 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
                   {h ? (
                     <>
                       <HeartPulse className="h-3 w-3" aria-hidden="true" />
-                      {h}
+                      {healthLabel}
                     </>
                   ) : (
                     "—"
@@ -312,16 +349,16 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
                 <span className="font-mono text-zinc-300">{sampled ? formatBytes(mem) : "—"}</span>
                 <div className="flex flex-wrap items-center justify-end gap-1">
                   {running ? (
-                    <IconAction title={`Stop ${row.name}`} onClick={() => onAction(row, "stop")} disabled={busy}>
+                    <IconAction title={t("compose.services.action.stop", { name: row.name })} onClick={() => onAction(row, "stop")} disabled={busy}>
                       <Square className="h-3.5 w-3.5" />
                     </IconAction>
                   ) : row.containers.length > 0 ? (
-                    <IconAction title={`Start ${row.name}`} onClick={() => onAction(row, "start")} disabled={busy} className="text-emerald-300">
+                    <IconAction title={t("compose.services.action.start", { name: row.name })} onClick={() => onAction(row, "start")} disabled={busy} className="text-emerald-300">
                       <Play className="h-3.5 w-3.5" />
                     </IconAction>
                   ) : (
                     <IconAction
-                      title={hasFile ? `Create and start ${row.name}` : needFile}
+                      title={hasFile ? t("compose.services.action.up", { name: row.name }) : needFile}
                       onClick={() => onAction(row, "up")}
                       disabled={busy || !hasFile}
                       className="text-emerald-300"
@@ -331,7 +368,7 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
                   )}
                   {row.spec?.build ? (
                     <IconAction
-                      title={hasFile ? `Build the image of ${row.name} (build:)` : needFile}
+                      title={hasFile ? t("compose.services.action.build", { name: row.name }) : needFile}
                       onClick={() => void onBuild(row)}
                       disabled={busy || !hasFile}
                     >
@@ -339,7 +376,7 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
                     </IconAction>
                   ) : row.spec ? (
                     <IconAction
-                      title={hasFile ? `Pull the image of ${row.name}` : needFile}
+                      title={hasFile ? t("compose.services.action.pull", { name: row.name }) : needFile}
                       onClick={() => void onPull(row).then((ok) => ok && void checkImages(true))}
                       disabled={busy || !hasFile}
                       className={img?.status === "update" ? "border-amber-500/60 text-amber-300" : undefined}
@@ -347,11 +384,11 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
                       <Download className="h-3.5 w-3.5" />
                     </IconAction>
                   ) : null}
-                  <IconAction title={`Restart ${row.name}`} onClick={() => onAction(row, "restart")} disabled={busy || !running}>
+                  <IconAction title={t("compose.services.action.restart", { name: row.name })} onClick={() => onAction(row, "restart")} disabled={busy || !running}>
                     <RotateCw className="h-3.5 w-3.5" />
                   </IconAction>
                   <IconAction
-                    title={hasFile ? `Recreate ${row.name} (new container from the current file and image)` : needFile}
+                    title={hasFile ? t("compose.services.action.recreate", { name: row.name }) : needFile}
                     onClick={() => onAction(row, "recreate")}
                     disabled={busy || !hasFile || !row.spec}
                   >
@@ -362,21 +399,25 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
                       !hasFile
                         ? needFile
                         : row.spec?.container_name
-                          ? "A fixed container_name allows only one replica"
-                          : `Scale ${row.name}`
+                          ? t("compose.services.action.scaleFixed")
+                          : t("compose.services.action.scale", { name: row.name })
                     }
                     onClick={() => onScale(row)}
                     disabled={busy || !hasFile || !row.spec || Boolean(row.spec?.container_name)}
                   >
                     <Scaling className="h-3.5 w-3.5" />
                   </IconAction>
-                  <IconAction title={`Logs of ${row.name}`} onClick={() => onLogs(row)} disabled={row.containers.length === 0}>
+                  <IconAction title={t("compose.services.action.logs", { name: row.name })} onClick={() => onLogs(row)} disabled={row.containers.length === 0}>
                     <ScrollText className="h-3.5 w-3.5" />
                   </IconAction>
-                  <IconAction title={running ? `Shell into ${row.name}` : "Start the service to open a shell"} onClick={() => onTerminal(row)} disabled={!running}>
+                  <IconAction
+                    title={running ? t("compose.services.action.shell", { name: row.name }) : t("compose.services.action.shellStopped")}
+                    onClick={() => onTerminal(row)}
+                    disabled={!running}
+                  >
                     <TerminalSquare className="h-3.5 w-3.5" />
                   </IconAction>
-                  <IconAction title={`Expose ${row.name} on a domain through the gateway`} onClick={() => onExpose(row)}>
+                  <IconAction title={t("compose.services.action.expose", { name: row.name })} onClick={() => onExpose(row)}>
                     <Globe className="h-3.5 w-3.5" />
                   </IconAction>
                 </div>

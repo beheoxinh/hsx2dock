@@ -5,6 +5,7 @@
  * shows. No React, no Tauri — the store in `binaryUpdates.ts` wires it up.
  */
 import type { InstallProgress, UpdateTarget } from "../types";
+import { t } from "../i18n/core.ts";
 
 export type RunStatus = "running" | "done" | "error";
 
@@ -103,17 +104,22 @@ export interface BinaryStatus {
 /** The badge an update panel shows; an install in flight wins over everything. */
 export function binaryStatus(s: BinaryState): BinaryStatus {
   if (s.installing || s.run?.status === "running") {
-    const pct = s.run?.fraction != null ? ` ${Math.round(s.run.fraction * 100)}%` : "";
-    return { kind: "updating", label: `Updating${pct}` };
+    if (s.run?.fraction != null) {
+      return {
+        kind: "updating",
+        label: t("settings.binary.status.updatingPct", { pct: Math.round(s.run.fraction * 100) }),
+      };
+    }
+    return { kind: "updating", label: t("settings.binary.status.updating") };
   }
-  if (s.checking && !s.info) return { kind: "checking", label: "Checking…" };
+  if (s.checking && !s.info) return { kind: "checking", label: t("settings.binary.status.checking") };
   if (s.info) {
-    if (!s.info.installed) return { kind: "missing", label: "Not installed" };
-    if (s.info.updateAvailable) return { kind: "update", label: "Update available" };
-    return { kind: "current", label: "Up to date" };
+    if (!s.info.installed) return { kind: "missing", label: t("settings.binary.status.notInstalled") };
+    if (s.info.updateAvailable) return { kind: "update", label: t("settings.binary.status.updateAvailable") };
+    return { kind: "current", label: t("settings.binary.status.upToDate") };
   }
-  if (s.checkError) return { kind: "failed", label: "Check failed" };
-  return { kind: "unknown", label: "Not checked" };
+  if (s.checkError) return { kind: "failed", label: t("settings.binary.status.checkFailed") };
+  return { kind: "unknown", label: t("settings.binary.status.notChecked") };
 }
 
 /** True when the panel should offer its install/update button. */
@@ -124,12 +130,12 @@ export function canApply(s: BinaryState): boolean {
 /** "just now", "5 min ago", "2 h ago" — for the "checked …" hint. */
 export function ago(then: number, now: number): string {
   const s = Math.max(0, Math.round((now - then) / 1000));
-  if (s < 45) return "just now";
+  if (s < 45) return t("settings.binary.ago.justNow");
   const m = Math.round(s / 60);
-  if (m < 60) return `${m} min ago`;
+  if (m < 60) return t("settings.binary.ago.minutes", { n: m });
   const h = Math.round(m / 60);
-  if (h < 48) return `${h} h ago`;
-  return `${Math.round(h / 24)} d ago`;
+  if (h < 48) return t("settings.binary.ago.hours", { n: h });
+  return t("settings.binary.ago.days", { n: Math.round(h / 24) });
 }
 
 /** Strips a leading `v` so every panel prints versions the same way. */
@@ -138,9 +144,9 @@ export const bareVersion = (v: string | null | undefined): string | null => (v ?
 /** Human message for the errors release checks usually hit. */
 export function humanCheckError(e: unknown): string {
   const s = String(e);
-  if (/403|forbidden|rate/i.test(s) && /github/i.test(s)) return "GitHub refused the request (rate limited). Try again later.";
-  if (/429/.test(s)) return "Rate limited by the release server. Try again later.";
-  if (/timeout|timed out/i.test(s)) return "Request timed out. Check your connection.";
-  if (/network|connect|dns/i.test(s)) return "Network error. Check your connection.";
+  if (/403|forbidden|rate/i.test(s) && /github/i.test(s)) return t("settings.binary.error.githubRateLimit");
+  if (/429/.test(s)) return t("settings.binary.error.rateLimit");
+  if (/timeout|timed out/i.test(s)) return t("settings.binary.error.timeout");
+  if (/network|connect|dns/i.test(s)) return t("settings.binary.error.network");
   return s;
 }

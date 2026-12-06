@@ -1,6 +1,7 @@
 import React from "react";
 import { Card } from "../ui/Card";
 import { Skeleton } from "../ui/Skeleton";
+import { useTranslation } from "../../i18n";
 
 /**
  * Loading placeholder for one container card.
@@ -86,8 +87,10 @@ export const GroupCardSkeleton: React.FC<{
  * Whole Containers screen body while the first snapshot is in flight:
  * compose folders, then a user group, then the isolated bucket.
  */
-export const ContainerGroupsSkeleton: React.FC = () => (
-  <div className="space-y-3" aria-busy="true" aria-label="Loading containers">
+export const ContainerGroupsSkeleton: React.FC = () => {
+  const { t } = useTranslation();
+  return (
+  <div className="space-y-3" aria-busy="true" aria-label={t("containers.page.loadingAria")}>
     <GroupCardSkeleton members={2} />
     <GroupCardSkeleton members={1} />
     <Card aria-hidden="true" className="p-4 space-y-3">
@@ -107,4 +110,5 @@ export const ContainerGroupsSkeleton: React.FC = () => (
       </div>
     </Card>
   </div>
-);
+  );
+};

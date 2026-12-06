@@ -5,6 +5,7 @@ import { Switch } from "../ui/Switch";
 import { api } from "../../lib/api";
 import { useToast } from "../ui/Toast";
 import type { ComposeAlertPrefs, ComposeProjectInfo, K8sAlertPrefs, KindCluster, NotificationPrefs } from "../../types";
+import { useTranslation, type TranslationKey } from "../../i18n";
 
 /** Matches the Rust `NotificationPrefs::default()` — all notifications on. */
 const DEFAULTS: NotificationPrefs = {
@@ -15,31 +16,31 @@ const DEFAULTS: NotificationPrefs = {
   tray_hidden: true,
 };
 
-const ROWS: { key: keyof NotificationPrefs; label: string; desc: string }[] = [
+const ROWS: { key: keyof NotificationPrefs; labelKey: TranslationKey; descKey: TranslationKey }[] = [
   {
     key: "build_done",
-    label: "Image builds",
-    desc: "A build finished — succeeded, failed or was cancelled.",
+    labelKey: "settings.notifications.row.buildDone.label",
+    descKey: "settings.notifications.row.buildDone.desc",
   },
   {
     key: "transfer_done",
-    label: "Pull & push",
-    desc: "An image finished downloading or uploading.",
+    labelKey: "settings.notifications.row.transferDone.label",
+    descKey: "settings.notifications.row.transferDone.desc",
   },
   {
     key: "engine_state",
-    label: "Engine status",
-    desc: "The Docker engine started, stopped, or died unexpectedly.",
+    labelKey: "settings.notifications.row.engineState.label",
+    descKey: "settings.notifications.row.engineState.desc",
   },
   {
     key: "kind_events",
-    label: "Kubernetes clusters",
-    desc: "A kind cluster was created or deleted.",
+    labelKey: "settings.notifications.row.kindEvents.label",
+    descKey: "settings.notifications.row.kindEvents.desc",
   },
   {
     key: "tray_hidden",
-    label: "Hidden to tray",
-    desc: "The window was closed into the tray — a reminder that the app and engine are still running.",
+    labelKey: "settings.notifications.row.trayHidden.label",
+    descKey: "settings.notifications.row.trayHidden.desc",
   },
 ];
 
@@ -59,14 +60,18 @@ const K8S_DEFAULTS: K8sAlertPrefs = {
 /** Used when the config has no `compose_alerts` yet (matches the backend defaults). */
 const COMPOSE_DEFAULTS: ComposeAlertPrefs = { enabled: true, muted_projects: [] };
 
-const K8S_ROWS: { key: keyof Omit<K8sAlertPrefs, "enabled" | "muted_clusters">; label: string; desc: string }[] = [
-  { key: "crash_loop", label: "Crash loops", desc: "A pod keeps restarting in a crash loop." },
-  { key: "image_pull", label: "Image pull failures", desc: "A pod cannot pull its image." },
-  { key: "oom", label: "Out-of-memory kills", desc: "A container was killed for exceeding its memory limit." },
-  { key: "restart_spike", label: "Restart spikes", desc: "Containers restarted many times in a short window." },
-  { key: "node_not_ready", label: "Node not ready", desc: "A cluster node stopped reporting ready." },
-  { key: "api_down", label: "API server down", desc: "The cluster's API server stopped answering." },
-  { key: "pvc_pending", label: "Pending volume claims", desc: "A persistent volume claim stays unbound." },
+const K8S_ROWS: {
+  key: keyof Omit<K8sAlertPrefs, "enabled" | "muted_clusters">;
+  labelKey: TranslationKey;
+  descKey: TranslationKey;
+}[] = [
+  { key: "crash_loop", labelKey: "settings.notifications.k8s.crashLoop.label", descKey: "settings.notifications.k8s.crashLoop.desc" },
+  { key: "image_pull", labelKey: "settings.notifications.k8s.imagePull.label", descKey: "settings.notifications.k8s.imagePull.desc" },
+  { key: "oom", labelKey: "settings.notifications.k8s.oom.label", descKey: "settings.notifications.k8s.oom.desc" },
+  { key: "restart_spike", labelKey: "settings.notifications.k8s.restartSpike.label", descKey: "settings.notifications.k8s.restartSpike.desc" },
+  { key: "node_not_ready", labelKey: "settings.notifications.k8s.nodeNotReady.label", descKey: "settings.notifications.k8s.nodeNotReady.desc" },
+  { key: "api_down", labelKey: "settings.notifications.k8s.apiDown.label", descKey: "settings.notifications.k8s.apiDown.desc" },
+  { key: "pvc_pending", labelKey: "settings.notifications.k8s.pvcPending.label", descKey: "settings.notifications.k8s.pvcPending.desc" },
 ];
 
 /**
@@ -76,6 +81,7 @@ const K8S_ROWS: { key: keyof Omit<K8sAlertPrefs, "enabled" | "muted_clusters">; 
  */
 export const NotificationsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0 }) => {
   const toast = useToast();
+  const { t } = useTranslation();
   const [prefs, setPrefs] = useState<NotificationPrefs | null>(null);
   const [busy, setBusy] = useState(false);
   const [clusters, setClusters] = useState<KindCluster[]>([]);
@@ -116,13 +122,14 @@ export const NotificationsCard: React.FC<{ refreshKey?: number }> = ({ refreshKe
       setBusy(true);
       const updated = await patchNotifications((live) => ({ ...live, [key]: nextVal }));
       setPrefs(updated);
+      const row = ROWS.find((r) => r.key === key);
       toast.success(
-        nextVal ? "Notifications enabled" : "Notifications muted",
-        ROWS.find((r) => r.key === key)?.label ?? ""
+        nextVal ? t("settings.notifications.enabledToast") : t("settings.notifications.mutedToast"),
+        row ? t(row.labelKey) : ""
       );
     } catch (e) {
       setPrefs((prev) => (prev ? { ...prev, [key]: !nextVal } : prev));
-      toast.error("Could not save notification settings", String(e));
+      toast.error(t("settings.notifications.saveError"), String(e));
     } finally {
       setBusy(false);
     }
@@ -143,7 +150,7 @@ export const NotificationsCard: React.FC<{ refreshKey?: number }> = ({ refreshKe
       toast.success(okTitle);
     } catch (e) {
       setPrefs((cur) => (cur ? { ...cur, k8s_alerts: prevK8s } : cur));
-      toast.error("Could not save Kubernetes alert settings", String(e));
+      toast.error(t("settings.notifications.k8s.saveError"), String(e));
     } finally {
       setBusy(false);
     }
@@ -153,11 +160,17 @@ export const NotificationsCard: React.FC<{ refreshKey?: number }> = ({ refreshKe
     const name = addName;
     if (!name || k8s.muted_clusters.includes(name)) return;
     setAddName("");
-    await saveK8s({ ...k8s, muted_clusters: [...k8s.muted_clusters, name] }, `Alerts muted for ${name}`);
+    await saveK8s(
+      { ...k8s, muted_clusters: [...k8s.muted_clusters, name] },
+      t("settings.notifications.mutedForToast", { name })
+    );
   };
 
   const removeMuted = (name: string) =>
-    saveK8s({ ...k8s, muted_clusters: k8s.muted_clusters.filter((n) => n !== name) }, `Alerts unmuted for ${name}`);
+    saveK8s(
+      { ...k8s, muted_clusters: k8s.muted_clusters.filter((n) => n !== name) },
+      t("settings.notifications.unmutedForToast", { name })
+    );
 
   const compose: ComposeAlertPrefs = { ...COMPOSE_DEFAULTS, ...(prefs?.compose_alerts ?? {}) };
 
@@ -173,7 +186,7 @@ export const NotificationsCard: React.FC<{ refreshKey?: number }> = ({ refreshKe
       toast.success(okTitle);
     } catch (e) {
       setPrefs((cur) => (cur ? { ...cur, compose_alerts: prevCompose } : cur));
-      toast.error("Could not save Compose alert settings", String(e));
+      toast.error(t("settings.notifications.compose.saveError"), String(e));
     } finally {
       setBusy(false);
     }
@@ -191,10 +204,9 @@ export const NotificationsCard: React.FC<{ refreshKey?: number }> = ({ refreshKe
           <Bell className="w-4 h-4 text-blue-400" />
         </div>
         <div>
-          <h3 className="font-semibold text-white">Notifications</h3>
+          <h3 className="font-semibold text-white">{t("settings.notifications.title")}</h3>
           <p className="text-xs text-zinc-400 mt-1">
-            Desktop alerts for background work and window events. The tray menu
-            mirrors these toggles, so either place works.
+            {t("settings.notifications.subtitle")}
           </p>
         </div>
       </div>
@@ -202,17 +214,18 @@ export const NotificationsCard: React.FC<{ refreshKey?: number }> = ({ refreshKe
       <div className="space-y-1">
         {ROWS.map((row) => {
           const on = prefs ? !!prefs[row.key] : !!DEFAULTS[row.key];
+          const label = t(row.labelKey);
           return (
             <div
               key={row.key}
               className="w-full flex items-center justify-between gap-4 px-3 py-2.5 rounded-none hover:bg-zinc-900/60 transition-colors"
             >
               <div className="min-w-0">
-                <span className="block text-sm text-white">{row.label}</span>
-                <span className="block text-xs text-zinc-500 mt-0.5">{row.desc}</span>
+                <span className="block text-sm text-white">{label}</span>
+                <span className="block text-xs text-zinc-500 mt-0.5">{t(row.descKey)}</span>
               </div>
               <Switch
-                label={row.label}
+                label={label}
                 hideLabel
                 checked={on}
                 disabled={!mutable || busy}
@@ -225,40 +238,57 @@ export const NotificationsCard: React.FC<{ refreshKey?: number }> = ({ refreshKe
 
       <div className="space-y-3 border-t border-zinc-800 pt-4">
         <div>
-          <h4 className="font-semibold text-white">Kubernetes alerts</h4>
+          <h4 className="font-semibold text-white">{t("settings.notifications.k8s.title")}</h4>
           <p className="mt-1 text-xs text-zinc-400">
-            Alerts come from the cluster watcher. A desktop notification is sent for each fresh alert.
+            {t("settings.notifications.k8s.subtitle")}
           </p>
         </div>
 
         <div className="divide-y divide-zinc-800 rounded-none border border-zinc-800">
           <div className="px-3 py-2.5">
             <Switch
-              label="Kubernetes alerts"
+              label={t("settings.notifications.k8s.title")}
               checked={k8s.enabled}
               disabled={!mutable || busy}
-              onChange={(next) => saveK8s({ ...k8s, enabled: next }, next ? "Kubernetes alerts enabled" : "Kubernetes alerts off")}
+              onChange={(next) =>
+                saveK8s(
+                  { ...k8s, enabled: next },
+                  next ? t("settings.notifications.k8s.enabledToast") : t("settings.notifications.k8s.offToast")
+                )
+              }
             />
-            <p className="mt-0.5 text-xs text-zinc-500">Master switch for every alert type below.</p>
+            <p className="mt-0.5 text-xs text-zinc-500">{t("settings.notifications.k8s.masterDesc")}</p>
           </div>
-          {K8S_ROWS.map((row) => (
-            <div key={row.key} className="px-3 py-2.5">
-              <Switch
-                label={row.label}
-                checked={k8s[row.key]}
-                disabled={!mutable || busy || !k8s.enabled}
-                onChange={(next) => saveK8s({ ...k8s, [row.key]: next }, `${row.label} ${next ? "enabled" : "muted"}`)}
-              />
-              <p className="mt-0.5 text-xs text-zinc-500">{row.desc}</p>
-            </div>
-          ))}
+          {K8S_ROWS.map((row) => {
+            const label = t(row.labelKey);
+            return (
+              <div key={row.key} className="px-3 py-2.5">
+                <Switch
+                  label={label}
+                  checked={k8s[row.key]}
+                  disabled={!mutable || busy || !k8s.enabled}
+                  onChange={(next) =>
+                    saveK8s(
+                      { ...k8s, [row.key]: next },
+                      next
+                        ? t("settings.notifications.k8s.rowEnabledToast", { label })
+                        : t("settings.notifications.k8s.rowMutedToast", { label })
+                    )
+                  }
+                />
+                <p className="mt-0.5 text-xs text-zinc-500">{t(row.descKey)}</p>
+              </div>
+            );
+          })}
         </div>
 
         <div className="space-y-2 rounded-none border border-zinc-800 p-3">
-          <h5 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">Muted clusters</h5>
-          <p className="text-xs text-zinc-500">Clusters listed here never send desktop alerts.</p>
+          <h5 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">
+            {t("settings.notifications.k8s.mutedTitle")}
+          </h5>
+          <p className="text-xs text-zinc-500">{t("settings.notifications.k8s.mutedDesc")}</p>
           {k8s.muted_clusters.length === 0 ? (
-            <p className="text-xs text-zinc-500">No cluster is muted.</p>
+            <p className="text-xs text-zinc-500">{t("settings.notifications.k8s.mutedEmpty")}</p>
           ) : (
             <ul className="divide-y divide-zinc-800 rounded-none border border-zinc-800">
               {k8s.muted_clusters.map((name) => (
@@ -270,7 +300,7 @@ export const NotificationsCard: React.FC<{ refreshKey?: number }> = ({ refreshKe
                     onClick={() => removeMuted(name)}
                     className="rounded-none px-2 py-1 text-xs text-rose-300 hover:bg-rose-500/10 disabled:opacity-40"
                   >
-                    Remove
+                    {t("common.app.remove")}
                   </button>
                 </li>
               ))}
@@ -278,13 +308,17 @@ export const NotificationsCard: React.FC<{ refreshKey?: number }> = ({ refreshKe
           )}
           <div className="flex gap-2">
             <select
-              aria-label="Cluster to mute"
+              aria-label={t("settings.notifications.k8s.selectAria")}
               value={addName}
               onChange={(e) => setAddName(e.target.value)}
               disabled={!mutable || busy || unmutedClusters.length === 0}
               className="h-9 min-w-0 flex-1 rounded-none border border-zinc-800 bg-zinc-950 px-3 text-sm text-white focus:border-blue-500 focus:outline-none disabled:opacity-60"
             >
-              <option value="">{unmutedClusters.length === 0 ? "No clusters to mute" : "Choose a cluster…"}</option>
+              <option value="">
+                {unmutedClusters.length === 0
+                  ? t("settings.notifications.k8s.noneToMute")
+                  : t("settings.notifications.k8s.chooseCluster")}
+              </option>
               {unmutedClusters.map((c) => (
                 <option key={c.name} value={c.name}>
                   {c.name}
@@ -297,7 +331,7 @@ export const NotificationsCard: React.FC<{ refreshKey?: number }> = ({ refreshKe
               onClick={() => void addMuted()}
               className="h-9 rounded-none border border-zinc-700 bg-zinc-800 px-4 text-sm text-zinc-100 hover:bg-zinc-700 disabled:opacity-40"
             >
-              Add
+              {t("common.app.add")}
             </button>
           </div>
         </div>
@@ -305,26 +339,30 @@ export const NotificationsCard: React.FC<{ refreshKey?: number }> = ({ refreshKe
 
       <div className="space-y-3 border-t border-zinc-800 pt-4">
         <div>
-          <h4 className="font-semibold text-white">Compose alerts</h4>
+          <h4 className="font-semibold text-white">{t("settings.notifications.compose.title")}</h4>
           <p className="mt-1 text-xs text-zinc-400">
-            A container of a Compose project crashed, keeps restarting, or turned unhealthy.
-            The Compose page always lists these; this switch only controls desktop notifications.
+            {t("settings.notifications.compose.subtitle")}
           </p>
         </div>
         <div className="rounded-none border border-zinc-800 px-3 py-2.5">
           <Switch
-            label="Compose alerts"
+            label={t("settings.notifications.compose.title")}
             checked={compose.enabled}
             disabled={!mutable || busy}
             onChange={(next) =>
-              saveCompose({ ...compose, enabled: next }, next ? "Compose alerts enabled" : "Compose alerts off")
+              saveCompose(
+                { ...compose, enabled: next },
+                next ? t("settings.notifications.compose.enabledToast") : t("settings.notifications.compose.offToast")
+              )
             }
           />
         </div>
         <div className="space-y-2 rounded-none border border-zinc-800 p-3">
-          <h5 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">Muted projects</h5>
+          <h5 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">
+            {t("settings.notifications.compose.mutedTitle")}
+          </h5>
           {compose.muted_projects.length === 0 ? (
-            <p className="text-xs text-zinc-500">No project is muted.</p>
+            <p className="text-xs text-zinc-500">{t("settings.notifications.compose.mutedEmpty")}</p>
           ) : (
             <ul className="divide-y divide-zinc-800 rounded-none border border-zinc-800">
               {compose.muted_projects.map((name) => (
@@ -336,12 +374,12 @@ export const NotificationsCard: React.FC<{ refreshKey?: number }> = ({ refreshKe
                     onClick={() =>
                       void saveCompose(
                         { ...compose, muted_projects: compose.muted_projects.filter((n) => n !== name) },
-                        `Alerts unmuted for ${name}`
+                        t("settings.notifications.unmutedForToast", { name })
                       )
                     }
                     className="rounded-none px-2 py-1 text-xs text-rose-300 hover:bg-rose-500/10 disabled:opacity-40"
                   >
-                    Remove
+                    {t("common.app.remove")}
                   </button>
                 </li>
               ))}
@@ -349,13 +387,17 @@ export const NotificationsCard: React.FC<{ refreshKey?: number }> = ({ refreshKe
           )}
           <div className="flex gap-2">
             <select
-              aria-label="Project to mute"
+              aria-label={t("settings.notifications.compose.selectAria")}
               value={addProject}
               onChange={(e) => setAddProject(e.target.value)}
               disabled={!mutable || busy || unmutedProjects.length === 0}
               className="h-9 min-w-0 flex-1 rounded-none border border-zinc-800 bg-zinc-950 px-3 text-sm text-white focus:border-blue-500 focus:outline-none disabled:opacity-60"
             >
-              <option value="">{unmutedProjects.length === 0 ? "No projects to mute" : "Choose a project…"}</option>
+              <option value="">
+                {unmutedProjects.length === 0
+                  ? t("settings.notifications.compose.noneToMute")
+                  : t("settings.notifications.compose.chooseProject")}
+              </option>
               {unmutedProjects.map((n) => (
                 <option key={n} value={n}>
                   {n}
@@ -368,18 +410,21 @@ export const NotificationsCard: React.FC<{ refreshKey?: number }> = ({ refreshKe
               onClick={() => {
                 const name = addProject;
                 setAddProject("");
-                void saveCompose({ ...compose, muted_projects: [...compose.muted_projects, name] }, `Alerts muted for ${name}`);
+                void saveCompose(
+                  { ...compose, muted_projects: [...compose.muted_projects, name] },
+                  t("settings.notifications.mutedForToast", { name })
+                );
               }}
               className="h-9 rounded-none border border-zinc-700 bg-zinc-800 px-4 text-sm text-zinc-100 hover:bg-zinc-700 disabled:opacity-40"
             >
-              Add
+              {t("common.app.add")}
             </button>
           </div>
         </div>
       </div>
 
       {!prefs && (
-        <p className="text-xs text-zinc-500">Loading notification settings…</p>
+        <p className="text-xs text-zinc-500">{t("settings.notifications.loading")}</p>
       )}
     </Card>
   );

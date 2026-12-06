@@ -1,4 +1,5 @@
 import React from "react";
+import { useTranslation } from "../../i18n";
 
 /**
  * Tiny inline SVG line of recent samples. Scales to its own maximum (floor 0)
@@ -11,6 +12,7 @@ export const Sparkline: React.FC<{
   height?: number;
   className?: string;
 }> = ({ values, label, width = 56, height = 16, className }) => {
+  const { t } = useTranslation();
   if (values.length < 2) {
     return <span className={className} aria-hidden="true" />;
   }
@@ -28,7 +30,12 @@ export const Sparkline: React.FC<{
   return (
     <svg
       role="img"
-      aria-label={`${label}: last ${last.toFixed(1)}, peak ${max.toFixed(1)} over ${values.length} samples`}
+      aria-label={t("compose.sparkline.aria", {
+        label,
+        last: last.toFixed(1),
+        peak: max.toFixed(1),
+        count: values.length,
+      })}
       viewBox={`0 0 ${width} ${height}`}
       width={width}
       height={height}

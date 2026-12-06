@@ -7,6 +7,7 @@ import { api } from "../../lib/api";
 import { mergeLogChunk, nextSince } from "../../lib/logMerge";
 import type { LogBuffer } from "../../lib/logMerge";
 import { parseSelectorLogLine, podColorIndex, sinceTimeFromSeconds } from "../../lib/k8sManifest";
+import { useTranslation } from "../../i18n";
 
 const LINE_CAP = 5000;
 const FOLLOW_MS = 3000;
@@ -59,6 +60,7 @@ export function SelectorLogsModal({
   title?: string;
   onClose: () => void;
 }) {
+  const { t } = useTranslation();
   const toast = useToast();
   // A plain selector can be edited; a workload resolves its own selector.
   const editable = !workloadKind;
@@ -190,7 +192,7 @@ export function SelectorLogsModal({
   const applySelector = () => {
     const next = selectorDraft.trim();
     if (!next) {
-      setError("Enter a label selector, e.g. app=web");
+      setError(t("kubernetes.selectorLogs.selectorMissing"));
       return;
     }
     setError(null);
@@ -209,13 +211,20 @@ export function SelectorLogsModal({
     const lines = bufferRef.current?.lines ?? [];
     try {
       await navigator.clipboard.writeText(lines.join("\n"));
-      toast.success("Logs copied", `${lines.length} lines`);
+      toast.success(
+        t("kubernetes.selectorLogs.copiedToast"),
+        t("kubernetes.selectorLogs.copiedCount", { count: lines.length })
+      );
     } catch (e) {
-      toast.error("Copy failed", String(e));
+      toast.error(t("kubernetes.page.copyFailed"), String(e));
     }
   };
 
-  const heading = title ?? (workloadKind ? `${workloadKind}/${workloadName}` : `selector ${query.selector ?? ""}`);
+  const heading =
+    title ??
+    (workloadKind
+      ? `${workloadKind}/${workloadName}`
+      : t("kubernetes.selectorLogs.headingSelector", { selector: query.selector ?? "" }));
   const total = buffer?.lines.length ?? 0;
 
   return (
@@ -230,10 +239,10 @@ export function SelectorLogsModal({
         <div className="min-w-0">
           <p className="truncate text-sm font-semibold text-white">{heading}</p>
           <p className="truncate text-[11px] text-zinc-500">
-            {cluster} · namespace {namespace}
+            {t("kubernetes.selectorLogs.metaClusterNs", { cluster, ns: namespace })}
             {resolved && (
               <>
-                {" · selector "}
+                {t("kubernetes.selectorLogs.metaSelector")}
                 <span className="font-mono text-zinc-400">{resolved}</span>
               </>
             )}
@@ -243,8 +252,8 @@ export function SelectorLogsModal({
           <Button
             variant="ghost"
             size="icon"
-            title="Refresh now"
-            aria-label="Refresh now"
+            title={t("kubernetes.selectorLogs.refreshNow")}
+            aria-label={t("kubernetes.selectorLogs.refreshNow")}
             onClick={() => load(true)}
             className="h-7 w-7 rounded-none text-zinc-400 hover:text-white"
           >
@@ -253,8 +262,8 @@ export function SelectorLogsModal({
           <Button
             variant="ghost"
             size="icon"
-            title="Copy all lines"
-            aria-label="Copy all lines"
+            title={t("kubernetes.selectorLogs.copyAll")}
+            aria-label={t("kubernetes.selectorLogs.copyAll")}
             onClick={copyAll}
             disabled={total === 0}
             className="h-7 w-7 rounded-none text-zinc-400 hover:text-white"
@@ -264,8 +273,8 @@ export function SelectorLogsModal({
           <Button
             variant="ghost"
             size="icon"
-            title="Close"
-            aria-label="Close logs"
+            title={t("common.app.close")}
+            aria-label={t("kubernetes.selectorLogs.closeAria")}
             onClick={onClose}
             className="h-7 w-7 rounded-none text-zinc-400 hover:text-white"
           >
@@ -287,22 +296,22 @@ export function SelectorLogsModal({
               <input
                 value={selectorDraft}
                 onChange={(e) => setSelectorDraft(e.target.value)}
-                placeholder="label selector, e.g. app=web"
-                aria-label="Label selector"
+                placeholder={t("kubernetes.selectorLogs.selectorPlaceholder")}
+                aria-label={t("kubernetes.selectorLogs.selectorAria")}
                 spellCheck={false}
                 className="h-7 w-64 rounded-none border border-zinc-800 bg-zinc-950 px-2 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-indigo-500"
               />
               <Button type="submit" variant="outline" size="sm" className="h-7 rounded-none px-2.5 text-[11px]">
-                Load
+                {t("kubernetes.selectorLogs.loadBtn")}
               </Button>
             </form>
           )}
           <label className="flex items-center gap-1.5 text-[11px] text-zinc-500">
-            Tail
+            {t("kubernetes.selectorLogs.tail")}
             <select
               value={tail}
               onChange={(e) => setTail(Number(e.target.value))}
-              aria-label="Tail lines"
+              aria-label={t("kubernetes.selectorLogs.tailAria")}
               className="h-7 rounded-none border border-zinc-800 bg-zinc-950 px-2 text-[11px] text-zinc-200 focus:outline-none focus:border-indigo-500"
             >
               {TAIL_OPTIONS.map((n) => (
@@ -318,7 +327,7 @@ export function SelectorLogsModal({
             onClick={toggleFollow}
             className={pill(follow)}
           >
-            {follow ? "Following" : "Paused"}
+            {follow ? t("kubernetes.selectorLogs.following") : t("kubernetes.selectorLogs.paused")}
           </button>
           <button
             type="button"
@@ -326,7 +335,7 @@ export function SelectorLogsModal({
             onClick={() => setShowTs((v) => !v)}
             className={pill(showTs)}
           >
-            Timestamps
+            {t("kubernetes.selectorLogs.timestamps")}
           </button>
           <button
             type="button"
@@ -334,24 +343,26 @@ export function SelectorLogsModal({
             onClick={() => setWrap((v) => !v)}
             className={pill(wrap)}
           >
-            Wrap
+            {t("kubernetes.selectorLogs.wrap")}
           </button>
           <input
             value={textFilter}
             onChange={(e) => setTextFilter(e.target.value)}
-            placeholder="Filter text…"
-            aria-label="Filter text"
+            placeholder={t("kubernetes.selectorLogs.filterPlaceholder")}
+            aria-label={t("kubernetes.selectorLogs.filterAria")}
             className="ml-auto h-7 w-56 rounded-none border border-zinc-800 bg-zinc-950 px-2 text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-indigo-500"
           />
           <span className="text-[11px] tabular-nums text-zinc-500">
-            {visible.length} / {total} lines
+            {t("kubernetes.selectorLogs.lineCount", { visible: visible.length, total })}
           </span>
           {loading && <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-500" />}
         </div>
 
         {pods.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[10px] uppercase tracking-wider text-zinc-500">Pods</span>
+            <span className="text-[10px] uppercase tracking-wider text-zinc-500">
+              {t("kubernetes.selectorLogs.podsLabel")}
+            </span>
             {pods.map((pod) => {
               const color = PALETTE[podColorIndex(pod, PALETTE.length)];
               const on = !hiddenPods.has(pod);
@@ -361,7 +372,7 @@ export function SelectorLogsModal({
                   type="button"
                   aria-pressed={on}
                   onClick={() => togglePod(pod)}
-                  title={on ? `Hide ${pod}` : `Show ${pod}`}
+                  title={on ? t("kubernetes.selectorLogs.hidePod", { pod }) : t("kubernetes.selectorLogs.showPod", { pod })}
                   className={`inline-flex max-w-72 items-center gap-1.5 rounded-none border px-2 py-0.5 font-mono text-[10px] transition-opacity ${
                     on ? color.chip : "border-zinc-800 text-zinc-600 opacity-50 line-through"
                   }`}
@@ -377,7 +388,7 @@ export function SelectorLogsModal({
                 onClick={() => setHiddenPods(new Set())}
                 className="text-[11px] text-indigo-300 hover:text-indigo-200"
               >
-                show all
+                {t("kubernetes.selectorLogs.showAll")}
               </button>
             )}
           </div>
@@ -399,11 +410,11 @@ export function SelectorLogsModal({
         className="min-h-0 flex-1 overflow-auto bg-zinc-950/60 px-4 py-3 font-mono text-[11px] leading-relaxed select-text"
       >
         {buffer === undefined && loading ? (
-          <p className="text-zinc-500">Loading logs…</p>
+          <p className="text-zinc-500">{t("kubernetes.selectorLogs.loading")}</p>
         ) : total === 0 ? (
-          <p className="text-zinc-500">(no log lines)</p>
+          <p className="text-zinc-500">{t("kubernetes.selectorLogs.empty")}</p>
         ) : visible.length === 0 ? (
-          <p className="text-zinc-500">No lines match the current filter.</p>
+          <p className="text-zinc-500">{t("kubernetes.selectorLogs.noMatch")}</p>
         ) : (
           visible.map((r) => {
             const color = r.pod ? PALETTE[podColorIndex(r.pod, PALETTE.length)] : null;

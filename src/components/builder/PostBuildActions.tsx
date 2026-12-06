@@ -5,6 +5,7 @@ import { useToast } from "../ui/Toast";
 import { api, events } from "../../lib/api";
 import { cn } from "../../lib/utils";
 import { inputClass } from "../compose/composeUi";
+import { useTranslation } from "../../i18n";
 import type { BuildRun, ComposeProjectInfo, KindCluster } from "../../types";
 import { ImageScanDialog } from "./ImageScanDialog";
 import { LayersDialog } from "./LayersDialog";
@@ -22,6 +23,7 @@ function normalizeTagRef(tag: string): string {
 /** Pushes every tag in order; the last push-progress line per tag is shown while it runs. */
 const PushTags: React.FC<{ tags: string[] }> = ({ tags }) => {
   const toast = useToast();
+  const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
 
@@ -43,10 +45,10 @@ const PushTags: React.FC<{ tags: string[] }> = ({ tags }) => {
       for (const tag of tags) {
         await api.pushImage(tag);
       }
-      toast.success("Pushed", tags.join(", "));
+      toast.success(t("builder.post.pushed"), tags.join(", "));
       setStatus(null);
     } catch (e) {
-      toast.error("Push failed", String(e));
+      toast.error(t("builder.post.pushFailed"), String(e));
       setStatus(String(e));
     } finally {
       unlisten?.();
@@ -57,7 +59,7 @@ const PushTags: React.FC<{ tags: string[] }> = ({ tags }) => {
   return (
     <div className="flex min-w-0 flex-1 flex-col gap-1">
       <Button size="sm" variant="outline" className="self-start rounded-none gap-1.5" disabled={busy || tags.length === 0} isLoading={busy} onClick={() => void push()}>
-        <Send className="h-3.5 w-3.5" /> Push tags
+        <Send className="h-3.5 w-3.5" /> {t("builder.post.pushTags")}
       </Button>
       {status && <p className="truncate font-mono text-[11px] text-zinc-400" title={status}>{status}</p>}
     </div>
@@ -67,6 +69,7 @@ const PushTags: React.FC<{ tags: string[] }> = ({ tags }) => {
 /** Loads the image into a kind cluster. Clusters are read when the panel opens. */
 const KindLoad: React.FC<{ image: string }> = ({ image }) => {
   const toast = useToast();
+  const { t } = useTranslation();
   const [clusters, setClusters] = useState<KindCluster[] | null>(null);
   const [cluster, setCluster] = useState("");
   const [busy, setBusy] = useState(false);
@@ -93,10 +96,10 @@ const KindLoad: React.FC<{ image: string }> = ({ image }) => {
     setError(null);
     try {
       await api.loadImageToCluster(cluster, image);
-      toast.success("Loaded into kind", `${image} → ${cluster}`);
+      toast.success(t("builder.post.loadedKind"), `${image} → ${cluster}`);
     } catch (e) {
       setError(String(e));
-      toast.error("Could not load into kind", String(e));
+      toast.error(t("builder.post.loadKindFailed"), String(e));
     } finally {
       setBusy(false);
     }
@@ -104,20 +107,20 @@ const KindLoad: React.FC<{ image: string }> = ({ image }) => {
 
   return (
     <div className="space-y-1.5 border border-zinc-800 p-2">
-      {clusters === null && !error && <p className="text-[11px] text-zinc-500">Reading kind clusters…</p>}
-      {clusters !== null && clusters.length === 0 && <p className="text-[11px] text-amber-300">No kind cluster exists yet.</p>}
+      {clusters === null && !error && <p className="text-[11px] text-zinc-500">{t("builder.post.readingKind")}</p>}
+      {clusters !== null && clusters.length === 0 && <p className="text-[11px] text-amber-300">{t("builder.post.noKindCluster")}</p>}
       {clusters && clusters.length > 0 && (
         <div className="flex gap-2">
-          <select aria-label="kind cluster" className={cn(inputClass, "rounded-none")} value={cluster} onChange={(e) => setCluster(e.target.value)}>
+          <select aria-label={t("builder.post.kindAria")} className={cn(inputClass, "rounded-none")} value={cluster} onChange={(e) => setCluster(e.target.value)}>
             {clusters.map((c) => (
               <option key={c.name} value={c.name}>
                 {c.name}
-                {c.running ? "" : " (stopped)"}
+                {c.running ? "" : t("builder.post.stoppedSuffix")}
               </option>
             ))}
           </select>
           <Button size="sm" variant="primary" className="rounded-none" disabled={!cluster || busy} isLoading={busy} onClick={() => void load()}>
-            Load
+            {t("builder.post.loadButton")}
           </Button>
         </div>
       )}
@@ -129,6 +132,7 @@ const KindLoad: React.FC<{ image: string }> = ({ image }) => {
 /** Sets a compose service's image to the given reference. Projects load on open; services after a file is picked. */
 const ComposeAttach: React.FC<{ image: string }> = ({ image }) => {
   const toast = useToast();
+  const { t } = useTranslation();
   const [projects, setProjects] = useState<ComposeProjectInfo[] | null>(null);
   const [file, setFile] = useState("");
   const [services, setServices] = useState<string[]>([]);
@@ -170,10 +174,10 @@ const ComposeAttach: React.FC<{ image: string }> = ({ image }) => {
     setError(null);
     try {
       await api.builderComposeAttach(file, service, image);
-      toast.success("Attached", `${service} → ${image}`);
+      toast.success(t("builder.post.attached"), `${service} → ${image}`);
     } catch (e) {
       setError(String(e));
-      toast.error("Could not attach", String(e));
+      toast.error(t("builder.post.attachFailed"), String(e));
     } finally {
       setBusy(false);
     }
@@ -183,9 +187,9 @@ const ComposeAttach: React.FC<{ image: string }> = ({ image }) => {
     <div className="space-y-1.5 border border-zinc-800 p-2">
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_auto]">
         <div>
-          <span className={sectionLabel}>Compose file</span>
-          <select aria-label="Compose file" className={cn(inputClass, "rounded-none")} value={file} onChange={(e) => setFile(e.target.value)}>
-            <option value="">{projects === null ? "Reading projects…" : "Choose a file"}</option>
+          <span className={sectionLabel}>{t("builder.post.composeFile")}</span>
+          <select aria-label={t("builder.post.composeFile")} className={cn(inputClass, "rounded-none")} value={file} onChange={(e) => setFile(e.target.value)}>
+            <option value="">{projects === null ? t("builder.post.readingProjects") : t("builder.post.chooseFile")}</option>
             {(projects ?? []).map((x) => (
               <option key={x.path} value={x.path}>
                 {x.name} · {x.path}
@@ -194,9 +198,9 @@ const ComposeAttach: React.FC<{ image: string }> = ({ image }) => {
           </select>
         </div>
         <div>
-          <span className={sectionLabel}>Service</span>
-          <select aria-label="Compose service" className={cn(inputClass, "rounded-none")} value={service} disabled={!file} onChange={(e) => setService(e.target.value)}>
-            <option value="">Choose a service</option>
+          <span className={sectionLabel}>{t("builder.post.service")}</span>
+          <select aria-label={t("builder.post.composeServiceAria")} className={cn(inputClass, "rounded-none")} value={service} disabled={!file} onChange={(e) => setService(e.target.value)}>
+            <option value="">{t("builder.post.chooseService")}</option>
             {services.map((s) => (
               <option key={s} value={s}>
                 {s}
@@ -206,7 +210,7 @@ const ComposeAttach: React.FC<{ image: string }> = ({ image }) => {
         </div>
         <div className="flex items-end">
           <Button size="sm" variant="primary" className="rounded-none" disabled={!file || !service || busy} isLoading={busy} onClick={() => void attach()}>
-            Attach
+            {t("builder.post.attachButton")}
           </Button>
         </div>
       </div>
@@ -221,6 +225,7 @@ const ComposeAttach: React.FC<{ image: string }> = ({ image }) => {
  * Panels that need a list (kind, compose) read it only when opened.
  */
 export const PostBuildActions: React.FC<{ run: BuildRun }> = ({ run }) => {
+  const { t } = useTranslation();
   const [panel, setPanel] = useState<"kind" | "compose" | null>(null);
   const [layers, setLayers] = useState(false);
   const [scan, setScan] = useState(false);
@@ -231,29 +236,29 @@ export const PostBuildActions: React.FC<{ run: BuildRun }> = ({ run }) => {
 
   return (
     <div className="space-y-2 border border-zinc-800 bg-zinc-900/40 p-3">
-      <p className="text-[11px] uppercase tracking-wider text-zinc-500">After this build</p>
+      <p className="text-[11px] uppercase tracking-wider text-zinc-500">{t("builder.post.title")}</p>
       <div className="flex flex-wrap items-start gap-2">
         <Button
           size="sm"
           variant="outline"
           className="rounded-none gap-1.5"
           onClick={() => window.dispatchEvent(new CustomEvent("hsx:run-image", { detail: image }))}
-          title="Run a container from this image"
+          title={t("builder.post.runTitle")}
         >
-          <Play className="h-3.5 w-3.5" /> Run
+          <Play className="h-3.5 w-3.5" /> {t("builder.post.run")}
         </Button>
         {run.tags.length > 0 && <PushTags tags={run.tags} />}
-        <Button size="sm" variant={panel === "kind" ? "primary" : "outline"} className="rounded-none gap-1.5" onClick={() => toggle("kind")} title="Load the image into a kind cluster">
-          <Server className="h-3.5 w-3.5" /> Load into kind
+        <Button size="sm" variant={panel === "kind" ? "primary" : "outline"} className="rounded-none gap-1.5" onClick={() => toggle("kind")} title={t("builder.post.loadKindTitle")}>
+          <Server className="h-3.5 w-3.5" /> {t("builder.post.loadKind")}
         </Button>
-        <Button size="sm" variant={panel === "compose" ? "primary" : "outline"} className="rounded-none gap-1.5" onClick={() => toggle("compose")} title="Set a compose service's image to this build">
-          <FileCode2 className="h-3.5 w-3.5" /> Attach to compose
+        <Button size="sm" variant={panel === "compose" ? "primary" : "outline"} className="rounded-none gap-1.5" onClick={() => toggle("compose")} title={t("builder.post.attachComposeTitle")}>
+          <FileCode2 className="h-3.5 w-3.5" /> {t("builder.post.attachCompose")}
         </Button>
-        <Button size="sm" variant="outline" className="rounded-none gap-1.5" onClick={() => setLayers(true)} title="Show the layers and their sizes">
-          <Layers className="h-3.5 w-3.5" /> Layers
+        <Button size="sm" variant="outline" className="rounded-none gap-1.5" onClick={() => setLayers(true)} title={t("builder.post.layersTitle")}>
+          <Layers className="h-3.5 w-3.5" /> {t("builder.post.layers")}
         </Button>
-        <Button size="sm" variant="outline" className="rounded-none gap-1.5" onClick={() => setScan(true)} title="Scan the image for vulnerabilities">
-          <ShieldCheck className="h-3.5 w-3.5" /> Scan
+        <Button size="sm" variant="outline" className="rounded-none gap-1.5" onClick={() => setScan(true)} title={t("builder.post.scanTitle")}>
+          <ShieldCheck className="h-3.5 w-3.5" /> {t("builder.post.scan")}
         </Button>
       </div>
       {panel === "kind" && <KindLoad image={image} />}

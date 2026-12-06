@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { cn, formatBytes } from "../../lib/utils";
 import { formatMs } from "../../lib/builderSteps";
+import { getLanguage, t, useTranslation } from "../../i18n";
 import type { BuildRun, BuildRunStatus, BuildStepStatus, PostAction } from "../../types";
 
 /** Tone of a run or step status, as text colour and box. */
@@ -26,13 +27,20 @@ const TONE = {
   warning: "text-amber-300 bg-amber-500/10 border-amber-500/40",
 } as const;
 
-export const RUN_STATUS_LABEL: Record<BuildRunStatus, string> = {
-  queued: "Queued",
-  running: "Running",
-  succeeded: "Succeeded",
-  failed: "Failed",
-  cancelled: "Cancelled",
-};
+export function runStatusLabel(status: BuildRunStatus): string {
+  switch (status) {
+    case "queued":
+      return t("builder.status.queued");
+    case "running":
+      return t("builder.status.running");
+    case "succeeded":
+      return t("builder.status.succeeded");
+    case "failed":
+      return t("builder.status.failed");
+    case "cancelled":
+      return t("builder.status.cancelled");
+  }
+}
 
 const RUN_STATUS_STYLE: Record<BuildRunStatus, { icon: React.ReactNode; tone: keyof typeof TONE }> = {
   queued: { icon: <Clock className="h-3.5 w-3.5" />, tone: "muted" },
@@ -48,8 +56,10 @@ export const RunStatusBadge: React.FC<{ status: BuildRunStatus; hint?: string; c
   hint,
   className,
 }) => {
+  const { t } = useTranslation();
   const style = RUN_STATUS_STYLE[status];
-  const text = hint ?? RUN_STATUS_LABEL[status];
+  const text = hint ?? runStatusLabel(status);
+  void t;
   return (
     <span
       role="img"
@@ -62,22 +72,39 @@ export const RunStatusBadge: React.FC<{ status: BuildRunStatus; hint?: string; c
   );
 };
 
-const STEP_STYLE: Record<BuildStepStatus, { icon: React.ReactNode; label: string; tone: keyof typeof TONE }> = {
-  waiting: { icon: <Circle className="h-3.5 w-3.5" />, label: "Waiting", tone: "muted" },
-  running: { icon: <CircleDot className="h-3.5 w-3.5" />, label: "Running", tone: "info" },
-  done: { icon: <CheckCircle2 className="h-3.5 w-3.5" />, label: "Done", tone: "success" },
-  cached: { icon: <Archive className="h-3.5 w-3.5" />, label: "Cached", tone: "cached" },
-  error: { icon: <XCircle className="h-3.5 w-3.5" />, label: "Error", tone: "danger" },
+const STEP_STYLE: Record<BuildStepStatus, { icon: React.ReactNode; tone: keyof typeof TONE }> = {
+  waiting: { icon: <Circle className="h-3.5 w-3.5" />, tone: "muted" },
+  running: { icon: <CircleDot className="h-3.5 w-3.5" />, tone: "info" },
+  done: { icon: <CheckCircle2 className="h-3.5 w-3.5" />, tone: "success" },
+  cached: { icon: <Archive className="h-3.5 w-3.5" />, tone: "cached" },
+  error: { icon: <XCircle className="h-3.5 w-3.5" />, tone: "danger" },
 };
+
+function stepStatusLabel(status: BuildStepStatus): string {
+  switch (status) {
+    case "waiting":
+      return t("builder.step.waiting");
+    case "running":
+      return t("builder.step.running");
+    case "done":
+      return t("builder.step.done");
+    case "cached":
+      return t("builder.step.cached");
+    case "error":
+      return t("builder.step.error");
+  }
+}
 
 /** Step status badge; cached steps have their own mark. */
 export const StepStatusBadge: React.FC<{ status: BuildStepStatus }> = ({ status }) => {
+  useTranslation();
   const style = STEP_STYLE[status];
+  const label = stepStatusLabel(status);
   return (
     <span
       role="img"
-      aria-label={style.label}
-      title={style.label}
+      aria-label={label}
+      title={label}
       className={cn("inline-flex h-5 w-5 shrink-0 items-center justify-center border rounded-none", TONE[style.tone])}
     >
       {style.icon}
@@ -90,10 +117,11 @@ export const StepStatusBadge: React.FC<{ status: BuildStepStatus }> = ({ status 
  * is red (↑), a faster or smaller one green (↓). Nothing renders for zero.
  */
 export const DeltaText: React.FC<{ value: number | null; kind: "duration" | "size" }> = ({ value, kind }) => {
+  const { t } = useTranslation();
   if (value == null || value === 0) return null;
   const up = value > 0;
   const text = kind === "duration" ? formatMs(Math.abs(value)) : formatBytes(Math.abs(value));
-  const hint = `${up ? "Up" : "Down"} ${text} vs the previous successful run`;
+  const hint = t(up ? "builder.delta.up" : "builder.delta.down", { value: text });
   return (
     <span
       title={hint}
@@ -115,17 +143,18 @@ export const TagBadge: React.FC<{ tag: string }> = ({ tag }) => (
 /** "2 Jan, 14:03" from unix milliseconds. */
 export function formatWhen(ms: number | null | undefined): string {
   if (!ms) return "—";
-  return new Date(ms).toLocaleString(undefined, { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+  const locale = getLanguage() === "vi" ? "vi-VN" : undefined;
+  return new Date(ms).toLocaleString(locale, { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
 }
 
 /** "5m ago" style from unix milliseconds. */
 export function timeAgo(ms: number | null | undefined, now: number = Date.now()): string {
   if (!ms) return "—";
   const s = Math.max(0, Math.round((now - ms) / 1000));
-  if (s < 60) return `${s}s ago`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
+  if (s < 60) return t("builder.time.secondsAgo", { count: s });
+  if (s < 3600) return t("builder.time.minutesAgo", { count: Math.floor(s / 60) });
+  if (s < 86400) return t("builder.time.hoursAgo", { count: Math.floor(s / 3600) });
+  return t("builder.time.daysAgo", { count: Math.floor(s / 86400) });
 }
 
 /** Short image id ("sha256:abc…" → "abc123def456"). */
@@ -142,13 +171,21 @@ export function shortPath(path: string, max = 60): string {
 export const sectionLabel = "mb-1.5 block text-[11px] uppercase tracking-wider text-zinc-500";
 
 /** Human label of a run's output. Runs recorded before B2 have "" and loaded the image. */
-export const OUTPUT_NAME: Record<string, string> = {
-  "": "Load",
-  load: "Load",
-  push: "Push",
-  oci: "OCI tar",
-  tar: "Docker tar",
-};
+export function outputName(output: string): string {
+  switch (output) {
+    case "":
+    case "load":
+      return t("builder.output.load");
+    case "push":
+      return t("builder.output.push");
+    case "oci":
+      return t("builder.output.oci");
+    case "tar":
+      return t("builder.output.tar");
+    default:
+      return output;
+  }
+}
 
 /** Whether a finished run left an image in the local store that the post actions can use. */
 export function runLoadedImage(run: BuildRun): boolean {
@@ -157,22 +194,23 @@ export function runLoadedImage(run: BuildRun): boolean {
 
 /** Kind, output and trigger of a run as small square chips; the trigger uses an icon with a hint. */
 export const RunMetaChips: React.FC<{ run: BuildRun }> = ({ run }) => {
+  const { t } = useTranslation();
   const trigger =
     run.trigger === "watch"
-      ? { icon: <Eye className="h-3 w-3" />, hint: "Rebuilt automatically by the file watch", tone: "text-sky-300 border-sky-500/40 bg-sky-500/10" }
+      ? { icon: <Eye className="h-3 w-3" />, hint: t("builder.meta.triggerWatch"), tone: "text-sky-300 border-sky-500/40 bg-sky-500/10" }
       : run.trigger === "mcp"
-        ? { icon: <Plug className="h-3 w-3" />, hint: "Started through MCP", tone: "text-indigo-300 border-indigo-500/40 bg-indigo-500/10" }
+        ? { icon: <Plug className="h-3 w-3" />, hint: t("builder.meta.triggerMcp"), tone: "text-indigo-300 border-indigo-500/40 bg-indigo-500/10" }
         : null;
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       {run.kind === "bake" && (
-        <span className="inline-flex items-center gap-1 border border-violet-500/40 bg-violet-500/10 px-1.5 py-0.5 text-[10px] text-violet-300" title="Built from a bake file">
-          <Layers className="h-3 w-3" /> bake
+        <span className="inline-flex items-center gap-1 border border-violet-500/40 bg-violet-500/10 px-1.5 py-0.5 text-[10px] text-violet-300" title={t("builder.meta.bakeHint")}>
+          <Layers className="h-3 w-3" /> {t("builder.meta.bakeChip")}
         </span>
       )}
-      <span className="inline-flex items-center gap-1 border border-zinc-700 bg-zinc-800/60 px-1.5 py-0.5 text-[10px] text-zinc-300" title="Output of this build">
+      <span className="inline-flex items-center gap-1 border border-zinc-700 bg-zinc-800/60 px-1.5 py-0.5 text-[10px] text-zinc-300" title={t("builder.meta.outputHint")}>
         {run.output === "push" ? <Upload className="h-3 w-3" /> : null}
-        {OUTPUT_NAME[run.output] ?? run.output}
+        {outputName(run.output)}
       </span>
       {trigger && (
         <span role="img" aria-label={trigger.hint} title={trigger.hint} className={cn("inline-flex h-5 w-5 items-center justify-center border", trigger.tone)}>
@@ -185,8 +223,14 @@ export const RunMetaChips: React.FC<{ run: BuildRun }> = ({ run }) => {
 
 /** One post-build step: push, kind load or compose attach, with its error when it failed. */
 export const PostActionRow: React.FC<{ action: PostAction }> = ({ action }) => {
-  const label = action.kind === "push" ? "Push" : action.kind === "kind" ? "Load into kind" : "Attach to compose";
-  const hint = action.ok ? `${label}: done` : `${label}: failed`;
+  const { t } = useTranslation();
+  const label =
+    action.kind === "push"
+      ? t("builder.postAction.push")
+      : action.kind === "kind"
+        ? t("builder.postAction.kind")
+        : t("builder.postAction.compose");
+  const hint = t(action.ok ? "builder.postAction.done" : "builder.postAction.failed", { label });
   return (
     <div className="flex items-start gap-2 px-3 py-1.5 text-xs">
       <span

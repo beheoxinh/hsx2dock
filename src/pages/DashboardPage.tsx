@@ -24,6 +24,7 @@ import {
 import { useSeries } from "../hooks/useSeries";
 import { AreaChart } from "../components/charts/AreaChart";
 import { DonutChart } from "../components/charts/DonutChart";
+import { useTranslation } from "../i18n";
 import { cn, formatBytes, formatDuration, formatRelativeTime } from "../lib/utils";
 import type {
   ContainerStats,
@@ -84,6 +85,7 @@ const DashboardLiveCharts = React.memo<DashboardLiveChartsProps>(
     totalCpus,
     clustersCard,
   }) {
+    const { t } = useTranslation();
     const { samples, push, reset } = useSeries<StatSample>(MAX_SAMPLES, seriesCache);
     const totalCpusRef = useRef(totalCpus);
     totalCpusRef.current = totalCpus;
@@ -193,11 +195,21 @@ const DashboardLiveCharts = React.memo<DashboardLiveChartsProps>(
           <Card className="flex min-h-[132px] flex-col gap-2 p-3 [@media(max-height:820px)]:min-h-[104px]">
             <div className="flex shrink-0 items-start justify-between gap-2">
               <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-white">CPU Usage</h3>
+                <h3 className="text-sm font-semibold text-white">{t("dashboard.cpu.title")}</h3>
                 <p className="truncate text-[11px] text-zinc-500">
                   {totalCpus > 0
-                    ? `Across ${runningCount} running ${runningCount === 1 ? "container" : "containers"} (${totalCpus} CPU cores)`
-                    : `Average across ${runningCount} running ${runningCount === 1 ? "container" : "containers"}`}
+                    ? t(
+                        runningCount === 1
+                          ? "dashboard.cpu.subtitleWithCoresOne"
+                          : "dashboard.cpu.subtitleWithCoresMany",
+                        { count: runningCount, cores: totalCpus }
+                      )
+                    : t(
+                        runningCount === 1
+                          ? "dashboard.cpu.subtitleAvgOne"
+                          : "dashboard.cpu.subtitleAvgMany",
+                        { count: runningCount }
+                      )}
                 </p>
               </div>
               <span className="shrink-0 text-sm font-medium tabular-nums text-cyan-400">
@@ -207,9 +219,9 @@ const DashboardLiveCharts = React.memo<DashboardLiveChartsProps>(
             <div className="min-h-0 flex-1">
               {isRunning && samples.length === 0 ? (
                 runningCount > 0 ? (
-                  <ChartSkeleton hint="Collecting samples…" />
+                  <ChartSkeleton hint={t("dashboard.charts.collectingSamples")} />
                 ) : (
-                  <ChartSkeleton hint="No running containers" pulse={false} />
+                  <ChartSkeleton hint={t("dashboard.charts.noRunningContainers")} pulse={false} />
                 )
               ) : (
                 <motion.div
@@ -219,11 +231,15 @@ const DashboardLiveCharts = React.memo<DashboardLiveChartsProps>(
                   transition={{ duration: 0.35 }}
                 >
                   <AreaChart
-                    series={[{ name: "CPU", color: "#22d3ee", data: cpuSeries }]}
+                    series={[{ name: t("dashboard.cpu.series"), color: "#22d3ee", data: cpuSeries }]}
                     formatValue={(v) => `${v.toFixed(0)}%`}
                     yMax={maxCpu > 100 ? undefined : 100}
-                    emptyHint={isRunning ? "Collecting samples…" : "Engine not running"}
-                    timeHint={`last ${MAX_SAMPLES} samples (≈4 min)`}
+                    emptyHint={
+                      isRunning
+                        ? t("dashboard.charts.collectingSamples")
+                        : t("dashboard.charts.engineNotRunning")
+                    }
+                    timeHint={t("dashboard.charts.timeHint", { count: MAX_SAMPLES })}
                   />
                 </motion.div>
               )}
@@ -233,11 +249,14 @@ const DashboardLiveCharts = React.memo<DashboardLiveChartsProps>(
           <Card className="flex min-h-[132px] flex-col gap-2 p-3 [@media(max-height:820px)]:min-h-[104px]">
             <div className="flex shrink-0 items-start justify-between gap-2">
               <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-white">Memory Usage</h3>
+                <h3 className="text-sm font-semibold text-white">{t("dashboard.memory.title")}</h3>
                 <p className="truncate text-[11px] text-zinc-500">
                   {totalMem > 0
-                    ? `${(((last?.mem ?? 0) / totalMem) * 100).toFixed(1)}% of ${formatBytes(totalMem)}`
-                    : "Total limit unavailable"}
+                    ? t("dashboard.memory.ofTotal", {
+                        pct: (((last?.mem ?? 0) / totalMem) * 100).toFixed(1),
+                        total: formatBytes(totalMem),
+                      })
+                    : t("dashboard.memory.limitUnavailable")}
                 </p>
               </div>
               <span className="shrink-0 text-sm font-medium tabular-nums text-lime-400">
@@ -247,9 +266,9 @@ const DashboardLiveCharts = React.memo<DashboardLiveChartsProps>(
             <div className="min-h-0 flex-1">
               {isRunning && samples.length === 0 ? (
                 runningCount > 0 ? (
-                  <ChartSkeleton hint="Collecting samples…" />
+                  <ChartSkeleton hint={t("dashboard.charts.collectingSamples")} />
                 ) : (
-                  <ChartSkeleton hint="No running containers" pulse={false} />
+                  <ChartSkeleton hint={t("dashboard.charts.noRunningContainers")} pulse={false} />
                 )
               ) : (
                 <motion.div
@@ -259,11 +278,15 @@ const DashboardLiveCharts = React.memo<DashboardLiveChartsProps>(
                   transition={{ duration: 0.35 }}
                 >
                   <AreaChart
-                    series={[{ name: "Memory", color: "#a3e635", data: memSeries }]}
+                    series={[{ name: t("dashboard.memory.series"), color: "#a3e635", data: memSeries }]}
                     formatValue={(v) => formatBytes(v)}
                     yMax={totalMem > 0 ? totalMem : undefined}
-                    emptyHint={isRunning ? "Collecting samples…" : "Engine not running"}
-                    timeHint={`last ${MAX_SAMPLES} samples (≈4 min)`}
+                    emptyHint={
+                      isRunning
+                        ? t("dashboard.charts.collectingSamples")
+                        : t("dashboard.charts.engineNotRunning")
+                    }
+                    timeHint={t("dashboard.charts.timeHint", { count: MAX_SAMPLES })}
                   />
                 </motion.div>
               )}
@@ -275,9 +298,9 @@ const DashboardLiveCharts = React.memo<DashboardLiveChartsProps>(
           <Card className="flex min-h-[132px] flex-col gap-2 p-3 [@media(max-height:820px)]:min-h-[104px]">
             <div className="flex shrink-0 items-start justify-between gap-2">
               <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-white">Network I/O</h3>
+                <h3 className="text-sm font-semibold text-white">{t("dashboard.network.title")}</h3>
                 <p className="truncate text-[11px] text-zinc-500">
-                  Aggregate throughput across containers
+                  {t("dashboard.network.subtitle")}
                 </p>
               </div>
               <div className="flex shrink-0 gap-3 text-xs tabular-nums">
@@ -292,9 +315,9 @@ const DashboardLiveCharts = React.memo<DashboardLiveChartsProps>(
             <div className="min-h-0 flex-1">
               {isRunning && samples.length === 0 ? (
                 runningCount > 0 ? (
-                  <ChartSkeleton hint="Collecting samples…" />
+                  <ChartSkeleton hint={t("dashboard.charts.collectingSamples")} />
                 ) : (
-                  <ChartSkeleton hint="No running containers" pulse={false} />
+                  <ChartSkeleton hint={t("dashboard.charts.noRunningContainers")} pulse={false} />
                 )
               ) : (
                 <motion.div
@@ -305,12 +328,16 @@ const DashboardLiveCharts = React.memo<DashboardLiveChartsProps>(
                 >
                   <AreaChart
                     series={[
-                      { name: "Download", color: "#38bdf8", data: rxSeries },
-                      { name: "Upload", color: "#fb923c", data: txSeries },
+                      { name: t("dashboard.network.download"), color: "#38bdf8", data: rxSeries },
+                      { name: t("dashboard.network.upload"), color: "#fb923c", data: txSeries },
                     ]}
                     formatValue={(v) => `${formatBytes(v)}/s`}
-                    emptyHint={isRunning ? "Collecting samples…" : "Engine not running"}
-                    timeHint={`last ${MAX_SAMPLES} samples (≈4 min)`}
+                    emptyHint={
+                      isRunning
+                        ? t("dashboard.charts.collectingSamples")
+                        : t("dashboard.charts.engineNotRunning")
+                    }
+                    timeHint={t("dashboard.charts.timeHint", { count: MAX_SAMPLES })}
                   />
                 </motion.div>
               )}
@@ -336,6 +363,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 }) => {
   const toast = useToast();
   const modal = useModal();
+  const { t, lang } = useTranslation();
 
   // Engine figures come from the app-wide cache primed at startup, and the
   // container list comes from the cache the Containers screen shares, so this
@@ -402,19 +430,19 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
   const handlePrune = async () => {
     const confirmed = await modal.showConfirm(
-      "Prune unused containers, images, volumes and build cache?\n\nThis action cannot be undone.",
-      "Prune System",
+      t("dashboard.prune.confirmMessage"),
+      t("dashboard.prune.confirmTitle"),
       "danger"
     );
     if (!confirmed) return;
     try {
       setPruning(true);
       await api.pruneSystem();
-      toast.success("Prune completed", "Reclaimable space freed");
+      toast.success(t("dashboard.prune.successTitle"), t("dashboard.prune.successDesc"));
       // Prune invalidates disk usage and list contents; bypass the TTLs.
       await primeDashboardStore(true);
     } catch (e) {
-      toast.error("Prune error", String(e));
+      toast.error(t("dashboard.prune.errorTitle"), String(e));
     } finally {
       setPruning(false);
     }
@@ -426,6 +454,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const runningClusters = clusters.filter((c) => c.running).length;
 
   const kpiItems: {
+    id: string;
     icon: typeof Server;
     label: string;
     value: string;
@@ -435,44 +464,49 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     onClick?: () => void;
   }[] = [
     {
+      id: "containers",
       icon: Server,
-      label: "Containers",
+      label: t("dashboard.kpi.containers"),
       value: String(appContainers.length),
-      sub: `${runningCount} running`,
+      sub: t("dashboard.kpi.containersSub", { count: runningCount }),
       color: "text-blue-400",
       glow: "from-blue-500/15 to-blue-600/5 border-blue-500/25",
       onClick: () => onNavigate("containers"),
     },
     {
+      id: "images",
       icon: Layers,
-      label: "Images",
+      label: t("dashboard.kpi.images"),
       value: isRunning ? String(images.length) : "—",
-      sub: "local images",
+      sub: t("dashboard.kpi.imagesSub"),
       color: "text-purple-400",
       glow: "from-purple-500/15 to-purple-600/5 border-purple-500/25",
       onClick: () => onNavigate("images"),
     },
     {
+      id: "volumes",
       icon: HardDrive,
-      label: "Volumes",
+      label: t("dashboard.kpi.volumes"),
       value: String(volumes.filter((v) => !v.protected).length),
-      sub: "persistent volumes",
+      sub: t("dashboard.kpi.volumesSub"),
       color: "text-amber-400",
       glow: "from-amber-500/15 to-amber-600/5 border-amber-500/25",
       onClick: () => onNavigate("volumes"),
     },
     {
+      id: "networks",
       icon: Network,
-      label: "Networks",
+      label: t("dashboard.kpi.networks"),
       value: String(networks.filter((n) => !n.protected && n.name !== "kind").length),
-      sub: "bridge + custom",
+      sub: t("dashboard.kpi.networksSub"),
       color: "text-indigo-400",
       glow: "from-indigo-500/15 to-indigo-600/5 border-indigo-500/25",
       onClick: () => onNavigate("networks"),
     },
     {
+      id: "disk",
       icon: HardDrive,
-      label: "Disk Use",
+      label: t("dashboard.kpi.diskUse"),
       value: diskUsage
         ? formatBytes(
             (diskUsage.images_size ?? 0) +
@@ -482,8 +516,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           )
         : "—",
       sub: diskUsage
-        ? `${formatBytes(diskUsage.total_reclaimable ?? 0)} reclaimable`
-        : "reclaimable",
+        ? t("dashboard.kpi.reclaimableWithSize", {
+            size: formatBytes(diskUsage.total_reclaimable ?? 0),
+          })
+        : t("dashboard.kpi.reclaimable"),
       color: "text-emerald-400",
       glow: "from-emerald-500/15 to-emerald-600/5 border-emerald-500/25",
     },
@@ -494,13 +530,13 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     () =>
       diskUsage
         ? [
-            { label: "Images", value: diskUsage.images_size ?? 0, color: "#a855f7" },
-            { label: "Containers", value: diskUsage.containers_size ?? 0, color: "#3b82f6" },
-            { label: "Volumes", value: diskUsage.volumes_size ?? 0, color: "#f59e0b" },
-            { label: "Build cache", value: diskUsage.build_cache_size ?? 0, color: "#f43f5e" },
+            { label: t("dashboard.storage.images"), value: diskUsage.images_size ?? 0, color: "#a855f7" },
+            { label: t("dashboard.storage.containers"), value: diskUsage.containers_size ?? 0, color: "#3b82f6" },
+            { label: t("dashboard.storage.volumes"), value: diskUsage.volumes_size ?? 0, color: "#f59e0b" },
+            { label: t("dashboard.storage.buildCache"), value: diskUsage.build_cache_size ?? 0, color: "#f43f5e" },
           ]
         : [],
-    [diskUsage]
+    [diskUsage, lang]
   );
   const storageTotal = useMemo(
     () => storageSegments.reduce((a, s) => a + s.value, 0),
@@ -508,28 +544,48 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   );
 
   const dockerSpecRows: [string, string][] = [
-    ["Docker Engine", engineInfo?.version ?? "—"],
-    ["API Version", engineInfo?.api_version ? `v${engineInfo.api_version}` : "—"],
-    ["Storage driver", engineInfo?.driver ?? "—"],
+    [t("dashboard.specs.dockerEngine"), engineInfo?.version ?? "—"],
+    [t("dashboard.specs.apiVersion"), engineInfo?.api_version ? `v${engineInfo.api_version}` : "—"],
+    [t("dashboard.specs.storageDriver"), engineInfo?.driver ?? "—"],
     [
-      "Platform",
+      t("dashboard.specs.platform"),
       engineInfo?.os && engineInfo?.arch ? `${engineInfo.os}/${engineInfo.arch}` : "—",
     ],
-    ["CPU cores", engineInfo ? String(engineInfo.cpus) : "—"],
-    ["Total memory", totalMem ? formatBytes(totalMem) : "—"],
+    [t("dashboard.specs.cpuCores"), engineInfo ? String(engineInfo.cpus) : "—"],
+    [t("dashboard.specs.totalMemory"), totalMem ? formatBytes(totalMem) : "—"],
   ];
 
   const k8sSpecRows: [string, string][] = [
-    ["Kind Binary", kindStatus?.installed ? (kindStatus.version ? `v${kindStatus.version}` : "installed") : "not installed"],
-    ["Clusters", clusters.length > 0 ? `${runningClusters}/${clusters.length} running` : "none"],
-    ["Kubernetes Node Image", nodeImage ?? "kind default"],
     [
-      "Network Driver",
+      t("dashboard.specs.kindBinary"),
+      kindStatus?.installed
+        ? kindStatus.version
+          ? `v${kindStatus.version}`
+          : t("dashboard.specs.installed")
+        : t("dashboard.specs.notInstalled"),
+    ],
+    [
+      t("dashboard.specs.clusters"),
+      clusters.length > 0
+        ? t("dashboard.specs.clustersRunning", {
+            running: runningClusters,
+            total: clusters.length,
+          })
+        : t("dashboard.specs.none"),
+    ],
+    [t("dashboard.specs.k8sNodeImage"), nodeImage ?? t("dashboard.specs.kindDefault")],
+    [
+      t("dashboard.specs.networkDriver"),
       kindNetwork
         ? `kind ${kindNetwork.driver}${kindNetwork.subnet ? ` (${kindNetwork.subnet})` : ""}`
-        : "not created",
+        : t("dashboard.specs.notCreated"),
     ],
-    ["Kubeconfig", kindStatus?.installed ? "isolated (hsx2dock)" : "not created"],
+    [
+      t("dashboard.specs.kubeconfig"),
+      kindStatus?.installed
+        ? t("dashboard.specs.kubeconfigIsolated")
+        : t("dashboard.specs.notCreated"),
+    ],
   ];
 
   const clustersCard = useMemo(
@@ -537,15 +593,18 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       <Card className="flex min-h-[132px] flex-col gap-2 p-3 [@media(max-height:820px)]:min-h-[104px]">
         <div className="flex shrink-0 items-center justify-between gap-2">
           <div className="min-w-0">
-            <h3 className="text-sm font-semibold text-white">Kubernetes Clusters</h3>
+            <h3 className="text-sm font-semibold text-white">{t("dashboard.clusters.title")}</h3>
             <p className="truncate text-[11px] text-zinc-500">
               {loading
-                ? "Loading clusters…"
+                ? t("dashboard.clusters.loading")
                 : clusters.length === 0
                   ? isRunning
-                    ? "No clusters yet"
-                    : "Engine not running"
-                  : `${runningClusters} of ${clusters.length} running`}
+                    ? t("dashboard.clusters.empty")
+                    : t("dashboard.charts.engineNotRunning")
+                  : t("dashboard.clusters.runningSummary", {
+                      running: runningClusters,
+                      total: clusters.length,
+                    })}
             </p>
           </div>
           <Button
@@ -554,7 +613,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             onClick={() => onNavigate("kubernetes")}
             className="shrink-0 text-[11px] text-zinc-400 hover:text-zinc-100"
           >
-            View all
+            {t("dashboard.clusters.viewAll")}
           </Button>
         </div>
         <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto">
@@ -564,8 +623,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               <Boxes className="h-7 w-7 text-zinc-600" />
               <p className="text-[11px] text-zinc-500">
                 {isRunning
-                  ? "Create a cluster on the Kubernetes page"
-                  : "Start the engine to manage clusters"}
+                  ? t("dashboard.clusters.emptyHintRunning")
+                  : t("dashboard.clusters.emptyHintStopped")}
               </p>
             </div>
           )}
@@ -599,7 +658,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                   {c.running ? (
                     <>
                       <span className="text-zinc-400">
-                        {c.running_nodes}/{c.node_count} nodes
+                        {t("dashboard.clusters.nodesCount", {
+                          running: c.running_nodes,
+                          total: c.node_count,
+                        })}
                         {c.uptime_seconds != null ? ` · ${formatDuration(c.uptime_seconds)}` : ""}
                       </span>
                       {parts.length > 0 && (
@@ -610,8 +672,12 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                     </>
                   ) : (
                     <span className="text-zinc-500">
-                      stopped
-                      {c.last_started_at ? ` · last run ${formatRelativeTime(c.last_started_at)}` : ""}
+                      {t("dashboard.clusters.stopped")}
+                      {c.last_started_at
+                        ? ` · ${t("dashboard.clusters.lastRun", {
+                            time: formatRelativeTime(c.last_started_at),
+                          })}`
+                        : ""}
                     </span>
                   )}
                 </div>
@@ -621,7 +687,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         </div>
       </Card>
     ),
-    [clusters, loading, isRunning, runningClusters, onNavigate]
+    [clusters, loading, isRunning, runningClusters, onNavigate, lang]
   );
 
   return (
@@ -659,11 +725,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             </Card>
           );
           return k.onClick ? (
-            <button key={k.label} onClick={k.onClick} className="text-left">
+            <button key={k.id} onClick={k.onClick} className="text-left">
               {body}
             </button>
           ) : (
-            <div key={k.label}>{body}</div>
+            <div key={k.id}>{body}</div>
           );
         })}
       </div>
@@ -683,11 +749,13 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         <Card className="flex min-h-[150px] flex-col gap-2 p-3 [@media(max-height:820px)]:min-h-[120px]">
           <div className="flex shrink-0 items-start justify-between gap-2">
             <div className="min-w-0">
-              <h3 className="text-sm font-semibold text-white">Storage</h3>
+              <h3 className="text-sm font-semibold text-white">{t("dashboard.storage.title")}</h3>
               <p className="truncate text-[11px] text-zinc-500">
                 {loading
-                  ? "Reading disk usage…"
-                  : `${formatBytes(diskUsage?.total_reclaimable ?? 0)} reclaimable`}
+                  ? t("dashboard.storage.reading")
+                  : t("dashboard.kpi.reclaimableWithSize", {
+                      size: formatBytes(diskUsage?.total_reclaimable ?? 0),
+                    })}
               </p>
             </div>
             <Button
@@ -698,7 +766,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               className="shrink-0 text-[11px] text-zinc-400 hover:text-zinc-100"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              {pruning ? "Pruning…" : "Prune"}
+              {pruning ? t("dashboard.storage.pruning") : t("dashboard.storage.prune")}
             </Button>
           </div>
           <div className="min-h-0 flex-1">
@@ -714,7 +782,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 <DonutChart
                   segments={storageSegments}
                   total={storageTotal}
-                  centerLabel="Total"
+                  centerLabel={t("dashboard.storage.total")}
                 />
               </motion.div>
             )}
@@ -726,11 +794,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           <div className="flex shrink-0 items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
               <Server className="w-4 h-4 text-sky-400 shrink-0" />
-              <h3 className="text-sm font-semibold text-white truncate">Engines</h3>
+              <h3 className="text-sm font-semibold text-white truncate">{t("dashboard.engines.title")}</h3>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
               <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 border border-sky-500/20">
-                Docker + K8s
+                {t("dashboard.engines.badge")}
               </span>
             </div>
           </div>
@@ -739,7 +807,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             <div>
               <div className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-300 uppercase tracking-wider mb-1">
                 <span className="w-1.5 h-1.5 rounded-full bg-blue-400" />
-                Docker Engine
+                {t("dashboard.engines.dockerTitle")}
               </div>
               <div className="space-y-1 pl-3 border-l border-zinc-800">
                 {loading ? (
@@ -759,7 +827,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             <div className="pt-1">
               <div className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-300 uppercase tracking-wider mb-1">
                 <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
-                Kubernetes (Kind)
+                {t("dashboard.engines.kindTitle")}
               </div>
               <div className="space-y-1 pl-3 border-l border-zinc-800">
                 {loading ? (
@@ -782,10 +850,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           <div className="flex shrink-0 items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
               <Cpu className="w-4 h-4 text-purple-400 shrink-0" />
-              <h3 className="text-sm font-semibold text-white truncate">Embedded Tools</h3>
+              <h3 className="text-sm font-semibold text-white truncate">{t("dashboard.tools.title")}</h3>
             </div>
             <span className="text-[10px] text-zinc-500 font-mono">
-              {loading ? "…" : `${embeddedBinaries.length} binaries`}
+              {loading ? "…" : t("dashboard.tools.count", { count: embeddedBinaries.length })}
             </span>
           </div>
           <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-1">
@@ -793,7 +861,12 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               <div
                 key={bin.name}
                 className="flex items-center justify-between gap-2.5 rounded-none border border-zinc-800/60 bg-zinc-900/40 px-2.5 py-1.5 hover:border-zinc-700/60 transition-colors"
-                title={`${bin.name} (${bin.category})\nPath: ${bin.path || "Not installed"}\n${bin.description}`}
+                title={t("dashboard.tools.tooltip", {
+                  name: bin.name,
+                  category: bin.category,
+                  path: bin.path || t("dashboard.tools.notInstalled"),
+                  description: bin.description,
+                })}
               >
                 <div className="flex items-center gap-2 min-w-0 flex-1">
                   <span
@@ -824,7 +897,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                       bin.version ? "text-purple-300" : "text-zinc-600"
                     )}
                   >
-                    {bin.version || "missing"}
+                    {bin.version || t("dashboard.tools.missing")}
                   </span>
                 </div>
               </div>
@@ -834,7 +907,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             )}
             {embeddedBinaries.length === 0 && !loading && (
               <div className="py-6 text-center text-xs text-zinc-600">
-                No bundled tools found
+                {t("dashboard.tools.empty")}
               </div>
             )}
           </div>

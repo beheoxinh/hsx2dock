@@ -1,9 +1,11 @@
 import React from "react";
 import { cn } from "../../lib/utils";
+import { useTranslation } from "../../i18n";
 import type { HealthTone } from "../../lib/clusterHealth";
 
 interface StatusBadgeProps {
   status: string;
+  label?: string;
   pulse?: boolean;
   className?: string;
   /**
@@ -30,10 +32,12 @@ const TONES: Record<HealthTone, { color: string; dot: string }> = {
 
 export const StatusBadge = React.memo<StatusBadgeProps>(function StatusBadge({
   status,
+  label,
   pulse = false,
   className,
   tone,
 }) {
+  const { translateStatus } = useTranslation();
   const s = status.toLowerCase();
 
   let colorClasses = TONES.neutral.color;
@@ -79,7 +83,7 @@ export const StatusBadge = React.memo<StatusBadgeProps>(function StatusBadge({
           )}
         />
       </span>
-      <span className="capitalize">{status}</span>
+      <span>{label ?? translateStatus(status)}</span>
     </span>
   );
 });

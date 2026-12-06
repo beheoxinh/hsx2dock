@@ -12,6 +12,7 @@ import {
   validateQuickDeploy,
 } from "../../lib/k8sManifest";
 import type { DiffLineKind, QuickDeployInput, QuickServiceType } from "../../lib/k8sManifest";
+import { useTranslation } from "../../i18n";
 
 /** Same limit the backend enforces on `kubectl apply` input. */
 const MAX_BYTES = 90 * 1024;
@@ -72,6 +73,7 @@ export function YamlApplyModal({
   onClose: () => void;
   onApplied?: () => void;
 }) {
+  const { t } = useTranslation();
   const toast = useToast();
   const [tab, setTab] = useState<Tab>(initialTab);
   const [yaml, setYaml] = useState(initialYaml);
@@ -94,8 +96,8 @@ export function YamlApplyModal({
 
   const runDiff = async () => {
     if (busy) return;
-    if (!yaml.trim()) return setError("Nothing to diff: the YAML is empty.");
-    if (overLimit) return setError("The YAML is over the 90 KiB limit.");
+    if (!yaml.trim()) return setError(t("kubernetes.yamlModal.emptyDiff"));
+    if (overLimit) return setError(t("kubernetes.yamlModal.overLimit"));
     const source = yaml;
     setBusy("diff");
     setError(null);
@@ -111,15 +113,15 @@ export function YamlApplyModal({
 
   const runApply = async (text: string) => {
     if (busy) return;
-    if (!text.trim()) return setError("Nothing to apply: the YAML is empty.");
-    if (byteLength(text) > MAX_BYTES) return setError("The YAML is over the 90 KiB limit.");
+    if (!text.trim()) return setError(t("kubernetes.yamlModal.emptyApply"));
+    if (byteLength(text) > MAX_BYTES) return setError(t("kubernetes.yamlModal.overLimit"));
     setBusy("apply");
     setError(null);
     try {
       const out = await api.applyClusterYaml(cluster, text);
-      setOutput(out.trim() || "applied");
+      setOutput(out.trim() || t("kubernetes.yamlModal.appliedStatus"));
       setDiff(null);
-      toast.success("Applied", out.trim().split("\n")[0] || undefined);
+      toast.success(t("kubernetes.yamlModal.appliedToast"), out.trim().split("\n")[0] || undefined);
       onApplied?.();
     } catch (e) {
       setError(String(e));
@@ -165,26 +167,29 @@ export function YamlApplyModal({
     </button>
   );
 
+  const modalTitle = title ?? t("kubernetes.yamlModal.defaultTitle");
+
   return (
     <ModalShell
       open
       onClose={onClose}
       busy={busy !== null}
-      ariaLabel={title ?? "Apply YAML"}
+      ariaLabel={modalTitle}
       className="flex h-[85vh] w-[min(1000px,94vw)] flex-col rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
     >
       <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
         <div className="min-w-0">
-          <p className="truncate text-sm font-semibold text-white">{title ?? "Apply YAML"}</p>
+          <p className="truncate text-sm font-semibold text-white">{modalTitle}</p>
           <p className="text-[11px] text-zinc-500">
-            cluster <span className="font-mono">{cluster}</span> · server-side dry-run diff before apply
+            {t("kubernetes.yamlModal.subtitleBefore")} <span className="font-mono">{cluster}</span>{" "}
+            {t("kubernetes.yamlModal.subtitleAfter")}
           </p>
         </div>
         <Button
           variant="ghost"
           size="icon"
-          title="Close"
-          aria-label="Close"
+          title={t("common.app.close")}
+          aria-label={t("common.app.close")}
           disabled={busy !== null}
           onClick={onClose}
           className="h-7 w-7 rounded-none text-zinc-400"
@@ -194,8 +199,8 @@ export function YamlApplyModal({
       </div>
 
       <div role="tablist" className="flex items-center gap-1 border-b border-zinc-800/60 px-4 pt-2">
-        {tabButton("yaml", "YAML")}
-        {tabButton("quick", "Quick deploy")}
+        {tabButton("yaml", t("kubernetes.yamlModal.tabYaml"))}
+        {tabButton("quick", t("kubernetes.yamlModal.tabQuick"))}
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-4">
@@ -207,7 +212,7 @@ export function YamlApplyModal({
               onKeyDown={onEditorKeyDown}
               spellCheck={false}
               disabled={busy !== null}
-              aria-label="Manifest YAML"
+              aria-label={t("kubernetes.yamlModal.editorAria")}
               placeholder="apiVersion: v1&#10;kind: ConfigMap&#10;…"
               className="min-h-[220px] flex-1 w-full resize-none rounded-none border border-zinc-800 bg-zinc-950 p-3 font-mono text-[12px] leading-relaxed text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-indigo-500 disabled:opacity-50"
             />
@@ -217,7 +222,7 @@ export function YamlApplyModal({
                   overLimit ? "text-rose-400" : "text-zinc-500"
                 }`}
               >
-                {(bytes / 1024).toFixed(1)} / 90 KiB
+                {t("kubernetes.yamlModal.sizeRatio", { kb: (bytes / 1024).toFixed(1) })}
               </span>
               <div className="ml-auto flex items-center gap-2">
                 <Button
@@ -229,7 +234,7 @@ export function YamlApplyModal({
                   onClick={runDiff}
                 >
                   <GitCompare className="h-3.5 w-3.5" />
-                  Diff
+                  {t("kubernetes.yamlModal.diffBtn")}
                 </Button>
                 <Button
                   variant="primary"
@@ -240,7 +245,7 @@ export function YamlApplyModal({
                   onClick={() => runApply(yaml)}
                 >
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  Apply
+                  {t("kubernetes.yamlModal.applyBtn")}
                 </Button>
               </div>
             </div>
@@ -248,7 +253,7 @@ export function YamlApplyModal({
         ) : (
           <div className="grid gap-4 lg:grid-cols-[minmax(0,320px)_minmax(0,1fr)]">
             <div className="space-y-3">
-              <Field label="Name">
+              <Field label={t("kubernetes.yamlModal.quick.name")}>
                 <input
                   className={INPUT}
                   value={form.name}
@@ -257,7 +262,7 @@ export function YamlApplyModal({
                   onChange={(e) => setField("name", e.target.value)}
                 />
               </Field>
-              <Field label="Image">
+              <Field label={t("kubernetes.yamlModal.quick.image")}>
                 <input
                   className={INPUT}
                   value={form.image}
@@ -267,12 +272,12 @@ export function YamlApplyModal({
                 />
               </Field>
               <p className="text-[11px] leading-relaxed text-amber-300/80">
-                The image must be pullable by the cluster, or loaded into it first (kind:{" "}
+                {t("kubernetes.yamlModal.quick.imageHintBefore")}{" "}
                 <span className="font-mono">kind load docker-image &lt;image&gt; --name {cluster}</span>
-                ).
+                {t("kubernetes.yamlModal.quick.imageHintAfter")}
               </p>
               <div className="grid grid-cols-2 gap-3">
-                <Field label="Namespace">
+                <Field label={t("kubernetes.yamlModal.quick.namespace")}>
                   <input
                     className={INPUT}
                     value={form.namespace}
@@ -280,7 +285,7 @@ export function YamlApplyModal({
                     onChange={(e) => setField("namespace", e.target.value)}
                   />
                 </Field>
-                <Field label="Replicas">
+                <Field label={t("kubernetes.yamlModal.quick.replicas")}>
                   <input
                     className={INPUT}
                     type="number"
@@ -291,7 +296,7 @@ export function YamlApplyModal({
                     onChange={(e) => setField("replicas", parseNum(e.target.value))}
                   />
                 </Field>
-                <Field label="Container port">
+                <Field label={t("kubernetes.yamlModal.quick.containerPort")}>
                   <input
                     className={INPUT}
                     type="number"
@@ -302,21 +307,21 @@ export function YamlApplyModal({
                     onChange={(e) => setField("containerPort", parseNum(e.target.value))}
                   />
                 </Field>
-                <Field label="Service">
+                <Field label={t("kubernetes.yamlModal.quick.service")}>
                   <select
                     className={INPUT}
                     value={form.serviceType}
                     disabled={busy !== null}
                     onChange={(e) => setField("serviceType", e.target.value as QuickServiceType)}
                   >
-                    <option value="none">none</option>
+                    <option value="none">{t("kubernetes.yamlModal.quick.serviceNone")}</option>
                     <option value="ClusterIP">ClusterIP</option>
                     <option value="NodePort">NodePort</option>
                   </select>
                 </Field>
               </div>
               {form.serviceType === "NodePort" && (
-                <Field label="NodePort (30000–32767, 0 = automatic)">
+                <Field label={t("kubernetes.yamlModal.quick.nodePortLabel")}>
                   <input
                     className={INPUT}
                     type="number"
@@ -326,7 +331,7 @@ export function YamlApplyModal({
                   />
                 </Field>
               )}
-              <Field label="Env (KEY=value per line)">
+              <Field label={t("kubernetes.yamlModal.quick.envLabel")}>
                 <textarea
                   className="w-full resize-none rounded-none border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-indigo-500 disabled:opacity-50"
                   rows={4}
@@ -348,7 +353,7 @@ export function YamlApplyModal({
 
             <div className="flex min-h-0 flex-col gap-2">
               <span className="text-[10px] uppercase tracking-wider text-zinc-500">
-                Generated YAML
+                {t("kubernetes.yamlModal.quick.generatedYaml")}
               </span>
               <pre className="min-h-[200px] flex-1 overflow-auto rounded-none border border-zinc-800 bg-zinc-950 p-3 font-mono text-[11px] leading-relaxed text-zinc-300 select-text">
                 {preview}
@@ -356,7 +361,7 @@ export function YamlApplyModal({
               <div className="flex items-center justify-end gap-2">
                 <Button variant="outline" size="sm" className="rounded-none" disabled={busy !== null} onClick={openQuickInEditor}>
                   <FileCode2 className="h-3.5 w-3.5" />
-                  Open in YAML editor
+                  {t("kubernetes.yamlModal.quick.openInEditor")}
                 </Button>
                 <Button
                   variant="primary"
@@ -367,7 +372,7 @@ export function YamlApplyModal({
                   onClick={() => runApply(preview)}
                 >
                   <Rocket className="h-3.5 w-3.5" />
-                  Deploy
+                  {t("kubernetes.yamlModal.quick.deploy")}
                 </Button>
               </div>
             </div>
@@ -386,7 +391,7 @@ export function YamlApplyModal({
         {diff && (
           <div className="rounded-none border border-zinc-800 bg-zinc-950/60">
             <div className="flex flex-wrap items-center gap-3 border-b border-zinc-800 px-3 py-2 text-[11px]">
-              <span className="font-semibold text-zinc-300">Diff vs cluster</span>
+              <span className="font-semibold text-zinc-300">{t("kubernetes.yamlModal.diffTitle")}</span>
               {stats && (
                 <span className="font-mono">
                   <span className="text-emerald-400">+{stats.added}</span>{" "}
@@ -395,13 +400,13 @@ export function YamlApplyModal({
               )}
               {diffStale && (
                 <span className="rounded-none border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-amber-300">
-                  stale: the YAML changed since this diff; run Diff again
+                  {t("kubernetes.yamlModal.diffStale")}
                 </span>
               )}
             </div>
             {!diff.changed || diff.text.trim() === "" ? (
               <p className="px-3 py-3 text-xs text-zinc-500">
-                No changes: the cluster already matches this YAML.
+                {t("kubernetes.yamlModal.diffNoChanges")}
               </p>
             ) : (
               <pre className="max-h-72 overflow-auto py-2 font-mono text-[11px] leading-relaxed select-text">
@@ -418,7 +423,7 @@ export function YamlApplyModal({
         {output && (
           <div className="rounded-none border border-emerald-500/30 bg-emerald-500/5">
             <div className="border-b border-emerald-500/20 px-3 py-2 text-[11px] font-semibold text-emerald-300">
-              kubectl output
+              {t("kubernetes.yamlModal.kubectlOutput")}
             </div>
             <pre className="max-h-40 overflow-auto whitespace-pre-wrap px-3 py-2 font-mono text-[11px] text-zinc-300 select-text">
               {output}

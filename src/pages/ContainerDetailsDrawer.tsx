@@ -23,6 +23,7 @@ import { useTerminalFontSize } from "../lib/terminalSettings";
 import { useToast } from "../components/ui/Toast";
 import { api } from "../lib/api";
 import { primeContainerStore } from "../lib/containerStore";
+import { useTranslation } from "../i18n";
 import { formatBytes } from "../lib/utils";
 import type { ContainerDetails, ContainerStats, ResourceLimits } from "../types";
 
@@ -67,6 +68,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
   const confirmingCloseRef = useRef(false);
   const toast = useToast();
   const modal = useModal();
+  const { t, translateStatus } = useTranslation();
   const terminalFontSize = useTerminalFontSize();
   const isRunning = details?.state === "running";
 
@@ -83,11 +85,11 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
         restart_policy: limitsDraft.restart_policy?.trim() || "",
         restart_max_retries: limitsDraft.restart_max_retries?.trim() || "",
       });
-      toast.success("Resource limits updated");
+      toast.success(t("containers.details.limitsUpdated"));
       setLimitsDraft(null);
       await loadAll();
     } catch (err) {
-      toast.error("Could not update limits", String(err));
+      toast.error(t("containers.details.limitsUpdateFailed"), String(err));
     } finally {
       setSavingLimits(false);
     }
@@ -136,7 +138,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
     if (!containerId) return;
     const next = nameDraft.trim().replace(/^\//, "");
     if (!next) {
-      toast.error("Name required", "A container name cannot be empty.");
+      toast.error(t("containers.details.nameRequiredTitle"), t("containers.details.nameRequiredDesc"));
       return;
     }
     if (next === (details?.name || "").replace(/^\//, "")) {
@@ -146,8 +148,8 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
     // Docker's own rule: [a-zA-Z0-9][a-zA-Z0-9_.-]*
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(next)) {
       toast.error(
-        "Invalid name",
-        "Use letters, digits, '_', '.' and '-' (must start with a letter or digit)."
+        t("containers.details.invalidNameTitle"),
+        t("containers.details.invalidNameDesc")
       );
       return;
     }
@@ -156,11 +158,14 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
       await api.renameContainer(containerId, next);
       // Routes and group members follow the new name on the backend.
       void primeContainerStore(true);
-      toast.success("Container renamed", `Now named ${next}`);
+      toast.success(
+        t("containers.details.renamedTitle"),
+        t("containers.details.renamedDesc", { name: next })
+      );
       setRenaming(false);
       await loadAll();
     } catch (err) {
-      toast.error("Could not rename container", String(err));
+      toast.error(t("containers.details.renameFailed"), String(err));
     } finally {
       setSavingName(false);
     }
@@ -291,26 +296,35 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
     try {
       await navigator.clipboard.writeText(details.raw_json);
       setCopied(true);
-      toast.success("Copied to clipboard", "Raw container inspect JSON copied.");
+      toast.success(
+        t("containers.details.inspectCopiedTitle"),
+        t("containers.details.inspectCopiedDesc")
+      );
       setTimeout(() => setCopied(false), 2000);
     } catch (err) {
-      toast.error("Could not copy inspect JSON", String(err));
+      toast.error(t("containers.details.inspectCopyFailed"), String(err));
     }
   };
 
   const handleCopyLogs = async () => {
     const textToCopy = logFilter ? filteredLogs : logs;
     if (!textToCopy) {
-      toast.info("Nothing to copy", "No matching log lines to copy.");
+      toast.info(
+        t("containers.details.nothingToCopyTitle"),
+        t("containers.details.nothingToCopyDesc")
+      );
       return;
     }
     try {
       await navigator.clipboard.writeText(textToCopy);
       setLogsCopied(true);
-      toast.success("Logs copied", "Container logs copied to clipboard.");
+      toast.success(
+        t("containers.details.logsCopiedTitle"),
+        t("containers.details.logsCopiedDesc")
+      );
       setTimeout(() => setLogsCopied(false), 2000);
     } catch (err) {
-      toast.error("Could not copy logs", String(err));
+      toast.error(t("containers.details.logsCopyFailed"), String(err));
     }
   };
 
@@ -321,8 +335,8 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
       setConfirmingClose(true);
       try {
         const confirmed = await modal.showConfirm(
-          "An interactive terminal session is still active. Closing this dialog will terminate the session.",
-          "Close Active Terminal?",
+          t("containers.details.closeTerminalConfirmBody"),
+          t("containers.details.closeTerminalConfirmTitle"),
           "warning"
         );
         if (!confirmed) return;
@@ -332,7 +346,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
       }
     }
     onClose();
-  }, [terminalActive, activeTab, modal, onClose]);
+  }, [terminalActive, activeTab, modal, onClose, t]);
 
   if (!containerId) return null;
 
@@ -348,7 +362,9 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
       open={!!containerId}
       onClose={handleRequestClose}
       busy={confirmingClose}
-      ariaLabel={`Container details: ${details?.name.replace(/^\//, "") || containerId.slice(0, 12)}`}
+      ariaLabel={t("containers.details.ariaLabel", {
+        name: details?.name.replace(/^\//, "") || containerId.slice(0, 12),
+      })}
       className="w-full max-w-4xl h-[90vh] bg-zinc-950 border border-zinc-800/80 rounded-none flex flex-col shadow-2xl"
     >
       {/* Header */}
@@ -364,7 +380,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                       if (e.key === "Enter") void handleRename();
                       if (e.key === "Escape") setRenaming(false);
                     }}
-                    placeholder="container-name"
+                    placeholder={t("containers.details.namePlaceholder")}
                     className="h-8 w-56 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 text-sm text-white outline-none focus:border-blue-500"
                   />
                   <Button
@@ -373,10 +389,10 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                     disabled={savingName || !nameDraft.trim()}
                     isLoading={savingName}
                   >
-                    Save
+                    {t("common.app.save")}
                   </Button>
                   <Button size="sm" variant="ghost" onClick={() => setRenaming(false)} disabled={savingName}>
-                    Cancel
+                    {t("common.app.cancel")}
                   </Button>
                 </div>
               ) : (
@@ -386,8 +402,8 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                   </span>
                   <button
                     type="button"
-                    title="Rename container"
-                    aria-label="Rename container"
+                    title={t("containers.details.renameAction")}
+                    aria-label={t("containers.details.renameAction")}
                     onClick={startRename}
                     className="p-1 rounded-md text-zinc-500 hover:text-white hover:bg-zinc-800/60 transition-colors"
                   >
@@ -401,7 +417,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
             </div>
 
             <div className="flex items-center gap-2">
-              <Button variant="ghost" size="icon" onClick={loadAll} title="Reload Data">
+              <Button variant="ghost" size="icon" onClick={loadAll} title={t("containers.details.reloadData")}>
                 <RotateCw className="w-4 h-4" />
               </Button>
 
@@ -410,15 +426,15 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                   variant="ghost"
                   size="icon"
                   onClick={() => onOpenEditConfig(details)}
-                  title="Edit container & recreate (ports, env, mounts, command)"
-                  aria-label="Edit container configuration"
+                  title={t("containers.details.editConfigTitle")}
+                  aria-label={t("containers.details.editConfigAria")}
                   className="text-amber-400 hover:text-amber-300 hover:bg-amber-500/10"
                 >
                   <Settings2 className="w-4 h-4" />
                 </Button>
               )}
 
-              <Button variant="ghost" size="icon" onClick={handleRequestClose} title="Close">
+              <Button variant="ghost" size="icon" onClick={handleRequestClose} title={t("common.app.close")}>
                 <X className="w-5 h-5" />
               </Button>
             </div>
@@ -435,7 +451,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
               }`}
             >
               <FileText className="w-4 h-4" />
-              Logs Stream
+              {t("containers.details.tabs.logs")}
             </button>
             <button
               onClick={() => setActiveTab("stats")}
@@ -446,7 +462,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
               }`}
             >
               <Activity className="w-4 h-4" />
-              Live Telemetry
+              {t("containers.details.tabs.stats")}
             </button>
             <button
               onClick={() => setActiveTab("inspect")}
@@ -457,7 +473,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
               }`}
             >
               <TerminalIcon className="w-4 h-4" />
-              Inspect JSON
+              {t("containers.details.tabs.inspect")}
             </button>
             <button
               onClick={() => setActiveTab("terminal")}
@@ -468,7 +484,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
               }`}
             >
               <TerminalIcon className="w-4 h-4 text-emerald-400" />
-              Exec Terminal
+              {t("containers.details.tabs.terminal")}
             </button>
           </div>
 
@@ -481,7 +497,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                     <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
                     <input
                       type="text"
-                      placeholder="Search log lines..."
+                      placeholder={t("containers.details.logs.searchPlaceholder")}
                       value={logFilter}
                       onChange={(e) => setLogFilter(e.target.value)}
                       className="w-full h-8 pl-8 pr-3 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-blue-500"
@@ -493,23 +509,27 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                       size="sm"
                       onClick={() => setFollowLogs((v) => !v)}
                       className="gap-1.5"
-                      title={followLogs ? "Pause live log tail" : "Follow live log output"}
+                      title={
+                        followLogs
+                          ? t("containers.details.logs.pauseFollowTitle")
+                          : t("containers.details.logs.followTitle")
+                      }
                     >
                       {followLogs ? (
                         <>
                           <Pause className="w-3.5 h-3.5 text-emerald-400" />
-                          <span className="text-emerald-300">Live</span>
+                          <span className="text-emerald-300">{t("containers.details.logs.live")}</span>
                         </>
                       ) : (
                         <>
                           <Play className="w-3.5 h-3.5 text-zinc-400" />
-                          <span>Follow</span>
+                          <span>{t("containers.details.logs.follow")}</span>
                         </>
                       )}
                     </Button>
                     <Button variant="outline" size="sm" onClick={handleCopyLogs} className="gap-2">
                       {logsCopied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{logsCopied ? "Copied" : "Copy logs"}</span>
+                      <span>{logsCopied ? t("common.app.copied") : t("containers.details.logs.copy")}</span>
                     </Button>
                   </div>
                 </div>
@@ -518,10 +538,10 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                   <div className="p-2.5 rounded-none border border-rose-500/30 bg-rose-500/10 text-xs text-rose-300 flex items-center justify-between gap-2">
                     <span className="flex items-center gap-1.5 break-words">
                       <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                      Failed to load logs: {logsError}
+                      {t("containers.details.logs.loadFailed", { error: logsError })}
                     </span>
                     <Button variant="ghost" size="sm" onClick={loadAll} className="text-rose-200 h-7">
-                      Retry
+                      {t("common.app.retry")}
                     </Button>
                   </div>
                 )}
@@ -530,8 +550,11 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                   <TerminalViewer
                     logs={
                       logFilter
-                        ? filteredLogs || "No log lines match your filter."
-                        : logs || (logsError ? "Unable to display logs." : "No logs output recorded.")
+                        ? filteredLogs || t("containers.details.logs.noMatch")
+                        : logs ||
+                          (logsError
+                            ? t("containers.details.logs.unableToDisplay")
+                            : t("containers.details.logs.empty"))
                     }
                   />
                 </div>
@@ -543,7 +566,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                 <div className="grid grid-cols-2 gap-4">
                   <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-5 shadow-lg">
                     <span className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">
-                      CPU Compute
+                      {t("containers.details.stats.cpuCompute")}
                     </span>
                     <div className="text-3xl font-extrabold text-blue-400 mt-2 font-mono">
                       {stats ? `${stats.cpu_percent.toFixed(2)}%` : "0%"}
@@ -551,18 +574,22 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                   </div>
                   <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-5 shadow-lg">
                     <span className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">
-                      Memory Allocated
+                      {t("containers.details.stats.memoryAllocated")}
                     </span>
                     <div className="text-3xl font-extrabold text-emerald-400 mt-2 font-mono">
                       {stats ? formatBytes(stats.mem_usage) : "0 B"}
                     </div>
                     <span className="text-xs text-zinc-500 mt-1 block">
-                      Limit: {stats ? formatBytes(stats.mem_limit) : "Unlimited"}
+                      {t("containers.details.stats.limit", {
+                        limit: stats
+                          ? formatBytes(stats.mem_limit)
+                          : t("containers.details.stats.unlimited"),
+                      })}
                     </span>
                   </div>
                   <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-5 shadow-lg">
                     <span className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">
-                      Network Inbound (RX)
+                      {t("containers.details.stats.netRx")}
                     </span>
                     <div className="text-3xl font-extrabold text-zinc-200 mt-2 font-mono">
                       {stats ? formatBytes(stats.net_rx) : "0 B"}
@@ -570,7 +597,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                   </div>
                   <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-5 shadow-lg">
                     <span className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">
-                      Network Outbound (TX)
+                      {t("containers.details.stats.netTx")}
                     </span>
                     <div className="text-3xl font-extrabold text-zinc-200 mt-2 font-mono">
                       {stats ? formatBytes(stats.net_tx) : "0 B"}
@@ -579,15 +606,19 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                 </div>
 
                 <div className="bg-zinc-900/40 border border-zinc-800 rounded-2xl p-6 space-y-4 text-xs shadow-lg">
-                  <h4 className="font-semibold text-white text-sm">Network Configuration & Mounts</h4>
+                  <h4 className="font-semibold text-white text-sm">
+                    {t("containers.details.stats.networkAndMounts")}
+                  </h4>
                   <div className="flex justify-between py-2 border-b border-zinc-800/40">
-                    <span className="text-zinc-500">Internal IPv4</span>
+                    <span className="text-zinc-500">{t("containers.details.stats.internalIpv4")}</span>
                     <span className="font-mono text-zinc-200">
-                      {details?.ip_address || "None"}
+                      {details?.ip_address || t("common.app.none")}
                     </span>
                   </div>
                   <div className="py-2">
-                    <span className="text-zinc-500 block mb-2 font-medium">Mountpoints:</span>
+                    <span className="text-zinc-500 block mb-2 font-medium">
+                      {t("containers.details.stats.mountpoints")}
+                    </span>
                     {details?.mounts && details.mounts.length > 0 ? (
                       <ul className="space-y-1.5 font-mono text-zinc-300">
                         {details.mounts.map((m, i) => (
@@ -600,7 +631,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                         ))}
                       </ul>
                     ) : (
-                      <span className="text-zinc-600">No mounted volumes</span>
+                      <span className="text-zinc-600">{t("containers.details.stats.noMounts")}</span>
                     )}
                   </div>
                 </div>
@@ -613,20 +644,20 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                   <div className="p-2.5 rounded-none border border-rose-500/30 bg-rose-500/10 text-xs text-rose-300 flex items-center justify-between gap-2">
                     <span className="flex items-center gap-1.5 break-words">
                       <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                      Failed to inspect container: {inspectError}
+                      {t("containers.details.inspect.loadFailed", { error: inspectError })}
                     </span>
                     <Button variant="ghost" size="sm" onClick={loadAll} className="text-rose-200 h-7">
-                      Retry
+                      {t("common.app.retry")}
                     </Button>
                   </div>
                 )}
                 <div className="flex items-center justify-between">
                   <span className="text-xs text-zinc-500 font-mono">
-                    Complete Docker Container Inspection
+                    {t("containers.details.inspect.subtitle")}
                   </span>
                   <Button variant="outline" size="sm" onClick={handleCopyInspect} className="gap-2">
                     {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copied ? "Copied" : "Copy JSON"}</span>
+                    <span>{copied ? t("common.app.copied") : t("containers.details.inspect.copyJson")}</span>
                   </Button>
                 </div>
 
@@ -635,10 +666,10 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                   <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3 flex items-center justify-between">
                     <div>
                       <span className="text-xs font-semibold text-white block">
-                        Edit Full Configuration
+                        {t("containers.details.inspect.editFullTitle")}
                       </span>
                       <span className="text-[11px] text-zinc-400 block mt-0.5">
-                        Modify ports, environment variables, mounts, command or image (recreate)
+                        {t("containers.details.inspect.editFullDesc")}
                       </span>
                     </div>
                     <Button
@@ -648,7 +679,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                       className="gap-1.5 text-xs text-amber-400 border-amber-500/30 hover:bg-amber-500/10"
                     >
                       <Settings2 className="w-3.5 h-3.5" />
-                      Edit & Recreate
+                      {t("containers.details.inspect.editAndRecreate")}
                     </Button>
                   </div>
                 )}
@@ -657,7 +688,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                 <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-zinc-300">
-                      Resource limits
+                      {t("containers.details.inspect.resourceLimits")}
                     </span>
                     {!limitsDraft && (
                       <Button
@@ -679,7 +710,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                         className="gap-1.5 text-xs text-zinc-400 hover:text-white"
                       >
                         <Pencil className="h-3.5 w-3.5" />
-                        Edit
+                        {t("common.app.edit")}
                       </Button>
                     )}
                   </div>
@@ -687,46 +718,48 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                   {!limitsDraft && (
                     <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-[11px] sm:grid-cols-3">
                       <div className="flex justify-between gap-2">
-                        <dt className="text-zinc-500">Memory</dt>
+                        <dt className="text-zinc-500">{t("containers.details.limits.memory")}</dt>
                         <dd className="text-zinc-200">
                           {details?.limits?.memory_mb
-                            ? `${details.limits.memory_mb} MiB`
-                            : "unlimited"}
+                            ? t("containers.details.limits.mib", { val: details.limits.memory_mb })
+                            : t("containers.details.limits.unlimited")}
                         </dd>
                       </div>
                       <div className="flex justify-between gap-2">
-                        <dt className="text-zinc-500">CPU</dt>
+                        <dt className="text-zinc-500">{t("containers.details.limits.cpu")}</dt>
                         <dd className="text-zinc-200">
                           {details?.limits?.cpus
-                            ? `${details.limits.cpus} cores`
-                            : "unlimited"}
+                            ? t("containers.details.limits.cores", { val: details.limits.cpus })
+                            : t("containers.details.limits.unlimited")}
                         </dd>
                       </div>
                       <div className="flex justify-between gap-2">
-                        <dt className="text-zinc-500">CPU set</dt>
+                        <dt className="text-zinc-500">{t("containers.details.limits.cpuSet")}</dt>
                         <dd className="text-zinc-200">
-                          {details?.limits?.cpuset_cpus || "all"}
+                          {details?.limits?.cpuset_cpus || t("containers.details.limits.all")}
                         </dd>
                       </div>
                       <div className="flex justify-between gap-2">
-                        <dt className="text-zinc-500">Shares</dt>
+                        <dt className="text-zinc-500">{t("containers.details.limits.shares")}</dt>
                         <dd className="text-zinc-200">
-                          {details?.limits?.cpu_shares || "default"}
+                          {details?.limits?.cpu_shares || t("containers.details.limits.default")}
                         </dd>
                       </div>
                       <div className="flex justify-between gap-2">
-                        <dt className="text-zinc-500">PIDs</dt>
+                        <dt className="text-zinc-500">{t("containers.details.limits.pids")}</dt>
                         <dd className="text-zinc-200">
-                          {details?.limits?.pids_limit || "unlimited"}
+                          {details?.limits?.pids_limit || t("containers.details.limits.unlimited")}
                         </dd>
                       </div>
                       <div className="flex justify-between gap-2">
-                        <dt className="text-zinc-500">Restart policy</dt>
+                        <dt className="text-zinc-500">{t("containers.details.limits.restartPolicy")}</dt>
                         <dd className="text-zinc-200">
                           {details?.restart_policy || details?.limits?.restart_policy || "—"}
                           {details?.limits?.restart_policy === "on-failure" &&
                           details?.limits?.restart_max_retries
-                            ? ` (max ${details.limits.restart_max_retries})`
+                            ? ` ${t("containers.details.limits.maxRetries", {
+                                count: details.limits.restart_max_retries,
+                              })}`
                             : ""}
                         </dd>
                       </div>
@@ -737,7 +770,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                     <div className="mt-2 space-y-2">
                       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                         <label className="space-y-1">
-                          <span className="text-[11px] text-zinc-500">Memory (MiB)</span>
+                          <span className="text-[11px] text-zinc-500">{t("containers.details.limits.memoryMib")}</span>
                           <input
                             type="text"
                             value={limitsDraft.memory_mb ?? ""}
@@ -749,7 +782,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                           />
                         </label>
                         <label className="space-y-1">
-                          <span className="text-[11px] text-zinc-500">CPU (cores)</span>
+                          <span className="text-[11px] text-zinc-500">{t("containers.details.limits.cpuCores")}</span>
                           <input
                             type="text"
                             value={limitsDraft.cpus ?? ""}
@@ -761,7 +794,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                           />
                         </label>
                         <label className="space-y-1">
-                          <span className="text-[11px] text-zinc-500">CPU set</span>
+                          <span className="text-[11px] text-zinc-500">{t("containers.details.limits.cpuSet")}</span>
                           <input
                             type="text"
                             value={limitsDraft.cpuset_cpus ?? ""}
@@ -773,7 +806,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                           />
                         </label>
                         <label className="space-y-1">
-                          <span className="text-[11px] text-zinc-500">CPU shares</span>
+                          <span className="text-[11px] text-zinc-500">{t("containers.details.limits.cpuShares")}</span>
                           <input
                             type="text"
                             value={limitsDraft.cpu_shares ?? ""}
@@ -785,7 +818,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                           />
                         </label>
                         <label className="space-y-1">
-                          <span className="text-[11px] text-zinc-500">PIDs limit</span>
+                          <span className="text-[11px] text-zinc-500">{t("containers.details.limits.pidsLimit")}</span>
                           <input
                             type="text"
                             value={limitsDraft.pids_limit ?? ""}
@@ -797,7 +830,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                           />
                         </label>
                         <label className="space-y-1">
-                          <span className="text-[11px] text-zinc-500">Restart policy</span>
+                          <span className="text-[11px] text-zinc-500">{t("containers.details.limits.restartPolicy")}</span>
                           <select
                             value={limitsDraft.restart_policy ?? ""}
                             onChange={(e) =>
@@ -805,7 +838,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                             }
                             className="h-8 w-full rounded-md border border-zinc-800 bg-zinc-950/60 px-2 text-xs text-white outline-none focus:border-zinc-600"
                           >
-                            <option value="">leave unchanged</option>
+                            <option value="">{t("containers.details.limits.leaveUnchanged")}</option>
                             <option value="no">no</option>
                             <option value="always">always</option>
                             <option value="unless-stopped">unless-stopped</option>
@@ -813,7 +846,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                           </select>
                         </label>
                         <label className="space-y-1">
-                          <span className="text-[11px] text-zinc-500">Restart retries (on-failure)</span>
+                          <span className="text-[11px] text-zinc-500">{t("containers.details.limits.restartRetries")}</span>
                           <input
                             type="text"
                             value={limitsDraft.restart_max_retries ?? ""}
@@ -830,8 +863,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                         </label>
                       </div>
                       <p className="text-[11px] text-zinc-600">
-                        Leaving a field empty keeps its current value — the engine can
-                        change a limit but cannot remove one.
+                        {t("containers.details.limits.emptyHint")}
                       </p>
                       <div className="flex justify-end gap-2">
                         <Button
@@ -840,7 +872,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                           onClick={() => setLimitsDraft(null)}
                           disabled={savingLimits}
                         >
-                          Cancel
+                          {t("common.app.cancel")}
                         </Button>
                         <Button
                           variant="primary"
@@ -848,7 +880,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                           onClick={handleSaveLimits}
                           disabled={savingLimits}
                         >
-                          {savingLimits ? "Saving…" : "Save"}
+                          {savingLimits ? t("common.app.saving") : t("common.app.save")}
                         </Button>
                       </div>
                     </div>
@@ -858,7 +890,9 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                 <div className="flex-1 bg-zinc-950 border border-zinc-800 rounded-none p-4 overflow-hidden shadow-inner">
                   <pre className="h-full font-mono text-xs text-blue-300/90 overflow-y-auto whitespace-pre-wrap select-text leading-relaxed">
                     {details?.raw_json ||
-                      (inspectError ? `Inspect failed: ${inspectError}` : "Loading inspect JSON...")}
+                      (inspectError
+                        ? t("containers.details.inspect.inspectFailed", { error: inspectError })
+                        : t("containers.details.inspect.loading"))}
                   </pre>
                 </div>
               </div>
@@ -869,14 +903,14 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                 <div className="flex items-center justify-between">
                   <span className="text-xs text-zinc-500 font-mono">
                     {isRunning
-                      ? "Interactive shell — stdin is live"
+                      ? t("containers.details.terminal.interactiveLive")
                       : debug
-                        ? "Debug — starting container & attaching…"
-                        : "Container is not running"}
+                        ? t("containers.details.terminal.debugAttaching")
+                        : t("containers.details.terminal.notRunning")}
                   </span>
                   {isRunning && (
                     <span className="text-[10px] text-zinc-600 font-mono">
-                      type to interact · exit ends the session
+                      {t("containers.details.terminal.typeHint")}
                     </span>
                   )}
                 </div>
@@ -900,16 +934,16 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                   ) : (
                     <div className="h-full flex flex-col items-center justify-center gap-3 text-center px-6">
                       <p className="text-sm text-zinc-400">
-                        This container is{" "}
+                        {t("containers.details.terminal.stateNoticePrefix")}{" "}
                         <span className="font-semibold">
-                          {details?.state || "not running"}
+                          {details?.state
+                            ? translateStatus(details.state)
+                            : t("containers.details.terminal.stateNotRunning")}
                         </span>
                         .
                       </p>
                       <p className="text-xs text-zinc-600 max-w-sm">
-                        A shell needs a running container. Use the Debug action on
-                        the container row to start it and attach a shell
-                        automatically.
+                        {t("containers.details.terminal.debugHint")}
                       </p>
                     </div>
                   )}

@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 import { isProjectBusy, runComposeOp, useComposeStore } from "../../lib/composeStore";
 import { useToast } from "../ui/Toast";
+import { useTranslation } from "../../i18n";
 
 /** Result of a drawer operation: the value on success, otherwise just a failure flag. */
 export type DrawerRunResult<T> = { ok: true; value: T } | { ok: false };
@@ -13,6 +14,7 @@ export type DrawerRunResult<T> = { ok: true; value: T } | { ok: false };
  */
 export function useDrawerOps(project?: string) {
   const toast = useToast();
+  const { t } = useTranslation();
   const ops = useComposeStore((s) => s.ops);
   const busyCounts = useComposeStore((s) => s.busyCounts);
 
@@ -20,12 +22,12 @@ export function useDrawerOps(project?: string) {
     async <T,>(proj: string, title: string, fn: (opId: string) => Promise<T>): Promise<DrawerRunResult<T>> => {
       const res = await runComposeOp(proj, title, fn);
       if (!res.ok) {
-        toast.error(`${title} failed`, res.error.length > 300 ? `${res.error.slice(0, 300)}…` : res.error);
+        toast.error(t("compose.page.opFailed", { title }), res.error.length > 300 ? `${res.error.slice(0, 300)}…` : res.error);
         return { ok: false };
       }
       return { ok: true, value: res.value };
     },
-    [toast]
+    [t, toast]
   );
 
   const busy = project

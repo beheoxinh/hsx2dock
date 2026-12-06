@@ -6,11 +6,12 @@ import { useModal } from "../ui/ModalContext";
 import { DialogShell, inputClass } from "../compose/composeUi";
 import { api } from "../../lib/api";
 import { cn, formatBytes } from "../../lib/utils";
+import { useTranslation } from "../../i18n";
 import {
-  PRUNE_PRESETS,
   customPruneOptions,
   describePrune,
   formatLastActivity,
+  getPrunePresets,
   prunePresetOptions,
   sharePercent,
   type PrunePresetId,
@@ -31,6 +32,7 @@ type PruneChoice = PrunePresetId | "custom";
 export const BuildCachePanel: React.FC = () => {
   const toast = useToast();
   const modal = useModal();
+  const { t } = useTranslation();
   const [builders, setBuilders] = useState<BuilderInstance[]>([]);
   /** "" = the current builder. */
   const [builder, setBuilder] = useState("");
@@ -72,52 +74,52 @@ export const BuildCachePanel: React.FC = () => {
 
   const onPruned = (reclaimed: number) => {
     setPruneOpen(false);
-    toast.success("Build cache pruned", `Reclaimed ${formatBytes(reclaimed)}`);
+    toast.success(t("builder.cache.toast.pruned"), t("builder.cache.toast.reclaimed", { size: formatBytes(reclaimed) }));
     // The totals are stale now; measuring again is a deliberate click.
     setUsage(null);
   };
 
   const pruneDanglingImages = async () => {
     const ok = await modal.showConfirm(
-      "Remove dangling images (untagged leftovers of earlier builds)? Images in use by a container are kept.",
-      "Remove dangling images",
+      t("builder.cache.confirm.danglingBody"),
+      t("builder.cache.confirm.danglingTitle"),
       "warning"
     );
     if (!ok) return;
     setDanglingBusy(true);
     try {
       const [count, space] = await api.pruneImages(true);
-      toast.success("Dangling images removed", `${count} images, ${formatBytes(space)} reclaimed`);
+      toast.success(t("builder.cache.toast.danglingRemoved"), t("builder.cache.toast.danglingSummary", { count, space: formatBytes(space) }));
     } catch (e) {
-      toast.error("Could not remove dangling images", String(e));
+      toast.error(t("builder.cache.toast.danglingFailed"), String(e));
     } finally {
       setDanglingBusy(false);
     }
   };
 
-  const builderLabel = usageFor || "current builder";
+  const builderLabel = usageFor || t("builder.cache.currentBuilderLower");
   const records = usage?.records ?? [];
   const shownRecords = records.slice(0, limit);
 
   return (
     <section className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
-        <h3 className="text-sm font-semibold text-white">Build cache</h3>
-        <span className="text-xs text-zinc-500">Layers kept by BuildKit. Measuring can take a few seconds.</span>
+        <h3 className="text-sm font-semibold text-white">{t("builder.cache.title")}</h3>
+        <span className="text-xs text-zinc-500">{t("builder.cache.subtitle")}</span>
       </div>
 
       {/* Actions */}
       <div className="flex flex-wrap items-end gap-2 border border-zinc-800 bg-zinc-900/40 p-3">
         <label className="min-w-[12rem]">
-          <span className={sectionLabel}>Builder</span>
+          <span className={sectionLabel}>{t("builder.cache.builderLabel")}</span>
           <select
-            aria-label="Builder"
+            aria-label={t("builder.cache.builderLabel")}
             className={cn(inputClass, "rounded-none")}
             value={builder}
             onChange={(e) => onBuilderChange(e.target.value)}
             disabled={measuring}
           >
-            <option value="">Current builder</option>
+            <option value="">{t("builder.cache.currentBuilder")}</option>
             {builders.map((b) => (
               <option key={b.name} value={b.name}>
                 {b.name} ({b.driver})
@@ -127,15 +129,15 @@ export const BuildCachePanel: React.FC = () => {
         </label>
         <Button size="sm" variant="primary" className="rounded-none" disabled={measuring} onClick={() => void measure()}>
           {measuring ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Gauge className="h-3.5 w-3.5" />}
-          {measuring ? "Measuring…" : usage ? "Measure again" : "Measure cache usage"}
+          {measuring ? t("builder.cache.measuring") : usage ? t("builder.cache.measureAgain") : t("builder.cache.measure")}
         </Button>
         <div className="ml-auto flex flex-wrap gap-2">
           <Button size="sm" variant="outline" className="rounded-none" disabled={measuring} onClick={() => setPruneOpen(true)}>
-            <Eraser className="h-3.5 w-3.5" /> Prune cache…
+            <Eraser className="h-3.5 w-3.5" /> {t("builder.cache.pruneButton")}
           </Button>
           <Button size="sm" variant="outline" className="rounded-none" disabled={danglingBusy} onClick={() => void pruneDanglingImages()}>
             {danglingBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
-            Remove dangling images
+            {t("builder.cache.removeDangling")}
           </Button>
         </div>
       </div>
@@ -144,27 +146,27 @@ export const BuildCachePanel: React.FC = () => {
 
       {!usage ? (
         <div className="border border-dashed border-zinc-800 py-10 text-center text-xs text-zinc-500">
-          {measuring ? "Reading the cache…" : "Press Measure cache usage to read the totals for this builder."}
+          {measuring ? t("builder.cache.reading") : t("builder.cache.emptyPrompt")}
         </div>
       ) : (
         <div className="space-y-3">
           <div className="grid grid-cols-1 gap-px border border-zinc-800 bg-zinc-800 text-xs sm:grid-cols-3">
-            <Stat label={`Total · ${builderLabel}`} value={formatBytes(usage.total)} />
-            <Stat label="Reclaimable" value={formatBytes(usage.reclaimable)} hint="Records no build is using now" tone="text-emerald-300" />
-            <Stat label="Shared" value={formatBytes(usage.shared)} hint="Records other builds reuse" tone="text-sky-300" />
+            <Stat label={t("builder.cache.stat.total", { builder: builderLabel })} value={formatBytes(usage.total)} />
+            <Stat label={t("builder.cache.stat.reclaimable")} value={formatBytes(usage.reclaimable)} hint={t("builder.cache.stat.reclaimableHint")} tone="text-emerald-300" />
+            <Stat label={t("builder.cache.stat.shared")} value={formatBytes(usage.shared)} hint={t("builder.cache.stat.sharedHint")} tone="text-sky-300" />
           </div>
 
           {usage.by_type.length > 0 && (
             <div className="space-y-1.5 border border-zinc-800 bg-zinc-900/40 p-3 text-xs">
-              <span className={sectionLabel}>By type</span>
+              <span className={sectionLabel}>{t("builder.cache.byType")}</span>
               {usage.by_type.map(([type, bytes]) => {
                 const pct = sharePercent(bytes, usage.total);
                 return (
                   <div key={type} className="grid grid-cols-[minmax(7rem,12rem)_1fr_6rem] items-center gap-3">
                     <span className="truncate font-mono text-[11px] text-zinc-300" title={type}>
-                      {type || "unknown"}
+                      {type || t("common.app.unknown")}
                     </span>
-                    <div className="h-2 bg-zinc-800" title={`${pct}% of total`}>
+                    <div className="h-2 bg-zinc-800" title={t("builder.cache.pctOfTotal", { pct })}>
                       <div className="h-2 bg-indigo-500/70" style={{ width: `${pct}%` }} />
                     </div>
                     <span className="text-right font-mono text-[11px] text-zinc-400">{formatBytes(bytes)}</span>
@@ -175,9 +177,9 @@ export const BuildCachePanel: React.FC = () => {
           )}
 
           <div>
-            <span className={sectionLabel}>Largest records ({records.length})</span>
+            <span className={sectionLabel}>{t("builder.cache.largestRecords", { count: records.length })}</span>
             {records.length === 0 ? (
-              <p className="border border-dashed border-zinc-800 py-6 text-center text-xs text-zinc-500">The cache is empty.</p>
+              <p className="border border-dashed border-zinc-800 py-6 text-center text-xs text-zinc-500">{t("builder.cache.empty")}</p>
             ) : (
               <ul className="divide-y divide-zinc-800 border border-zinc-800 text-xs">
                 {shownRecords.map((r) => (
@@ -188,7 +190,7 @@ export const BuildCachePanel: React.FC = () => {
             {records.length > shownRecords.length && (
               <div className="mt-2 text-center">
                 <Button size="sm" variant="outline" className="rounded-none" onClick={() => setLimit((n) => n + RECORD_PAGE)}>
-                  Show more ({records.length - shownRecords.length} left)
+                  {t("builder.cache.showMore", { left: records.length - shownRecords.length })}
                 </Button>
               </div>
             )}
@@ -210,25 +212,28 @@ const Stat: React.FC<{ label: string; value: string; hint?: string; tone?: strin
   </div>
 );
 
-const RecordRow: React.FC<{ record: CacheRecord }> = ({ record: r }) => (
-  <li className="grid grid-cols-1 items-center gap-2 px-3 py-2 md:grid-cols-[1fr_7rem_6rem_7rem_auto]">
-    <span className="min-w-0 truncate font-mono text-zinc-200" title={r.description}>
-      {r.description || r.id}
-    </span>
-    <span className="truncate text-[11px] text-zinc-500" title={`Kind: ${r.kind}`}>
-      {r.kind || "—"}
-    </span>
-    <span className="font-mono text-zinc-300">{formatBytes(r.size)}</span>
-    <span className="text-[11px] text-zinc-500" title={`Last used ${r.last_used}, used ${r.usage_count} times`}>
-      {formatLastActivity(r.last_used)}
-    </span>
-    <span className="flex flex-wrap gap-1">
-      {r.reclaimable && <Badge tone="border-emerald-500/40 text-emerald-300 bg-emerald-500/10">reclaimable</Badge>}
-      {r.shared && <Badge tone="border-sky-500/40 text-sky-300 bg-sky-500/10">shared</Badge>}
-      {r.in_use && <Badge tone="border-amber-500/40 text-amber-300 bg-amber-500/10">in use</Badge>}
-    </span>
-  </li>
-);
+const RecordRow: React.FC<{ record: CacheRecord }> = ({ record: r }) => {
+  const { t } = useTranslation();
+  return (
+    <li className="grid grid-cols-1 items-center gap-2 px-3 py-2 md:grid-cols-[1fr_7rem_6rem_7rem_auto]">
+      <span className="min-w-0 truncate font-mono text-zinc-200" title={r.description}>
+        {r.description || r.id}
+      </span>
+      <span className="truncate text-[11px] text-zinc-500" title={t("builder.cache.recordKind", { kind: r.kind })}>
+        {r.kind || "—"}
+      </span>
+      <span className="font-mono text-zinc-300">{formatBytes(r.size)}</span>
+      <span className="text-[11px] text-zinc-500" title={t("builder.cache.recordUsage", { lastUsed: r.last_used, count: r.usage_count })}>
+        {formatLastActivity(r.last_used)}
+      </span>
+      <span className="flex flex-wrap gap-1">
+        {r.reclaimable && <Badge tone="border-emerald-500/40 text-emerald-300 bg-emerald-500/10">{t("builder.cache.badge.reclaimable")}</Badge>}
+        {r.shared && <Badge tone="border-sky-500/40 text-sky-300 bg-sky-500/10">{t("builder.cache.badge.shared")}</Badge>}
+        {r.in_use && <Badge tone="border-amber-500/40 text-amber-300 bg-amber-500/10">{t("builder.cache.badge.inUse")}</Badge>}
+      </span>
+    </li>
+  );
+};
 
 const Badge: React.FC<{ tone: string; children: React.ReactNode }> = ({ tone, children }) => (
   <span className={cn("border px-1.5 py-0.5 text-[10px] uppercase tracking-wider rounded-none", tone)}>{children}</span>
@@ -246,6 +251,7 @@ interface PruneCacheDialogProps {
 const PruneCacheDialog: React.FC<PruneCacheDialogProps> = ({ builder, builderLabel, onClose, onPruned }) => {
   const toast = useToast();
   const modal = useModal();
+  const { t } = useTranslation();
   const [choice, setChoice] = useState<PruneChoice>("unused-7d");
   const [until, setUntil] = useState("");
   const [maxUsedSpace, setMaxUsedSpace] = useState("");
@@ -259,13 +265,14 @@ const PruneCacheDialog: React.FC<PruneCacheDialogProps> = ({ builder, builderLab
 
   const preview = "options" in planned ? describePrune(planned.options) : [];
   const isEverything = "options" in planned && !!planned.options.all;
+  const presets = getPrunePresets();
 
   const run = async () => {
     if (!("options" in planned)) return;
     const lines = describePrune(planned.options).map((l) => `• ${l}`);
     const ok = await modal.showConfirm(
-      `Prune the build cache of ${builderLabel}:\n${lines.join("\n")}\n\nThis cannot be undone.`,
-      "Prune build cache",
+      t("builder.cache.prune.confirmBody", { builder: builderLabel, lines: lines.join("\n") }),
+      t("builder.cache.prune.title"),
       isEverything ? "danger" : "warning"
     );
     if (!ok) return;
@@ -274,7 +281,7 @@ const PruneCacheDialog: React.FC<PruneCacheDialogProps> = ({ builder, builderLab
       const reclaimed = await api.builderCachePrune(planned.options);
       onPruned(reclaimed);
     } catch (e) {
-      toast.error("Prune failed", String(e));
+      toast.error(t("builder.cache.prune.failed"), String(e));
     } finally {
       setBusy(false);
     }
@@ -282,14 +289,14 @@ const PruneCacheDialog: React.FC<PruneCacheDialogProps> = ({ builder, builderLab
 
   return (
     <DialogShell
-      title="Prune build cache"
+      title={t("builder.cache.prune.title")}
       subtitle={builderLabel}
       icon={<Database className="h-4 w-4" />}
       onClose={() => !busy && onClose()}
       footer={
         <>
           <Button size="sm" variant="ghost" className="rounded-none" disabled={busy} onClick={onClose}>
-            Cancel
+            {t("common.app.cancel")}
           </Button>
           <Button
             size="sm"
@@ -299,16 +306,16 @@ const PruneCacheDialog: React.FC<PruneCacheDialogProps> = ({ builder, builderLab
             onClick={() => void run()}
           >
             {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Eraser className="h-3.5 w-3.5" />}
-            {busy ? "Pruning…" : "Prune…"}
+            {busy ? t("builder.cache.prune.pruning") : t("builder.cache.prune.action")}
           </Button>
         </>
       }
     >
       <div className="space-y-4 text-xs">
         <div>
-          <span className={sectionLabel}>What to remove</span>
+          <span className={sectionLabel}>{t("builder.cache.prune.whatToRemove")}</span>
           <div className="flex flex-wrap gap-1.5">
-            {PRUNE_PRESETS.map((p) => (
+            {presets.map((p) => (
               <button
                 key={p.id}
                 type="button"
@@ -332,7 +339,7 @@ const PruneCacheDialog: React.FC<PruneCacheDialogProps> = ({ builder, builderLab
                 choice === "custom" ? "border-indigo-500 bg-indigo-500/10 text-white" : "border-zinc-700 text-zinc-400 hover:text-zinc-200"
               )}
             >
-              Custom
+              {t("builder.cache.prune.custom")}
             </button>
           </div>
         </div>
@@ -340,34 +347,34 @@ const PruneCacheDialog: React.FC<PruneCacheDialogProps> = ({ builder, builderLab
         {choice === "custom" && (
           <div className="grid grid-cols-1 gap-3 border border-zinc-800 bg-zinc-900/40 p-3 md:grid-cols-2">
             <label>
-              <span className={sectionLabel}>Unused for longer than</span>
+              <span className={sectionLabel}>{t("builder.cache.prune.unusedLonger")}</span>
               <input
                 className={inputClass}
                 value={until}
                 onChange={(e) => setUntil(e.target.value)}
                 placeholder="24h"
-                aria-label="Unused for longer than"
+                aria-label={t("builder.cache.prune.unusedLonger")}
               />
             </label>
             <label>
-              <span className={sectionLabel}>Keep at most</span>
+              <span className={sectionLabel}>{t("builder.cache.prune.keepAtMost")}</span>
               <input
                 className={inputClass}
                 value={maxUsedSpace}
                 onChange={(e) => setMaxUsedSpace(e.target.value)}
                 placeholder="5GB"
-                aria-label="Keep at most"
+                aria-label={t("builder.cache.prune.keepAtMost")}
               />
             </label>
             <label className="flex items-center gap-2 text-zinc-300 md:col-span-2">
               <input type="checkbox" checked={includeAll} onChange={(e) => setIncludeAll(e.target.checked)} />
-              Include all records, not only unused ones
+              {t("builder.cache.prune.includeAll")}
             </label>
           </div>
         )}
 
         <div className="border border-zinc-800 bg-zinc-950/60 p-3">
-          <span className={sectionLabel}>Will remove</span>
+          <span className={sectionLabel}>{t("builder.cache.prune.willRemove")}</span>
           {"error" in planned ? (
             <p className="text-amber-300">{planned.error}</p>
           ) : (

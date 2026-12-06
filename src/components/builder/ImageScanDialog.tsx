@@ -5,6 +5,7 @@ import { useToast } from "../ui/Toast";
 import { DialogShell, IconBadge, inputClass } from "../compose/composeUi";
 import { api, events, openExternalUrl } from "../../lib/api";
 import { cn } from "../../lib/utils";
+import { useTranslation } from "../../i18n";
 import {
   NO_VULN_FILTER,
   SEVERITIES,
@@ -13,6 +14,7 @@ import {
   isFixable,
   isTrivyMissing,
   sortVulnerabilities,
+  type Severity,
   type VulnFilter,
 } from "../../lib/builderTools";
 import type { ScanReport } from "../../types";
@@ -38,8 +40,8 @@ const SEVERITY_TONE: Record<string, string> = {
 };
 
 const SBOM_FORMATS = [
-  { value: "cyclonedx", label: "CycloneDX (JSON)" },
-  { value: "spdx-json", label: "SPDX (JSON)" },
+  { value: "cyclonedx", labelKey: "builder.scan.sbom.cyclonedx" },
+  { value: "spdx-json", labelKey: "builder.scan.sbom.spdx" },
 ] as const;
 
 /**
@@ -49,6 +51,7 @@ const SBOM_FORMATS = [
  */
 export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose }) => {
   const toast = useToast();
+  const { t } = useTranslation();
   const [report, setReport] = useState<ScanReport | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [scanning, setScanning] = useState(false);
@@ -96,7 +99,7 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
       const r = await api.builderScanImage(image);
       setReport(r);
       setLimit(ROW_PAGE);
-      toast.success("Scan finished", `${r.vulnerabilities.length} findings`);
+      toast.success(t("builder.scan.finished"), t("builder.scan.findingsCount", { count: r.vulnerabilities.length }));
     } catch (e) {
       const msg = String(e);
       if (isTrivyMissing(msg)) setTrivyMissing(true);
@@ -109,15 +112,15 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
   const exportSbom = async () => {
     const dest = sbomDest.trim();
     if (!dest.startsWith("/")) {
-      toast.error("Use an absolute path", "The SBOM file needs a full path, for example /home/you/sbom.json");
+      toast.error(t("builder.scan.sbom.absErrorTitle"), t("builder.scan.sbom.absErrorBody"));
       return;
     }
     setExporting(true);
     try {
       const written = await api.builderExportSbom(image, sbomFormat, dest);
-      toast.success("SBOM exported", written);
+      toast.success(t("builder.scan.sbom.exported"), written);
     } catch (e) {
-      toast.error("SBOM export failed", String(e));
+      toast.error(t("builder.scan.sbom.exportFailed"), String(e));
     } finally {
       setExporting(false);
     }
@@ -127,16 +130,21 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
   const visible = useMemo(() => filterVulnerabilities(sorted, filter), [sorted, filter]);
   const shown = visible.slice(0, limit);
 
+  const severityLabel = (raw: string) => {
+    const key = raw.trim().toLowerCase() as Severity;
+    return SEVERITIES.includes(key) ? t(`builder.scan.severity.${key}`) : raw.toLowerCase();
+  };
+
   return (
     <DialogShell
-      title="Image scan"
+      title={t("builder.scan.title")}
       subtitle={image}
       icon={<ShieldAlert className="h-4 w-4" />}
       onClose={onClose}
       className="max-w-5xl max-h-[90vh]"
       footer={
         <Button size="sm" variant="ghost" className="rounded-none" onClick={onClose}>
-          Close
+          {t("common.app.close")}
         </Button>
       }
     >
@@ -145,23 +153,24 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="primary" className="rounded-none" disabled={scanning} onClick={() => void runScan()}>
             {scanning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
-            {scanning ? "Scanning…" : report ? "Scan again" : "Scan image"}
+            {scanning ? t("builder.scan.scanning") : report ? t("builder.scan.scanAgain") : t("builder.scan.scanImage")}
           </Button>
           {report && (
             <span className="text-zinc-500">
-              Last scan {formatWhen(report.scanned_at)}
+              {t("builder.scan.lastScan", { when: formatWhen(report.scanned_at) })}
               {report.os ? ` · ${report.os}` : ""}
             </span>
           )}
-          {!loaded && <span className="text-zinc-500">Loading saved report…</span>}
+          {!loaded && <span className="text-zinc-500">{t("builder.scan.loadingReport")}</span>}
         </div>
 
         {trivyMissing && (
           <p className="flex items-start gap-2 border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-200">
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span>
-              Trivy is not installed. Install it from <strong>Settings › Tools</strong> (Trivy), then scan
-              again.
+              {t("builder.scan.trivyMissingPrefix")}
+              <strong>{t("builder.scan.trivyMissingPath")}</strong>
+              {t("builder.scan.trivyMissingSuffix")}
             </span>
           </p>
         )}
@@ -170,10 +179,10 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
         {/* Progress log: only while a scan runs or its output is still at hand */}
         {(scanning || log.length > 0) && (
           <div>
-            <span className={sectionLabel}>Trivy output</span>
+            <span className={sectionLabel}>{t("builder.scan.trivyOutput")}</span>
             <div className="max-h-36 overflow-y-auto border border-zinc-800 bg-black/40 p-2 font-mono text-[11px] text-zinc-400">
               {log.length === 0 ? (
-                <div className="text-zinc-500">Waiting for Trivy… the first scan downloads its vulnerability database.</div>
+                <div className="text-zinc-500">{t("builder.scan.waitingTrivy")}</div>
               ) : (
                 log.map((line, i) => (
                   <div key={i} className="whitespace-pre-wrap break-all">
@@ -191,28 +200,28 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
             <div className="grid grid-cols-2 gap-px border border-zinc-800 bg-zinc-800 sm:grid-cols-4 lg:grid-cols-7">
               {SEVERITIES.map((s) => (
                 <div key={s} className="bg-zinc-950 px-3 py-2">
-                  <div className="text-[10px] uppercase tracking-wider text-zinc-500">{s}</div>
+                  <div className="text-[10px] uppercase tracking-wider text-zinc-500">{severityLabel(s)}</div>
                   <div className={cn("mt-0.5 inline-flex min-w-[2.5rem] justify-center border px-1.5 py-0.5 font-mono text-sm", SEVERITY_TONE[s])}>
                     {report.counts[s]}
                   </div>
                 </div>
               ))}
               <div className="bg-zinc-950 px-3 py-2">
-                <div className="text-[10px] uppercase tracking-wider text-zinc-500">Fixable</div>
+                <div className="text-[10px] uppercase tracking-wider text-zinc-500">{t("builder.scan.fixable")}</div>
                 <div className="mt-0.5 font-mono text-sm text-emerald-300">{report.fixable}</div>
               </div>
               <div className="bg-zinc-950 px-3 py-2">
-                <div className="text-[10px] uppercase tracking-wider text-zinc-500">Findings</div>
+                <div className="text-[10px] uppercase tracking-wider text-zinc-500">{t("builder.scan.findings")}</div>
                 <div className="mt-0.5 font-mono text-sm text-zinc-200">{report.vulnerabilities.length}</div>
               </div>
             </div>
             {report.truncated && (
-              <p className="text-[11px] text-amber-300">The report was truncated to the most severe findings.</p>
+              <p className="text-[11px] text-amber-300">{t("builder.scan.truncated")}</p>
             )}
 
             {/* Filters */}
             <div className="flex flex-wrap items-center gap-2">
-              <div role="group" aria-label="Filter by severity" className="flex flex-wrap gap-1">
+              <div role="group" aria-label={t("builder.scan.filterSeverityAria")} className="flex flex-wrap gap-1">
                 <button
                   type="button"
                   aria-pressed={filter.severity === null}
@@ -222,7 +231,7 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
                     filter.severity === null ? "border-indigo-500 text-white" : "border-zinc-700 text-zinc-400 hover:text-zinc-200"
                   )}
                 >
-                  All
+                  {t("builder.scan.all")}
                 </button>
                 {SEVERITIES.map((s) => (
                   <button
@@ -235,7 +244,7 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
                       filter.severity === s ? SEVERITY_TONE[s] : "border-zinc-700 text-zinc-400 hover:text-zinc-200"
                     )}
                   >
-                    {s} {report.counts[s]}
+                    {severityLabel(s)} {report.counts[s]}
                   </button>
                 ))}
               </div>
@@ -243,8 +252,8 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
                 type="search"
                 value={filter.text}
                 onChange={(e) => setFilter({ ...filter, text: e.target.value })}
-                placeholder="Filter by CVE, package, title…"
-                aria-label="Filter findings"
+                placeholder={t("builder.scan.filterPlaceholder")}
+                aria-label={t("builder.scan.filterAria")}
                 className={cn(inputClass, "max-w-xs flex-1")}
               />
               <button
@@ -256,82 +265,86 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
                   filter.fixableOnly ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-200" : "border-zinc-700 text-zinc-400 hover:text-zinc-200"
                 )}
               >
-                Fixable only
+                {t("builder.scan.fixableOnly")}
               </button>
               <span className="ml-auto text-zinc-500">
-                {visible.length} of {sorted.length}
+                {t("builder.scan.visibleOfTotal", { visible: visible.length, total: sorted.length })}
               </span>
             </div>
 
             {/* Findings: one full-width row each */}
             {shown.length === 0 ? (
               <p className="border border-dashed border-zinc-800 py-8 text-center text-zinc-500">
-                {report.vulnerabilities.length === 0 ? "No vulnerabilities found." : "No findings match the filter."}
+                {report.vulnerabilities.length === 0 ? t("builder.scan.noVulns") : t("builder.scan.noMatches")}
               </p>
             ) : (
               <div className="border border-zinc-800">
                 <div className="hidden grid-cols-[6.5rem_9rem_1fr_1fr_2fr_1fr] gap-3 border-b border-zinc-800 bg-zinc-900/60 px-3 py-1.5 text-[10px] uppercase tracking-wider text-zinc-500 md:grid">
-                  <span>Severity</span>
-                  <span>CVE</span>
-                  <span>Package</span>
-                  <span>Version</span>
-                  <span>Title</span>
-                  <span>Target</span>
+                  <span>{t("builder.scan.col.severity")}</span>
+                  <span>{t("builder.scan.col.cve")}</span>
+                  <span>{t("builder.scan.col.package")}</span>
+                  <span>{t("builder.scan.col.version")}</span>
+                  <span>{t("builder.scan.col.title")}</span>
+                  <span>{t("builder.scan.col.target")}</span>
                 </div>
                 <ul className="max-h-[38vh] divide-y divide-zinc-800 overflow-y-auto">
-                  {shown.map((v) => (
-                    <li
-                      key={`${v.id}|${v.package}|${v.installed}|${v.target}`}
-                      className="grid grid-cols-1 gap-1 px-3 py-2 md:grid-cols-[6.5rem_9rem_1fr_1fr_2fr_1fr] md:items-center md:gap-3"
-                    >
-                      <span>
-                        <span
-                          title={`Severity ${v.severity}`}
-                          className={cn(
-                            "inline-block border px-1.5 py-0.5 text-[10px] font-semibold uppercase rounded-none",
-                            SEVERITY_TONE[v.severity.toLowerCase()] ?? SEVERITY_TONE.unknown
-                          )}
-                        >
-                          {v.severity.toLowerCase()}
-                        </span>
-                      </span>
-                      <span className="min-w-0 truncate font-mono text-zinc-200">
-                        {/^https?:\/\//i.test(v.url) ? (
-                          <button
-                            type="button"
-                            onClick={() => void openExternalUrl(v.url)}
-                            title={`Open ${v.url}`}
-                            className="text-sky-300 hover:underline"
+                  {shown.map((v) => {
+                    const sevLabel = severityLabel(v.severity);
+                    const noFix = t("builder.scan.noFix");
+                    return (
+                      <li
+                        key={`${v.id}|${v.package}|${v.installed}|${v.target}`}
+                        className="grid grid-cols-1 gap-1 px-3 py-2 md:grid-cols-[6.5rem_9rem_1fr_1fr_2fr_1fr] md:items-center md:gap-3"
+                      >
+                        <span>
+                          <span
+                            title={t("builder.scan.severityTitle", { severity: sevLabel })}
+                            className={cn(
+                              "inline-block border px-1.5 py-0.5 text-[10px] font-semibold uppercase rounded-none",
+                              SEVERITY_TONE[v.severity.toLowerCase()] ?? SEVERITY_TONE.unknown
+                            )}
                           >
-                            {v.id}
-                          </button>
-                        ) : (
-                          v.id
-                        )}
-                      </span>
-                      <span className="min-w-0 truncate font-mono text-zinc-300" title={v.package}>
-                        {v.package}
-                      </span>
-                      <span className="min-w-0 truncate font-mono text-zinc-400" title={`${v.installed} → ${v.fixed || "no fix"}`}>
-                        {v.installed}
-                        <span className="text-zinc-600"> → </span>
-                        <span className={isFixable(v) ? "text-emerald-300" : "text-zinc-600"}>{v.fixed || "no fix"}</span>
-                      </span>
-                      <span className="min-w-0 truncate text-zinc-300" title={v.title}>
-                        {v.title || "—"}
-                      </span>
-                      <span className="min-w-0 truncate font-mono text-[11px] text-zinc-500" title={v.target}>
-                        {v.target}
-                      </span>
-                    </li>
-                  ))}
+                            {sevLabel}
+                          </span>
+                        </span>
+                        <span className="min-w-0 truncate font-mono text-zinc-200">
+                          {/^https?:\/\//i.test(v.url) ? (
+                            <button
+                              type="button"
+                              onClick={() => void openExternalUrl(v.url)}
+                              title={t("builder.scan.openUrlTitle", { url: v.url })}
+                              className="text-sky-300 hover:underline"
+                            >
+                              {v.id}
+                            </button>
+                          ) : (
+                            v.id
+                          )}
+                        </span>
+                        <span className="min-w-0 truncate font-mono text-zinc-300" title={v.package}>
+                          {v.package}
+                        </span>
+                        <span className="min-w-0 truncate font-mono text-zinc-400" title={`${v.installed} → ${v.fixed || noFix}`}>
+                          {v.installed}
+                          <span className="text-zinc-600"> → </span>
+                          <span className={isFixable(v) ? "text-emerald-300" : "text-zinc-600"}>{v.fixed || noFix}</span>
+                        </span>
+                        <span className="min-w-0 truncate text-zinc-300" title={v.title}>
+                          {v.title || "—"}
+                        </span>
+                        <span className="min-w-0 truncate font-mono text-[11px] text-zinc-500" title={v.target}>
+                          {v.target}
+                        </span>
+                      </li>
+                    );
+                  })}
                 </ul>
               </div>
             )}
             {visible.length > shown.length && (
               <div className="text-center">
                 <Button size="sm" variant="outline" className="rounded-none" onClick={() => setLimit((n) => n + ROW_PAGE)}>
-                  Show more ({visible.length - shown.length} left)
+                  {t("builder.scan.showMore", { left: visible.length - shown.length })}
                 </Button>
               </div>
             )}
@@ -341,22 +354,22 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
         {/* SBOM export */}
         <div className="border border-zinc-800 bg-zinc-900/40 p-3">
           <div className="mb-2 flex items-center gap-2">
-            <IconBadge hint="Software bill of materials" tone="info">
+            <IconBadge hint={t("builder.scan.sbom.hint")} tone="info">
               <FileDown className="h-3.5 w-3.5" />
             </IconBadge>
-            <span className="text-sm font-medium text-zinc-200">Export SBOM</span>
-            <span className="text-zinc-500">Trivy writes the file; the path must be absolute.</span>
+            <span className="text-sm font-medium text-zinc-200">{t("builder.scan.sbom.title")}</span>
+            <span className="text-zinc-500">{t("builder.scan.sbom.absNote")}</span>
           </div>
           <div className="grid grid-cols-1 gap-2 md:grid-cols-[14rem_1fr_auto] md:items-center">
             <select
-              aria-label="SBOM format"
+              aria-label={t("builder.scan.sbom.formatAria")}
               value={sbomFormat}
               onChange={(e) => setSbomFormat(e.target.value as "cyclonedx" | "spdx-json")}
               className={cn(inputClass, "w-full rounded-none")}
             >
               {SBOM_FORMATS.map((f) => (
                 <option key={f.value} value={f.value}>
-                  {f.label}
+                  {t(f.labelKey)}
                 </option>
               ))}
             </select>
@@ -364,8 +377,8 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
               type="text"
               value={sbomDest}
               onChange={(e) => setSbomDest(e.target.value)}
-              placeholder="/absolute/path/to/sbom.json"
-              aria-label="SBOM destination"
+              placeholder={t("builder.scan.sbom.destPlaceholder")}
+              aria-label={t("builder.scan.sbom.destAria")}
               className={cn(inputClass, "font-mono")}
             />
             <Button
@@ -376,7 +389,7 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
               onClick={() => void exportSbom()}
             >
               {exporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileDown className="h-3.5 w-3.5" />}
-              Export
+              {t("builder.scan.sbom.export")}
             </Button>
           </div>
         </div>

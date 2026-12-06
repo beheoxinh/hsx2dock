@@ -6,6 +6,7 @@ import { Button } from "../ui/Button";
 import { ModalShell } from "../ui/ModalShell";
 import { useModal } from "../ui/ModalContext";
 import { useToast } from "../ui/Toast";
+import { useTranslation } from "../../i18n";
 
 const rowKey = (l: Pick<ServiceLink, "namespace" | "name">) => `${l.namespace}/${l.name}`;
 
@@ -29,6 +30,7 @@ export const ServiceLinksPanel: React.FC<{ cluster: string; refreshKey?: number 
   cluster,
   refreshKey: parentRefreshKey = 0,
 }) => {
+  const { t } = useTranslation();
   const toast = useToast();
   const modal = useModal();
   const activeClusterRef = useRef(cluster);
@@ -98,8 +100,13 @@ export const ServiceLinksPanel: React.FC<{ cluster: string; refreshKey?: number 
   const runUnlink = async (l: ServiceLink) => {
     const target = cluster;
     const ok = await modal.showConfirm(
-      `Unlink ${l.namespace}/${l.name} (source ${l.source}) from ${target}?`,
-      "Unlink service",
+      t("kubernetes.serviceLinks.unlinkConfirm", {
+        ns: l.namespace,
+        name: l.name,
+        source: l.source,
+        cluster: target,
+      }),
+      t("kubernetes.serviceLinks.unlinkTitle"),
       "danger"
     );
     if (!ok || activeClusterRef.current !== target) return;
@@ -108,11 +115,11 @@ export const ServiceLinksPanel: React.FC<{ cluster: string; refreshKey?: number 
     try {
       await api.unlinkClusterService(target, l.namespace, l.name);
       if (activeClusterRef.current !== target) return;
-      toast.success("Service unlinked", key);
+      toast.success(t("kubernetes.serviceLinks.unlinkedToast"), key);
       setRefreshKey((k) => k + 1);
     } catch (e) {
       if (activeClusterRef.current === target) {
-        toast.error("Unlink failed", errText(e));
+        toast.error(t("kubernetes.serviceLinks.unlinkFailed"), errText(e));
       }
     } finally {
       if (activeClusterRef.current === target) {
@@ -125,9 +132,9 @@ export const ServiceLinksPanel: React.FC<{ cluster: string; refreshKey?: number 
     <section className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h3 className="text-sm font-semibold text-white">Service links</h3>
+          <h3 className="text-sm font-semibold text-white">{t("kubernetes.serviceLinks.title")}</h3>
           <p className="text-[11px] text-zinc-500">
-            Services from other running clusters, exposed on this cluster through a local link.
+            {t("kubernetes.serviceLinks.subtitle")}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -138,7 +145,7 @@ export const ServiceLinksPanel: React.FC<{ cluster: string; refreshKey?: number 
             onClick={() => setRefreshKey((k) => k + 1)}
             disabled={loading}
           >
-            Refresh
+            {t("common.app.refresh")}
           </Button>
           <Button
             variant="primary"
@@ -147,7 +154,7 @@ export const ServiceLinksPanel: React.FC<{ cluster: string; refreshKey?: number 
             onClick={() => setDialogOpen(true)}
           >
             <Link2 className="w-3.5 h-3.5" />
-            Link from another cluster…
+            {t("kubernetes.serviceLinks.linkFromAnother")}
           </Button>
         </div>
       </div>
@@ -156,14 +163,15 @@ export const ServiceLinksPanel: React.FC<{ cluster: string; refreshKey?: number 
         {loading && links.length === 0 ? (
           <div className="flex items-center gap-2 px-4 py-3 text-xs text-zinc-500">
             <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            Loading service links…
+            {t("kubernetes.serviceLinks.loading")}
           </div>
         ) : loadError ? (
-          <div className="px-4 py-3 text-xs text-rose-400">Could not load service links: {loadError}</div>
+          <div className="px-4 py-3 text-xs text-rose-400">
+            {t("kubernetes.serviceLinks.loadFailed", { error: loadError })}
+          </div>
         ) : links.length === 0 ? (
           <div className="px-4 py-6 text-center text-xs text-zinc-500">
-            No service links on this cluster. Use "Link from another cluster…" to expose a NodePort or
-            LoadBalancer service from a running cluster.
+            {t("kubernetes.serviceLinks.empty")}
           </div>
         ) : (
           links.map((l) => {
@@ -174,26 +182,34 @@ export const ServiceLinksPanel: React.FC<{ cluster: string; refreshKey?: number 
               <div key={key} className="min-w-[720px]">
                 <div className="grid grid-cols-[minmax(0,1.1fr)_minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1.3fr)_auto_auto] items-stretch divide-x divide-zinc-800">
                   <div className="min-w-0 px-4 py-2.5 flex flex-col justify-center">
-                    <span className="text-[10px] uppercase tracking-wide text-zinc-500">Local service</span>
+                    <span className="text-[10px] uppercase tracking-wide text-zinc-500">
+                      {t("kubernetes.serviceLinks.colLocalService")}
+                    </span>
                     <span className="text-sm text-white truncate" title={key}>
                       <span className="text-zinc-500">{l.namespace}/</span>
                       {l.name}
                     </span>
                   </div>
                   <div className="min-w-0 px-4 py-2.5 flex flex-col justify-center">
-                    <span className="text-[10px] uppercase tracking-wide text-zinc-500">Source</span>
+                    <span className="text-[10px] uppercase tracking-wide text-zinc-500">
+                      {t("kubernetes.serviceLinks.colSource")}
+                    </span>
                     <span className="text-xs font-mono text-zinc-300 truncate" title={l.source}>
                       {l.source}
                     </span>
                   </div>
                   <div className="min-w-0 px-4 py-2.5 flex flex-col justify-center">
-                    <span className="text-[10px] uppercase tracking-wide text-zinc-500">Address</span>
+                    <span className="text-[10px] uppercase tracking-wide text-zinc-500">
+                      {t("kubernetes.serviceLinks.colAddress")}
+                    </span>
                     <span className="text-xs font-mono text-zinc-300 truncate" title={l.address}>
                       {l.address || "—"}
                     </span>
                   </div>
                   <div className="min-w-0 px-4 py-2.5 flex flex-col justify-center">
-                    <span className="text-[10px] uppercase tracking-wide text-zinc-500">Ports</span>
+                    <span className="text-[10px] uppercase tracking-wide text-zinc-500">
+                      {t("kubernetes.serviceLinks.colPorts")}
+                    </span>
                     {l.ports.length === 0 ? (
                       <span className="text-xs text-zinc-500">—</span>
                     ) : (
@@ -208,7 +224,9 @@ export const ServiceLinksPanel: React.FC<{ cluster: string; refreshKey?: number 
                     )}
                   </div>
                   <div className="px-4 py-2.5 flex flex-col justify-center">
-                    <span className="text-[10px] uppercase tracking-wide text-zinc-500">Mode</span>
+                    <span className="text-[10px] uppercase tracking-wide text-zinc-500">
+                      {t("kubernetes.serviceLinks.colMode")}
+                    </span>
                     <span className="inline-flex w-fit rounded-none border border-zinc-700 px-1.5 py-0.5 text-[11px] text-zinc-300">
                       {l.mode || "—"}
                     </span>
@@ -224,7 +242,7 @@ export const ServiceLinksPanel: React.FC<{ cluster: string; refreshKey?: number 
                       {busy ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
                       ) : null}
-                      Check
+                      {t("kubernetes.serviceLinks.checkBtn")}
                     </Button>
                     <Button
                       variant="outline"
@@ -233,7 +251,7 @@ export const ServiceLinksPanel: React.FC<{ cluster: string; refreshKey?: number 
                       onClick={() => runUnlink(l)}
                       disabled={busy}
                     >
-                      Unlink
+                      {t("kubernetes.serviceLinks.unlinkBtn")}
                     </Button>
                   </div>
                 </div>
@@ -241,10 +259,12 @@ export const ServiceLinksPanel: React.FC<{ cluster: string; refreshKey?: number 
                 {state && (
                   <div className="px-4 py-2 bg-zinc-950/60 space-y-1">
                     {state.error && (
-                      <p className="text-xs text-rose-400">Check failed: {state.error}</p>
+                      <p className="text-xs text-rose-400">
+                        {t("kubernetes.serviceLinks.checkFailed", { error: state.error })}
+                      </p>
                     )}
                     {state.results && state.results.length === 0 && (
-                      <p className="text-xs text-zinc-500">No ports to check.</p>
+                      <p className="text-xs text-zinc-500">{t("kubernetes.serviceLinks.noPortsToCheck")}</p>
                     )}
                     {state.results?.map((r, i) => (
                       <div
@@ -254,7 +274,9 @@ export const ServiceLinksPanel: React.FC<{ cluster: string; refreshKey?: number 
                         }`}
                       >
                         <span className="font-mono">:{r.port}</span>
-                        <span className="font-medium">{r.ok ? "OK" : "Failed"}</span>
+                        <span className="font-medium">
+                          {r.ok ? t("kubernetes.serviceLinks.checkOk") : t("kubernetes.serviceLinks.checkFail")}
+                        </span>
                         <span className="text-zinc-400 break-words min-w-0">{r.message}</span>
                       </div>
                     ))}
@@ -290,6 +312,7 @@ interface LinkServiceDialogProps {
 
 /** Pick a service on another running cluster and link it into `cluster`. */
 export const LinkServiceDialog: React.FC<LinkServiceDialogProps> = ({ cluster, onClose, onLinked }) => {
+  const { t } = useTranslation();
   const toast = useToast();
   const [clusters, setClusters] = useState<KindCluster[] | null>(null);
   const [clustersError, setClustersError] = useState<string | null>(null);
@@ -369,7 +392,7 @@ export const LinkServiceDialog: React.FC<LinkServiceDialogProps> = ({ cluster, o
         targetNamespace: targetNamespace.trim(),
         name: name.trim() || null,
       });
-      toast.success("Service linked", `${sourceCluster}/${ns}/${svc} → ${cluster}`);
+      toast.success(t("kubernetes.serviceLinks.dialog.linkedToast"), `${sourceCluster}/${ns}/${svc} → ${cluster}`);
       onLinked();
     } catch (e) {
       setSubmitError(errText(e));
@@ -383,24 +406,24 @@ export const LinkServiceDialog: React.FC<LinkServiceDialogProps> = ({ cluster, o
       open
       onClose={onClose}
       busy={busy}
-      ariaLabel={`Link service into ${cluster}`}
+      ariaLabel={t("kubernetes.serviceLinks.dialog.title", { cluster })}
       className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
     >
       <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-800">
           <div>
             <span id="link-service-title" className="text-sm font-semibold text-white">
-              Link service into {cluster}
+              {t("kubernetes.serviceLinks.dialog.title", { cluster })}
             </span>
             <p className="text-[11px] text-zinc-500 mt-0.5">
-              Exposes a service from another running cluster on this one.
+              {t("kubernetes.serviceLinks.dialog.subtitle")}
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
             disabled={busy}
-            aria-label="Close link dialog"
-            title="Close"
+            aria-label={t("kubernetes.serviceLinks.dialog.closeAria")}
+            title={t("common.app.close")}
             className="text-zinc-400 hover:text-white outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50"
           >
             <X className="w-4 h-4" />
@@ -410,7 +433,7 @@ export const LinkServiceDialog: React.FC<LinkServiceDialogProps> = ({ cluster, o
         <div className="px-5 py-4 space-y-4">
           <div>
             <label htmlFor="link-source-cluster" className="block text-xs text-zinc-400 mb-1">
-              Source cluster
+              {t("kubernetes.serviceLinks.dialog.sourceCluster")}
             </label>
             <select
               id="link-source-cluster"
@@ -420,7 +443,9 @@ export const LinkServiceDialog: React.FC<LinkServiceDialogProps> = ({ cluster, o
               className={fieldClass}
             >
               <option value="">
-                {clusters === null && !clustersError ? "Loading clusters…" : "Select a cluster"}
+                {clusters === null && !clustersError
+                  ? t("kubernetes.serviceLinks.dialog.loadingClusters")
+                  : t("kubernetes.serviceLinks.dialog.selectCluster")}
               </option>
               {(clusters ?? []).map((c) => (
                 <option key={c.name} value={c.name}>
@@ -429,11 +454,13 @@ export const LinkServiceDialog: React.FC<LinkServiceDialogProps> = ({ cluster, o
               ))}
             </select>
             {clustersError && (
-              <p className="text-[11px] text-rose-400 mt-1">Could not load clusters: {clustersError}</p>
+              <p className="text-[11px] text-rose-400 mt-1">
+                {t("kubernetes.serviceLinks.dialog.loadClustersFailed", { error: clustersError })}
+              </p>
             )}
             {clusters !== null && clusters.length === 0 && !clustersError && (
               <p className="text-[11px] text-amber-400 mt-1">
-                No other running cluster. Start another cluster to link its services here.
+                {t("kubernetes.serviceLinks.dialog.noOtherCluster")}
               </p>
             )}
           </div>
@@ -441,7 +468,7 @@ export const LinkServiceDialog: React.FC<LinkServiceDialogProps> = ({ cluster, o
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label htmlFor="link-source-namespace" className="block text-xs text-zinc-400 mb-1">
-                Source namespace
+                {t("kubernetes.serviceLinks.dialog.sourceNs")}
               </label>
               <input
                 id="link-source-namespace"
@@ -457,7 +484,7 @@ export const LinkServiceDialog: React.FC<LinkServiceDialogProps> = ({ cluster, o
             </div>
             <div>
               <label htmlFor="link-target-namespace" className="block text-xs text-zinc-400 mb-1">
-                Target namespace
+                {t("kubernetes.serviceLinks.dialog.targetNs")}
               </label>
               <input
                 id="link-target-namespace"
@@ -472,15 +499,15 @@ export const LinkServiceDialog: React.FC<LinkServiceDialogProps> = ({ cluster, o
 
           <div>
             <label htmlFor="link-source-service" className="block text-xs text-zinc-400 mb-1">
-              Source service
+              {t("kubernetes.serviceLinks.dialog.sourceService")}
             </label>
             {!sourceCluster ? (
               <select id="link-source-service" disabled className={fieldClass}>
-                <option>Choose a source cluster first</option>
+                <option>{t("kubernetes.serviceLinks.dialog.chooseClusterFirst")}</option>
               </select>
             ) : servicesLoading ? (
               <select id="link-source-service" disabled className={fieldClass}>
-                <option>Loading services…</option>
+                <option>{t("kubernetes.serviceLinks.dialog.loadingServices")}</option>
               </select>
             ) : useFreeText ? (
               <input
@@ -488,7 +515,7 @@ export const LinkServiceDialog: React.FC<LinkServiceDialogProps> = ({ cluster, o
                 type="text"
                 value={sourceService}
                 onChange={(e) => setSourceService(e.target.value)}
-                placeholder="service name"
+                placeholder={t("kubernetes.serviceLinks.dialog.servicePlaceholder")}
                 disabled={busy}
                 className={fieldClass}
               />
@@ -500,7 +527,7 @@ export const LinkServiceDialog: React.FC<LinkServiceDialogProps> = ({ cluster, o
                 disabled={busy}
                 className={fieldClass}
               >
-                <option value="">Select a service</option>
+                <option value="">{t("kubernetes.serviceLinks.dialog.selectService")}</option>
                 {namespaceServices.map((s) => (
                   <option key={s.name} value={s.name}>
                     {s.name} ({s.type})
@@ -510,17 +537,18 @@ export const LinkServiceDialog: React.FC<LinkServiceDialogProps> = ({ cluster, o
             )}
             <p className="text-[11px] text-zinc-600 mt-1">
               {servicesError
-                ? `Could not load services (${servicesError}). Type the service name instead. `
+                ? t("kubernetes.serviceLinks.dialog.servicesLoadFailed", { error: servicesError })
                 : sourceCluster && services !== null && namespaceServices.length === 0
-                  ? `No services in namespace "${ns}". Type the service name instead. `
+                  ? t("kubernetes.serviceLinks.dialog.noServicesInNs", { ns })
                   : ""}
-              Only NodePort or LoadBalancer services can be linked; the backend rejects other types.
+              {t("kubernetes.serviceLinks.dialog.serviceTypeHint")}
             </p>
           </div>
 
           <div>
             <label htmlFor="link-name" className="block text-xs text-zinc-400 mb-1">
-              Local name <span className="text-zinc-600">(optional, defaults to the service name)</span>
+              {t("kubernetes.serviceLinks.dialog.localName")}{" "}
+              <span className="text-zinc-600">{t("kubernetes.serviceLinks.dialog.localNameOptional")}</span>
             </label>
             <input
               id="link-name"
@@ -541,7 +569,7 @@ export const LinkServiceDialog: React.FC<LinkServiceDialogProps> = ({ cluster, o
 
         <div className="flex justify-end gap-2 px-5 py-4 border-t border-zinc-800">
           <Button variant="ghost" size="sm" className="rounded-none" onClick={onClose} disabled={busy}>
-            Cancel
+            {t("common.app.cancel")}
           </Button>
           <Button
             variant="primary"
@@ -551,7 +579,7 @@ export const LinkServiceDialog: React.FC<LinkServiceDialogProps> = ({ cluster, o
             disabled={!canSubmit}
           >
             {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-            Link service
+            {t("kubernetes.serviceLinks.dialog.linkBtn")}
           </Button>
         </div>
     </ModalShell>

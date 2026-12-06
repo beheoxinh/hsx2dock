@@ -115,6 +115,20 @@ pub fn notify_kind_event(app: &AppHandle, created: bool, name: &str) {
     }
 }
 
+/// Triggers an immediate tray menu/tooltip refresh (e.g. when UI language changes).
+pub fn refresh_tray(app: &AppHandle) {
+    if let Some(state) = app.try_state::<TrayState>() {
+        state.send(Signal::Refresh);
+    }
+}
+
+async fn is_vi_lang(app: &AppHandle) -> bool {
+    match app.try_state::<std::sync::Arc<AppState>>() {
+        Some(s) => s.config.read().await.language == "vi",
+        None => false,
+    }
+}
+
 /// Shown when "Close to tray" hides the window, so the close does not read as
 /// a hang. Gated by Settings → Notifications → "Hidden to tray" like every
 /// other category; the tray Quit path is what stops the app.
@@ -125,11 +139,20 @@ pub fn notify_hidden_to_tray(app: &AppHandle) {
         if !prefs.tray_hidden {
             return;
         }
-        record_notice(
-            &app,
-            "Hsx2Dock is still running",
-            "The window is in the tray and the engine keeps running. Click the tray icon to reopen, or Quit there to stop everything.",
-        );
+        let is_vi = is_vi_lang(&app).await;
+        if is_vi {
+            record_notice(
+                &app,
+                "Hsx2Dock vẫn đang chạy ngầm",
+                "Cửa sổ đã thu nhỏ xuống khay hệ thống và Engine vẫn tiếp tục hoạt động. Nhấn vào biểu tượng khay để mở lại, hoặc chọn Thoát để tắt hoàn toàn.",
+            );
+        } else {
+            record_notice(
+                &app,
+                "Hsx2Dock is still running",
+                "The window is in the tray and the engine keeps running. Click the tray icon to reopen, or Quit there to stop everything.",
+            );
+        }
     });
 }
 
@@ -150,8 +173,11 @@ struct MenuParts {
     menu_sig: String,
 }
 
-fn menu_signature(daemon: &DaemonState, stats: Option<&TrayStats>) -> String {
-    let mut parts = vec![format!("daemon:{:?}", daemon)];
+fn menu_signature(daemon: &DaemonState, stats: Option<&TrayStats>, is_vi: bool) -> String {
+    let mut parts = vec![
+        format!("lang:{}", if is_vi { "vi" } else { "en" }),
+        format!("daemon:{:?}", daemon),
+    ];
     let Some(s) = stats else {
         return parts.join("|");
     };
@@ -172,16 +198,23 @@ fn menu_signature(daemon: &DaemonState, stats: Option<&TrayStats>) -> String {
 }
 
 /// Status line under the title — engine state and summary.
-fn format_status_row(daemon: &DaemonState, stats: Option<&TrayStats>) -> String {
+fn format_status_row(daemon: &DaemonState, stats: Option<&TrayStats>, is_vi: bool) -> String {
+    let label = state_label_i18n(daemon, is_vi);
     match stats {
-        Some(s) => format!(
-            "Engine {} · {} containers · {} running · {} images",
-            state_label(daemon),
-            s.containers,
-            s.running,
-            s.images
-        ),
-        None => format!("Engine {}", state_label(daemon)),
+        Some(s) => {
+            if is_vi {
+                format!(
+                    "Engine {} · {} containers · {} đang chạy · {} images",
+                    label, s.containers, s.running, s.images
+                )
+            } else {
+                format!(
+                    "Engine {} · {} containers · {} running · {} images",
+                    label, s.containers, s.running, s.images
+                )
+            }
+        }
+        None => format!("Engine {label}"),
     }
 }
 
@@ -191,9 +224,10 @@ fn build_menu(
     app: &AppHandle,
     daemon: &DaemonState,
     stats: Option<&TrayStats>,
+    is_vi: bool,
 ) -> tauri::Result<MenuParts> {
     let menu = Menu::new(app)?;
-    populate_menu(&menu, app, daemon, stats)
+    populate_menu(&menu, app, daemon, stats, is_vi)
 }
 
 /// Clears `menu` in-place and populates it with fresh items.
@@ -207,6 +241,7 @@ fn populate_menu(
     app: &AppHandle,
     daemon: &DaemonState,
     stats: Option<&TrayStats>,
+    is_vi: bool,
 ) -> tauri::Result<MenuParts> {
     if let Ok(existing) = menu.items() {
         for item in existing {
@@ -223,7 +258,7 @@ fn populate_menu(
     let stats_row = MenuItem::with_id(
         app,
         "tray-status",
-        format_status_row(daemon, stats),
+        format_status_row(daemon, stats, is_vi),
         false,
         None::<&str>,
     )?;
@@ -236,9 +271,9 @@ fn populate_menu(
         app,
         ID_TOGGLE,
         if *daemon == DaemonState::Running {
-            "Stop Engine"
+            if is_vi { "Dừng Engine" } else { "Stop Engine" }
         } else {
-            "Start Engine"
+            if is_vi { "Khởi chạy Engine" } else { "Start Engine" }
         },
         !transitioning,
         None::<&str>,
@@ -246,18 +281,24 @@ fn populate_menu(
     let restart = MenuItem::with_id(
         app,
         ID_RESTART,
-        "Restart Engine",
+        if is_vi { "Khởi động lại Engine" } else { "Restart Engine" },
         *daemon == DaemonState::Running,
         None::<&str>,
     )?;
     let open_dashboard = MenuItem::with_id(
         app,
         ID_OPEN_DASHBOARD,
-        "Open Hsx2Dock Dashboard",
+        if is_vi { "Mở Dashboard Hsx2Dock" } else { "Open Hsx2Dock Dashboard" },
         true,
         None::<&str>,
     )?;
-    let quit = MenuItem::with_id(app, ID_QUIT, "Quit", true, None::<&str>)?;
+    let quit = MenuItem::with_id(
+        app,
+        ID_QUIT,
+        if is_vi { "Thoát" } else { "Quit" },
+        true,
+        None::<&str>,
+    )?;
 
     menu.append(&stats_row)?;
 
@@ -271,27 +312,31 @@ fn populate_menu(
             let groups_header = MenuItem::with_id(
                 app,
                 "header-groups",
-                format!("Container Groups ({})", s.groups.len()),
+                if is_vi {
+                    format!("Nhóm Container ({})", s.groups.len())
+                } else {
+                    format!("Container Groups ({})", s.groups.len())
+                },
                 false,
                 None::<&str>,
             )?;
             menu.append(&groups_header)?;
 
             for g in &s.groups {
-                let group_title = format_group_title(g);
+                let group_title = format_group_title(g, is_vi);
                 let group_sub = Submenu::new(app, &group_title, true)?;
 
                 let start_item = MenuItem::with_id(
                     app,
                     format!("{GROUP_START_PREFIX}{}", g.id),
-                    "Start Group",
+                    if is_vi { "Khởi chạy nhóm" } else { "Start Group" },
                     g.running < g.total,
                     None::<&str>,
                 )?;
                 let stop_item = MenuItem::with_id(
                     app,
                     format!("{GROUP_STOP_PREFIX}{}", g.id),
-                    "Stop Group",
+                    if is_vi { "Dừng nhóm" } else { "Stop Group" },
                     g.running > 0,
                     None::<&str>,
                 )?;
@@ -310,34 +355,38 @@ fn populate_menu(
             let cls_header = MenuItem::with_id(
                 app,
                 "header-clusters",
-                format!("Kubernetes Clusters ({}/{} active)", active_cls, s.clusters.len()),
+                if is_vi {
+                    format!("Kubernetes Clusters ({}/{} đang hoạt động)", active_cls, s.clusters.len())
+                } else {
+                    format!("Kubernetes Clusters ({}/{} active)", active_cls, s.clusters.len())
+                },
                 false,
                 None::<&str>,
             )?;
             menu.append(&cls_header)?;
 
             for c in &s.clusters {
-                let cluster_title = format_cluster_title(c);
+                let cluster_title = format_cluster_title(c, is_vi);
                 let cluster_sub = Submenu::new(app, &cluster_title, true)?;
 
                 let nav_item = MenuItem::with_id(
                     app,
                     format!("{CLUSTER_NAV_PREFIX}{}", c.name),
-                    "Open in App",
+                    if is_vi { "Mở trong ứng dụng" } else { "Open in App" },
                     true,
                     None::<&str>,
                 )?;
                 let start_item = MenuItem::with_id(
                     app,
                     format!("{CLUSTER_START_PREFIX}{}", c.name),
-                    "Start Cluster",
+                    if is_vi { "Khởi chạy Cluster" } else { "Start Cluster" },
                     c.running < c.nodes,
                     None::<&str>,
                 )?;
                 let stop_item = MenuItem::with_id(
                     app,
                     format!("{CLUSTER_STOP_PREFIX}{}", c.name),
-                    "Stop Cluster",
+                    if is_vi { "Dừng Cluster" } else { "Stop Cluster" },
                     c.running > 0,
                     None::<&str>,
                 )?;
@@ -353,7 +402,13 @@ fn populate_menu(
         // ================= Gateway Section =================
         menu.append(&PredefinedMenuItem::separator(app)?)?;
         let gw_status_label = if s.gateway_running {
-            format!("Gateway: Online ({} bound routes)", s.active_routes.len())
+            if is_vi {
+                format!("Gateway: Trực tuyến ({} route đang gắn)", s.active_routes.len())
+            } else {
+                format!("Gateway: Online ({} bound routes)", s.active_routes.len())
+            }
+        } else if is_vi {
+            "Gateway: Ngoại tuyến".to_string()
         } else {
             "Gateway: Offline".to_string()
         };
@@ -369,7 +424,11 @@ fn populate_menu(
         if s.gateway_running && !s.active_routes.is_empty() {
             let routes_sub = Submenu::new(
                 app,
-                format!("Public URLs ({})", s.active_routes.len()),
+                if is_vi {
+                    format!("URL công khai ({})", s.active_routes.len())
+                } else {
+                    format!("Public URLs ({})", s.active_routes.len())
+                },
                 true,
             )?;
             for r in &s.active_routes {
@@ -406,24 +465,30 @@ fn populate_menu(
         restart,
         group_items,
         cluster_items,
-        menu_sig: menu_signature(daemon, stats),
+        menu_sig: menu_signature(daemon, stats, is_vi),
     })
 }
 
-fn format_group_title(g: &GroupStat) -> String {
+fn format_group_title(g: &GroupStat, is_vi: bool) -> String {
     let res_str = if g.running > 0 && (g.cpu_percent > 0.0 || g.mem_usage_mb > 0.0) {
         format!(" · CPU: {:.1}% | RAM: {:.0} MB", g.cpu_percent, g.mem_usage_mb)
     } else {
         String::new()
     };
-    format!("{} ({}/{} running){}", g.name, g.running, g.total, res_str)
+    if is_vi {
+        format!("{} ({}/{} đang chạy){}", g.name, g.running, g.total, res_str)
+    } else {
+        format!("{} ({}/{} running){}", g.name, g.running, g.total, res_str)
+    }
 }
 
-fn format_cluster_title(c: &ClusterStat) -> String {
+fn format_cluster_title(c: &ClusterStat, is_vi: bool) -> String {
     let phase = if c.running == 0 {
-        "stopped"
+        if is_vi { "đã dừng" } else { "stopped" }
     } else if c.running == c.nodes {
-        "running"
+        if is_vi { "đang chạy" } else { "running" }
+    } else if is_vi {
+        "suy giảm"
     } else {
         "degraded"
     };
@@ -444,12 +509,16 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
         .try_state::<std::sync::Arc<AppState>>()
         .map(|s| s.daemon_state())
         .unwrap_or_default();
+    let is_vi = app
+        .try_state::<std::sync::Arc<AppState>>()
+        .and_then(|s| s.config.try_read().ok().map(|c| c.language == "vi"))
+        .unwrap_or(false);
     // Only the clusters that exist at build time get rows; `refresh` rebuilds
     // the menu when that set changes, so the tray never grows blank rows.
-    let built = build_menu(app, &daemon, None)?;
+    let built = build_menu(app, &daemon, None, is_vi)?;
 
     let initial_color = state_color(&daemon);
-    let initial_tooltip = format_tooltip(&state_label(&daemon), None);
+    let initial_tooltip = format_tooltip_i18n(&state_label_i18n(&daemon, is_vi), None, is_vi);
     let tx_menu = tx.clone();
     let tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(state_icon(initial_color))
@@ -630,18 +699,29 @@ fn should_notify_engine_state(prev: Option<&DaemonState>, next: &DaemonState) ->
 }
 
 async fn handle_signal(app: &AppHandle, ctx: &mut MonitorCtx, signal: Signal) {
+    let is_vi = is_vi_lang(app).await;
     match signal {
         Signal::Engine(state) => {
             let prefs = notification_prefs(app).await;
             if prefs.engine_state && should_notify_engine_state(ctx.last_engine.as_ref(), &state) {
                 match &state {
                     DaemonState::Running => {
-                        record_notice(app, "Engine started", "Docker engine is running")
+                        if is_vi {
+                            record_notice(app, "Engine đã khởi chạy", "Docker Engine đang hoạt động");
+                        } else {
+                            record_notice(app, "Engine started", "Docker engine is running");
+                        }
                     }
                     DaemonState::Stopped => {
-                        record_notice(app, "Engine stopped", "Docker engine has stopped")
+                        if is_vi {
+                            record_notice(app, "Engine đã dừng", "Docker Engine đã dừng hoạt động");
+                        } else {
+                            record_notice(app, "Engine stopped", "Docker engine has stopped");
+                        }
                     }
-                    DaemonState::Error(e) => record_notice(app, "Engine error", e),
+                    DaemonState::Error(e) => {
+                        record_notice(app, if is_vi { "Lỗi Engine" } else { "Engine error" }, e);
+                    }
                     // Transient / install states are not worth a toast; the
                     // follow-up settled state covers the outcome.
                     _ => {}
@@ -667,9 +747,18 @@ async fn handle_signal(app: &AppHandle, ctx: &mut MonitorCtx, signal: Signal) {
             match error {
                 Some(err) => {
                     let last = err.lines().last().unwrap_or(err.as_str());
-                    record_notice(app, &format!("Build failed — {tag}"), last);
+                    let title = if is_vi {
+                        format!("Build thất bại — {tag}")
+                    } else {
+                        format!("Build failed — {tag}")
+                    };
+                    record_notice(app, &title, last);
                 }
-                None => record_notice(app, "Build succeeded", &tag),
+                None => record_notice(
+                    app,
+                    if is_vi { "Build thành công" } else { "Build succeeded" },
+                    &tag,
+                ),
             }
         }
         Signal::Transfer {
@@ -693,7 +782,9 @@ async fn handle_signal(app: &AppHandle, ctx: &mut MonitorCtx, signal: Signal) {
                 Some(err) => {
                     let last = err.lines().last().unwrap_or(err.as_str());
                     let title = if pushed {
-                        "Image push failed"
+                        if is_vi { "Đẩy Image thất bại" } else { "Image push failed" }
+                    } else if is_vi {
+                        "Tải Image thất bại"
                     } else {
                         "Image pull failed"
                     };
@@ -701,7 +792,9 @@ async fn handle_signal(app: &AppHandle, ctx: &mut MonitorCtx, signal: Signal) {
                 }
                 None => {
                     let title = if pushed {
-                        "Image pushed"
+                        if is_vi { "Đã đẩy Image lên Registry" } else { "Image pushed" }
+                    } else if is_vi {
+                        "Đã tải Image"
                     } else {
                         "Image pulled"
                     };
@@ -723,9 +816,19 @@ async fn handle_signal(app: &AppHandle, ctx: &mut MonitorCtx, signal: Signal) {
                 return;
             }
             if created {
-                record_notice(app, &format!("Kind cluster '{name}' is ready"), "");
+                let title = if is_vi {
+                    format!("Kind Cluster '{name}' đã sẵn sàng")
+                } else {
+                    format!("Kind cluster '{name}' is ready")
+                };
+                record_notice(app, &title, "");
             } else {
-                record_notice(app, &format!("Kind cluster '{name}' deleted"), "");
+                let title = if is_vi {
+                    format!("Đã xóa Kind Cluster '{name}'")
+                } else {
+                    format!("Kind cluster '{name}' deleted")
+                };
+                record_notice(app, &title, "");
             }
         }
         Signal::Menu(id) => handle_menu(app, &id).await,
@@ -734,6 +837,7 @@ async fn handle_signal(app: &AppHandle, ctx: &mut MonitorCtx, signal: Signal) {
 }
 
 async fn handle_menu(app: &AppHandle, id: &str) {
+    let is_vi = is_vi_lang(app).await;
     match id {
         ID_TOGGLE => toggle_engine_from_tray(app).await,
         ID_RESTART => restart_engine_from_tray(app).await,
@@ -748,8 +852,16 @@ async fn handle_menu(app: &AppHandle, id: &str) {
             let group_id = &id[GROUP_START_PREFIX.len()..];
             if let Some(state) = app.try_state::<std::sync::Arc<AppState>>() {
                 match crate::commands::groups::start_container_group_core(&state, group_id).await {
-                    Ok(summary) => record_notice(app, "Container Group Started", &summary),
-                    Err(e) => record_notice(app, "Start Group Failed", &e),
+                    Ok(summary) => record_notice(
+                        app,
+                        if is_vi { "Đã khởi chạy nhóm Container" } else { "Container Group Started" },
+                        &summary,
+                    ),
+                    Err(e) => record_notice(
+                        app,
+                        if is_vi { "Khởi chạy nhóm thất bại" } else { "Start Group Failed" },
+                        &e,
+                    ),
                 }
             }
         }
@@ -757,8 +869,16 @@ async fn handle_menu(app: &AppHandle, id: &str) {
             let group_id = &id[GROUP_STOP_PREFIX.len()..];
             if let Some(state) = app.try_state::<std::sync::Arc<AppState>>() {
                 match crate::commands::groups::stop_container_group_core(&state, group_id).await {
-                    Ok(summary) => record_notice(app, "Container Group Stopped", &summary),
-                    Err(e) => record_notice(app, "Stop Group Failed", &e),
+                    Ok(summary) => record_notice(
+                        app,
+                        if is_vi { "Đã dừng nhóm Container" } else { "Container Group Stopped" },
+                        &summary,
+                    ),
+                    Err(e) => record_notice(
+                        app,
+                        if is_vi { "Dừng nhóm thất bại" } else { "Stop Group Failed" },
+                        &e,
+                    ),
                 }
             }
         }
@@ -773,8 +893,20 @@ async fn handle_menu(app: &AppHandle, id: &str) {
             let cluster = &id[CLUSTER_START_PREFIX.len()..];
             if let Some(state) = app.try_state::<std::sync::Arc<AppState>>() {
                 match crate::commands::kind::set_cluster_power(Some(app), &state, cluster, true).await {
-                    Ok(()) => record_notice(app, "Cluster Started", &format!("Kind cluster '{cluster}' started")),
-                    Err(e) => record_notice(app, "Start Cluster Failed", &e),
+                    Ok(()) => record_notice(
+                        app,
+                        if is_vi { "Đã khởi chạy Cluster" } else { "Cluster Started" },
+                        &if is_vi {
+                            format!("Kind Cluster '{cluster}' đã khởi chạy")
+                        } else {
+                            format!("Kind cluster '{cluster}' started")
+                        },
+                    ),
+                    Err(e) => record_notice(
+                        app,
+                        if is_vi { "Khởi chạy Cluster thất bại" } else { "Start Cluster Failed" },
+                        &e,
+                    ),
                 }
             }
         }
@@ -782,8 +914,20 @@ async fn handle_menu(app: &AppHandle, id: &str) {
             let cluster = &id[CLUSTER_STOP_PREFIX.len()..];
             if let Some(state) = app.try_state::<std::sync::Arc<AppState>>() {
                 match crate::commands::kind::set_cluster_power(Some(app), &state, cluster, false).await {
-                    Ok(()) => record_notice(app, "Cluster Stopped", &format!("Kind cluster '{cluster}' stopped")),
-                    Err(e) => record_notice(app, "Stop Cluster Failed", &e),
+                    Ok(()) => record_notice(
+                        app,
+                        if is_vi { "Đã dừng Cluster" } else { "Cluster Stopped" },
+                        &if is_vi {
+                            format!("Kind Cluster '{cluster}' đã dừng")
+                        } else {
+                            format!("Kind cluster '{cluster}' stopped")
+                        },
+                    ),
+                    Err(e) => record_notice(
+                        app,
+                        if is_vi { "Dừng Cluster thất bại" } else { "Stop Cluster Failed" },
+                        &e,
+                    ),
                 }
             }
         }
@@ -975,6 +1119,7 @@ async fn refresh(app: &AppHandle, _ctx: &mut MonitorCtx) {
     let Some(state) = app.try_state::<std::sync::Arc<AppState>>() else {
         return;
     };
+    let is_vi = state.config.read().await.language == "vi";
     let remote = state.remote_endpoint_active().await;
     let daemon = if remote {
         match tokio::time::timeout(TRAY_CALL_TIMEOUT, state.get_client()).await {
@@ -988,13 +1133,18 @@ async fn refresh(app: &AppHandle, _ctx: &mut MonitorCtx) {
 
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        apply_tray_update(&handle, &daemon, stats.as_ref());
+        apply_tray_update(&handle, &daemon, stats.as_ref(), is_vi);
     });
 }
 
 /// Runs on the GTK/UI main thread so `Menu`, `Submenu`, `set_menu`, `set_icon`,
 /// and `set_tooltip` never touch GTK3/libayatana-appindicator from a Tokio worker.
-fn apply_tray_update(app: &AppHandle, daemon: &DaemonState, stats: Option<&TrayStats>) {
+fn apply_tray_update(
+    app: &AppHandle,
+    daemon: &DaemonState,
+    stats: Option<&TrayStats>,
+    is_vi: bool,
+) {
     let Some(ts) = app.try_state::<TrayState>() else {
         return;
     };
@@ -1002,11 +1152,12 @@ fn apply_tray_update(app: &AppHandle, daemon: &DaemonState, stats: Option<&TrayS
         return;
     };
 
-    let label = state_label(daemon);
+    let label = state_label_i18n(daemon, is_vi);
     let color = state_color(daemon);
-    let tooltip = format_tooltip(
+    let tooltip = format_tooltip_i18n(
         &label,
         stats.map(|s| (s.containers, s.running, s.images, s.kinds)),
+        is_vi,
     );
 
     if guard.last_color != Some(color) {
@@ -1022,17 +1173,17 @@ fn apply_tray_update(app: &AppHandle, daemon: &DaemonState, stats: Option<&TrayS
         guard.last_tooltip = Some(tooltip);
     }
 
-    let sig = menu_signature(daemon, stats);
+    let sig = menu_signature(daemon, stats, is_vi);
     if guard.menu_sig != sig {
         let menu = guard.menu.clone();
-        if let Ok(built) = populate_menu(&menu, app, daemon, stats) {
+        if let Ok(built) = populate_menu(&menu, app, daemon, stats, is_vi) {
             guard.stats_row = built.stats_row;
             guard.toggle = built.toggle;
             guard.restart = built.restart;
             guard.group_items = built.group_items;
             guard.cluster_items = built.cluster_items;
             guard.menu_sig = built.menu_sig;
-            guard.last_status_text = Some(format_status_row(daemon, stats));
+            guard.last_status_text = Some(format_status_row(daemon, stats, is_vi));
             let running = *daemon == DaemonState::Running;
             let transitioning = matches!(
                 daemon,
@@ -1045,14 +1196,20 @@ fn apply_tray_update(app: &AppHandle, daemon: &DaemonState, stats: Option<&TrayS
         }
     }
 
-    update_rows(&mut guard, daemon, &label, stats);
+    update_rows(&mut guard, daemon, &label, stats, is_vi);
 }
 
 /// Writes the live values into the current menu handles. Row count and names
 /// are owned by `populate_menu`; this only updates text and enabled state when
 /// values actually change so DBusMenu revision does not churn every tick.
-fn update_rows(parts: &mut TrayParts, daemon: &DaemonState, _label: &str, stats: Option<&TrayStats>) {
-    let status_text = format_status_row(daemon, stats);
+fn update_rows(
+    parts: &mut TrayParts,
+    daemon: &DaemonState,
+    _label: &str,
+    stats: Option<&TrayStats>,
+    is_vi: bool,
+) {
+    let status_text = format_status_row(daemon, stats, is_vi);
     if parts.last_status_text.as_deref() != Some(status_text.as_str()) {
         let _ = parts.stats_row.set_text(&status_text);
         parts.last_status_text = Some(status_text);
@@ -1066,7 +1223,9 @@ fn update_rows(parts: &mut TrayParts, daemon: &DaemonState, _label: &str, stats:
     let toggle_state = (running, !transitioning);
     if parts.last_toggle_state != Some(toggle_state) {
         let _ = parts.toggle.set_text(if running {
-            "Stop Engine"
+            if is_vi { "Dừng Engine" } else { "Stop Engine" }
+        } else if is_vi {
+            "Khởi chạy Engine"
         } else {
             "Start Engine"
         });
@@ -1082,7 +1241,7 @@ fn update_rows(parts: &mut TrayParts, daemon: &DaemonState, _label: &str, stats:
     if let Some(s) = stats {
         for (id, sub) in &parts.group_items {
             if let Some(g) = s.groups.iter().find(|g| &g.id == id) {
-                let text = format_group_title(g);
+                let text = format_group_title(g, is_vi);
                 let key = format!("g:{id}");
                 if parts.item_texts.get(&key) != Some(&text) {
                     let _ = sub.set_text(&text);
@@ -1092,7 +1251,7 @@ fn update_rows(parts: &mut TrayParts, daemon: &DaemonState, _label: &str, stats:
         }
         for (name, sub) in &parts.cluster_items {
             if let Some(c) = s.clusters.iter().find(|c| &c.name == name) {
-                let text = format_cluster_title(c);
+                let text = format_cluster_title(c, is_vi);
                 let key = format!("c:{name}");
                 if parts.item_texts.get(&key) != Some(&text) {
                     let _ = sub.set_text(&text);
@@ -1372,14 +1531,36 @@ async fn fetch_stats(state: &AppState, daemon: &DaemonState) -> Option<TrayStats
 }
 
 pub fn state_label(state: &DaemonState) -> String {
+    state_label_i18n(state, false)
+}
+
+pub fn state_label_i18n(state: &DaemonState, is_vi: bool) -> String {
     let s = match state {
-        DaemonState::Running => "Running".to_string(),
-        DaemonState::Stopped => "Stopped".to_string(),
-        DaemonState::Starting => "Starting…".to_string(),
-        DaemonState::Stopping => "Stopping…".to_string(),
-        DaemonState::NotInstalled => "Not installed".to_string(),
-        DaemonState::Installing => "Installing…".to_string(),
-        DaemonState::Error(e) => format!("Error — {e}"),
+        DaemonState::Running => {
+            if is_vi { "Đang chạy" } else { "Running" }.to_string()
+        }
+        DaemonState::Stopped => {
+            if is_vi { "Đã dừng" } else { "Stopped" }.to_string()
+        }
+        DaemonState::Starting => {
+            if is_vi { "Đang khởi động…" } else { "Starting…" }.to_string()
+        }
+        DaemonState::Stopping => {
+            if is_vi { "Đang dừng…" } else { "Stopping…" }.to_string()
+        }
+        DaemonState::NotInstalled => {
+            if is_vi { "Chưa cài đặt" } else { "Not installed" }.to_string()
+        }
+        DaemonState::Installing => {
+            if is_vi { "Đang cài đặt…" } else { "Installing…" }.to_string()
+        }
+        DaemonState::Error(e) => {
+            if is_vi {
+                format!("Lỗi — {e}")
+            } else {
+                format!("Error — {e}")
+            }
+        }
     };
     // Keep the menu bar readable when the daemon reports a long error.
     if s.chars().count() > 80 {
@@ -1442,12 +1623,29 @@ fn badge_icon(rgb: [u8; 3]) -> Option<Image<'static>> {
 /// Tooltip shown on hover (and, on Linux, whatever the host honours — many
 /// StatusNotifier implementations ignore it; the menu carries the same data).
 pub fn format_tooltip(label: &str, stats: Option<(usize, usize, usize, usize)>) -> String {
+    format_tooltip_i18n(label, stats, false)
+}
+
+pub fn format_tooltip_i18n(
+    label: &str,
+    stats: Option<(usize, usize, usize, usize)>,
+    is_vi: bool,
+) -> String {
     match stats {
-        Some((total, running, images, kinds)) => format!(
-            "Hsx2Dock — Engine {label} · {total} containers ({running} running) · \
-             {images} images · {kinds} kind {}",
-            if kinds == 1 { "cluster" } else { "clusters" }
-        ),
+        Some((total, running, images, kinds)) => {
+            if is_vi {
+                format!(
+                    "Hsx2Dock — Engine {label} · {total} containers ({running} đang chạy) · \
+                     {images} images · {kinds} kind cluster"
+                )
+            } else {
+                format!(
+                    "Hsx2Dock — Engine {label} · {total} containers ({running} running) · \
+                     {images} images · {kinds} kind {}",
+                    if kinds == 1 { "cluster" } else { "clusters" }
+                )
+            }
+        }
         None => format!("Hsx2Dock — Engine {label}"),
     }
 }
@@ -1526,15 +1724,15 @@ mod tests {
             active_routes: vec![],
         };
         assert_eq!(
-            format_status_row(&DaemonState::Running, Some(&stats)),
+            format_status_row(&DaemonState::Running, Some(&stats), false),
             "Engine Running · 4 containers · 2 running · 9 images"
         );
         assert_eq!(
-            format_status_row(&DaemonState::Stopped, None),
+            format_status_row(&DaemonState::Stopped, None, false),
             "Engine Stopped"
         );
         assert_eq!(
-            format_status_row(&DaemonState::Starting, None),
+            format_status_row(&DaemonState::Starting, None, false),
             "Engine Starting…"
         );
     }
@@ -1569,15 +1767,19 @@ mod tests {
                 container_name: Some("web".into()),
             }],
         };
-        let sig1 = menu_signature(&DaemonState::Running, Some(&stats));
+        let sig1 = menu_signature(&DaemonState::Running, Some(&stats), false);
         assert!(sig1.contains("Web Stack") || sig1.contains("grp1"));
         assert!(sig1.contains("kind-local"));
         assert!(sig1.contains("app.localhost"));
 
         // Changing container count or resource updates the signature
         stats.groups[0].running = 1;
-        let sig2 = menu_signature(&DaemonState::Running, Some(&stats));
+        let sig2 = menu_signature(&DaemonState::Running, Some(&stats), false);
         assert_ne!(sig1, sig2);
+
+        // Switching language updates the signature too
+        let sig_vi = menu_signature(&DaemonState::Running, Some(&stats), true);
+        assert_ne!(sig2, sig_vi);
     }
 
     #[test]

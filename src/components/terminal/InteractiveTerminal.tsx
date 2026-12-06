@@ -3,6 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { api, events } from "../../lib/api";
+import { useTranslation } from "../../i18n";
 import type { ExecOutputPayload } from "../../types";
 
 interface InteractiveTerminalProps {
@@ -44,6 +45,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
   onSessionLive,
   onSessionEnded,
 }) => {
+  const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
@@ -66,7 +68,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
     setStatus("ended");
     const term = termRef.current;
     if (term) {
-      term.write("\r\n\x1b[90m[process exited]\x1b[0m\r\n");
+      term.write(`\r\n\x1b[90m${t("containers.terminal.processExited")}\x1b[0m\r\n`);
       // stop accepting input once the remote side is gone
       term.options.disableStdin = true;
     }
@@ -189,7 +191,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       })
       .catch(() => {
         if (!disposed) {
-          setError("Failed to subscribe to terminal output");
+          setError(t("containers.terminal.subscribeFailed"));
           setStatus("error");
         }
       });
@@ -268,10 +270,10 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
         <p className="text-sm text-red-400 max-w-md break-words">{error}</p>
         <p className="text-xs text-zinc-500 max-w-md">
           {noShell
-            ? "This image appears to have no shell (e.g. distroless or scratch). Check the Logs or Inspect tabs instead."
+            ? t("containers.terminal.noShell")
             : debug
-              ? "The container could not be started for debugging."
-              : "The terminal session could not be opened."}
+              ? t("containers.terminal.debugStartFailed")
+              : t("containers.terminal.sessionOpenFailed")}
         </p>
       </div>
     );
@@ -282,7 +284,7 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       {status === "connecting" && (
         <div className="absolute inset-0 z-10 flex items-center justify-center bg-zinc-950/70">
           <span className="text-xs text-zinc-400 animate-pulse">
-            {debug ? "Starting container & attaching…" : "Connecting…"}
+            {debug ? t("containers.terminal.startingDebug") : t("containers.terminal.connecting")}
           </span>
         </div>
       )}

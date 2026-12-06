@@ -4,6 +4,7 @@ import { InteractiveTerminal } from "../terminal/InteractiveTerminal";
 import { useTerminalFontSize } from "../../lib/terminalSettings";
 import { isRunning, type ComposeServiceRow } from "../../lib/composeProject";
 import { cn } from "../../lib/utils";
+import { useTranslation } from "../../i18n";
 
 /**
  * A shell inside one running container of the project. The picker lists every
@@ -15,6 +16,7 @@ export const TerminalTab: React.FC<{
   containerId: string | null;
   onSelect: (id: string) => void;
 }> = ({ rows, containerId, onSelect }) => {
+  const { t } = useTranslation();
   const fontSize = useTerminalFontSize();
   const running = rows.flatMap((r) =>
     r.containers.filter(isRunning).map((c) => ({ id: c.id, label: c.name, service: r.name }))
@@ -25,7 +27,7 @@ export const TerminalTab: React.FC<{
     return (
       <div className="flex flex-col items-center gap-2 p-10 text-center text-sm text-zinc-500">
         <TerminalSquare className="h-8 w-8 text-zinc-600" />
-        No running containers. Start a service to open a shell in it.
+        {t("compose.terminal.empty")}
       </div>
     );
   }
@@ -56,7 +58,7 @@ export const TerminalTab: React.FC<{
           <InteractiveTerminal key={current.id} containerId={current.id} fontSize={fontSize} />
         </div>
       ) : (
-        <p className="p-6 text-center text-sm text-zinc-500">Pick a container above to open a shell.</p>
+        <p className="p-6 text-center text-sm text-zinc-500">{t("compose.terminal.pickPrompt")}</p>
       )}
     </div>
   );

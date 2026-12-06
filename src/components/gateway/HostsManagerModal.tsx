@@ -16,12 +16,14 @@ import { useToast } from "../ui/Toast";
 import { Button } from "../ui/Button";
 import { ModalShell } from "../ui/ModalShell";
 import type { HostsFileModel, HostsEntryItem } from "../../types";
+import { useTranslation } from "../../i18n";
 
 export const HostsManagerModal: React.FC<{
   isOpen: boolean;
   onClose: () => void;
   onUpdated?: () => void;
 }> = ({ isOpen, onClose, onUpdated }) => {
+  const { t } = useTranslation();
   const toast = useToast();
   const [model, setModel] = useState<HostsFileModel | null>(null);
   const [loading, setLoading] = useState(true);
@@ -46,7 +48,7 @@ export const HostsManagerModal: React.FC<{
     } catch (e) {
       const msg = String(e);
       setLoadError(msg);
-      toast.error("Failed to load /etc/hosts", msg);
+      toast.error(t("gateway.hosts.loadErrorTitle"), msg);
     } finally {
       setLoading(false);
     }
@@ -62,11 +64,11 @@ export const HostsManagerModal: React.FC<{
     try {
       setSaving(true);
       await api.saveRawHosts(rawText);
-      toast.success("Hosts File Saved", "/etc/hosts updated successfully.");
+      toast.success(t("gateway.hosts.saveSuccessTitle"), t("gateway.hosts.saveSuccessBody"));
       await loadData();
       onUpdated?.();
     } catch (e) {
-      toast.error("Save Failed", String(e));
+      toast.error(t("gateway.hosts.saveErrorTitle"), String(e));
     } finally {
       setSaving(false);
     }
@@ -76,11 +78,11 @@ export const HostsManagerModal: React.FC<{
     try {
       setCleaning(true);
       await api.clearAppHosts();
-      toast.success("App Entries Cleaned", "Removed all Hsx2Dock managed domain entries from /etc/hosts.");
+      toast.success(t("gateway.hosts.cleanSuccessTitle"), t("gateway.hosts.cleanSuccessBody"));
       await loadData();
       onUpdated?.();
     } catch (e) {
-      toast.error("Failed to clean entries", String(e));
+      toast.error(t("gateway.hosts.cleanErrorTitle"), String(e));
     } finally {
       setCleaning(false);
     }
@@ -89,11 +91,11 @@ export const HostsManagerModal: React.FC<{
   const handleAddVisualEntry = async (e: React.FormEvent) => {
     e.preventDefault();
     if (model && rawText !== model.raw_content) {
-      toast.info("Unsaved raw edits", "Save or reload the raw text before adding entries visually.");
+      toast.info(t("gateway.hosts.unsavedTitle"), t("gateway.hosts.unsavedAddBody"));
       return;
     }
     if (!newIp.trim() || !newHostnames.trim()) {
-      toast.error("Validation Error", "IP and at least one hostname are required.");
+      toast.error(t("gateway.hosts.validationTitle"), t("gateway.hosts.validationBody"));
       return;
     }
 
@@ -106,13 +108,13 @@ export const HostsManagerModal: React.FC<{
     try {
       setSaving(true);
       await api.saveRawHosts(updatedText);
-      toast.success("Entry Added", `Added ${hostList} → ${newIp.trim()}`);
+      toast.success(t("gateway.hosts.entryAddedTitle"), t("gateway.hosts.entryAddedBody", { hosts: hostList, ip: newIp.trim() }));
       setNewHostnames("");
       setNewComment("");
       await loadData();
       onUpdated?.();
     } catch (err) {
-      toast.error("Failed to add entry", String(err));
+      toast.error(t("gateway.hosts.entryAddErrorTitle"), String(err));
     } finally {
       setSaving(false);
     }
@@ -128,13 +130,13 @@ export const HostsManagerModal: React.FC<{
     const target = model.entries[index];
     if (!target) return null;
     if (rawText !== model.raw_content) {
-      toast.info("Unsaved raw edits", "Save or reload the raw text before changing single entries.");
+      toast.info(t("gateway.hosts.unsavedTitle"), t("gateway.hosts.unsavedEditBody"));
       return null;
     }
     const lines = model.raw_content.split("\n");
     const n = Number(target.id.replace(/^line-/, "")) - 1;
     if (!Number.isInteger(n) || lines[n] === undefined || lines[n] !== target.raw_line) {
-      toast.error("/etc/hosts changed", "Reload and try again.");
+      toast.error(t("gateway.hosts.changedTitle"), t("gateway.hosts.changedBody"));
       return null;
     }
     return { lines, targetIdx: n, target };
@@ -155,11 +157,11 @@ export const HostsManagerModal: React.FC<{
     try {
       setSaving(true);
       await api.saveRawHosts(updated);
-      toast.info("Status Toggled", `Line ${targetIdx + 1} updated.`);
+      toast.info(t("gateway.hosts.toggledTitle"), t("gateway.hosts.toggledBody", { line: targetIdx + 1 }));
       await loadData();
       onUpdated?.();
     } catch (err) {
-      toast.error("Toggle Failed", String(err));
+      toast.error(t("gateway.hosts.toggleErrorTitle"), String(err));
     } finally {
       setSaving(false);
     }
@@ -171,7 +173,7 @@ export const HostsManagerModal: React.FC<{
     if (!target) return;
 
     if (!target.is_managed_by_app) {
-      toast.info("Protected System Entry", "System host entries cannot be deleted directly. You can disable them by clicking the status toggle.");
+      toast.info(t("gateway.hosts.protectedTitle"), t("gateway.hosts.protectedBody"));
       return;
     }
 
@@ -184,11 +186,11 @@ export const HostsManagerModal: React.FC<{
     try {
       setSaving(true);
       await api.saveRawHosts(updated);
-      toast.success("Entry Deleted", `Removed app entry from /etc/hosts.`);
+      toast.success(t("gateway.hosts.deletedTitle"), t("gateway.hosts.deletedBody"));
       await loadData();
       onUpdated?.();
     } catch (err) {
-      toast.error("Delete Failed", String(err));
+      toast.error(t("gateway.hosts.deleteErrorTitle"), String(err));
     } finally {
       setSaving(false);
     }
@@ -199,7 +201,7 @@ export const HostsManagerModal: React.FC<{
       open={isOpen}
       onClose={onClose}
       busy={saving || cleaning}
-      ariaLabel="/etc/hosts System Local DNS Manager"
+      ariaLabel={t("gateway.hosts.title")}
       className="w-full max-w-4xl max-h-[90vh] flex flex-col bg-zinc-900 border border-zinc-800 rounded-none shadow-2xl text-zinc-100"
     >
       {/* Modal Header */}
@@ -210,22 +212,22 @@ export const HostsManagerModal: React.FC<{
           </div>
           <div>
             <h2 className="text-sm font-semibold flex items-center gap-2">
-              /etc/hosts System Local DNS Manager
+              {t("gateway.hosts.title")}
               {model?.tampered && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-none text-[11px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">
                   <AlertTriangle className="w-3 h-3 text-amber-400" />
-                  External Changes Detected
+                  {t("gateway.hosts.tamperedBadge")}
                 </span>
               )}
               {model?.managed_block_present && !model?.tampered && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-none text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                   <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                  App Managed Block Synced
+                  {t("gateway.hosts.syncedBadge")}
                 </span>
               )}
             </h2>
             <p className="text-xs text-zinc-400">
-              Inspect, edit, validate, and manage local domain bindings securely.
+              {t("gateway.hosts.subtitle")}
             </p>
           </div>
         </div>
@@ -242,7 +244,7 @@ export const HostsManagerModal: React.FC<{
               }`}
             >
               <Table className="w-3.5 h-3.5" />
-              Visual Cards
+              {t("gateway.hosts.tabVisual")}
             </button>
             <button
               type="button"
@@ -254,7 +256,7 @@ export const HostsManagerModal: React.FC<{
               }`}
             >
               <Code2 className="w-3.5 h-3.5" />
-              Raw Editor
+              {t("gateway.hosts.tabRaw")}
             </button>
           </div>
 
@@ -264,6 +266,7 @@ export const HostsManagerModal: React.FC<{
             onClick={loadData}
             disabled={loading}
             className="text-xs h-8 px-2.5 border-zinc-800 bg-zinc-800/40 text-zinc-300"
+            title={t("common.app.refresh")}
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
           </Button>
@@ -272,7 +275,7 @@ export const HostsManagerModal: React.FC<{
             type="button"
             onClick={onClose}
             disabled={saving || cleaning}
-            aria-label="Close"
+            aria-label={t("common.app.close")}
             className="p-1.5 rounded-none text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 text-sm ml-1 disabled:opacity-50"
           >
             &times;
@@ -284,9 +287,9 @@ export const HostsManagerModal: React.FC<{
       <div className="flex-1 overflow-y-auto p-5 space-y-4">
         {loadError && !model ? (
           <div className="p-4 rounded-none border border-rose-500/30 bg-rose-500/10 text-xs text-rose-300 flex items-center justify-between gap-3">
-            <span>Failed to load /etc/hosts: {loadError}</span>
+            <span>{t("gateway.hosts.loadErrorInline", { error: loadError })}</span>
             <Button variant="outline" size="sm" onClick={loadData}>
-              Retry
+              {t("common.app.retry")}
             </Button>
           </div>
         ) : activeTab === "visual" ? (
@@ -298,39 +301,39 @@ export const HostsManagerModal: React.FC<{
             >
               <div className="md:col-span-3">
                 <label className="block text-[11px] font-medium text-zinc-400 mb-1">
-                  IP Address
+                  {t("gateway.hosts.ipLabel")}
                 </label>
                 <input
                   type="text"
                   required
                   value={newIp}
                   onChange={(e) => setNewIp(e.target.value)}
-                  placeholder="127.0.0.1 or ::1"
+                  placeholder={t("gateway.hosts.ipPlaceholder")}
                   className="w-full px-2.5 py-1.5 text-xs font-mono bg-zinc-900 border border-zinc-800 rounded-none text-zinc-100 focus:outline-none focus:border-sky-500"
                 />
               </div>
               <div className="md:col-span-5">
                 <label className="block text-[11px] font-medium text-zinc-400 mb-1">
-                  Domain / Hostnames (separated by space)
+                  {t("gateway.hosts.hostnamesLabel")}
                 </label>
                 <input
                   type="text"
                   required
                   value={newHostnames}
                   onChange={(e) => setNewHostnames(e.target.value)}
-                  placeholder="e.g. dev.local myproject.test"
+                  placeholder={t("gateway.hosts.hostnamesPlaceholder")}
                   className="w-full px-2.5 py-1.5 text-xs bg-zinc-900 border border-zinc-800 rounded-none text-zinc-100 focus:outline-none focus:border-sky-500"
                 />
               </div>
               <div className="md:col-span-3">
                 <label className="block text-[11px] font-medium text-zinc-400 mb-1">
-                  Comment (Optional)
+                  {t("gateway.hosts.commentLabel")}
                 </label>
                 <input
                   type="text"
                   value={newComment}
                   onChange={(e) => setNewComment(e.target.value)}
-                  placeholder="Local service"
+                  placeholder={t("gateway.hosts.commentPlaceholder")}
                   className="w-full px-2.5 py-1.5 text-xs bg-zinc-900 border border-zinc-800 rounded-none text-zinc-100 focus:outline-none focus:border-sky-500"
                 />
               </div>
@@ -339,6 +342,8 @@ export const HostsManagerModal: React.FC<{
                   type="submit"
                   size="sm"
                   disabled={saving}
+                  title={t("common.app.add")}
+                  aria-label={t("common.app.add")}
                   className="w-full text-xs h-8 bg-sky-600 hover:bg-sky-500 text-white font-medium"
                 >
                   <Plus className="w-3.5 h-3.5" />
@@ -349,7 +354,7 @@ export const HostsManagerModal: React.FC<{
             {/* Entries List */}
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs text-zinc-400 px-1">
-                <span>Parsed Host Entries ({model?.entries.length || 0})</span>
+                <span>{t("gateway.hosts.parsedCount", { count: model?.entries.length || 0 })}</span>
                 {model?.managed_block_present && (
                   <button
                     type="button"
@@ -358,7 +363,7 @@ export const HostsManagerModal: React.FC<{
                     className="text-rose-400 hover:text-rose-300 transition text-[11px] flex items-center gap-1"
                   >
                     <Trash2 className="w-3 h-3" />
-                    Clear Hsx2Dock Managed Block
+                    {t("gateway.hosts.clearAppBlock")}
                   </button>
                 )}
               </div>
@@ -384,7 +389,7 @@ export const HostsManagerModal: React.FC<{
                             ? "bg-emerald-500/20 border-emerald-500 text-emerald-400"
                             : "border-zinc-700 bg-zinc-800 text-transparent"
                         }`}
-                        title={item.is_enabled ? "Enabled — click to disable (comment out)" : "Disabled — click to enable"}
+                        title={item.is_enabled ? t("gateway.hosts.entryEnabledTooltip") : t("gateway.hosts.entryDisabledTooltip")}
                       >
                         <span className={`w-1.5 h-1.5 rounded-full ${item.is_enabled ? "bg-emerald-400" : "bg-transparent"}`} />
                       </button>
@@ -428,7 +433,7 @@ export const HostsManagerModal: React.FC<{
                           type="button"
                           onClick={() => handleDeleteEntry(idx)}
                           className="p-1.5 text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 rounded-none transition"
-                          title="Delete App Entry"
+                          title={t("gateway.hosts.deleteEntryTooltip")}
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -444,9 +449,9 @@ export const HostsManagerModal: React.FC<{
             <div className="flex items-center justify-between text-xs text-zinc-400">
               <span className="flex items-center gap-1.5">
                 <Code2 className="w-4 h-4 text-sky-400" />
-                Direct /etc/hosts Text Editor (Syntax Protected)
+                {t("gateway.hosts.rawHeader")}
               </span>
-              <span className="text-zinc-500">Auto syntax validation on save</span>
+              <span className="text-zinc-500">{t("gateway.hosts.rawAutoValidate")}</span>
             </div>
 
             <textarea
@@ -458,7 +463,7 @@ export const HostsManagerModal: React.FC<{
 
             <div className="p-3 rounded-none border border-zinc-800 bg-zinc-950/60 flex items-center justify-between text-xs">
               <span className="text-zinc-500">
-                Total lines: {rawText.split("\n").length} · Requires root privilege confirmation (pkexec)
+                {t("gateway.hosts.rawFooterInfo", { count: rawText.split("\n").length })}
               </span>
               <Button
                 size="sm"
@@ -467,7 +472,7 @@ export const HostsManagerModal: React.FC<{
                 className="text-xs gap-1.5 bg-sky-600 hover:bg-sky-500 text-white font-medium"
               >
                 <Save className="w-3.5 h-3.5" />
-                {saving ? "Saving..." : "Save Changes"}
+                {saving ? t("common.app.saving") : t("gateway.hosts.saveChanges")}
               </Button>
             </div>
           </div>
@@ -478,7 +483,7 @@ export const HostsManagerModal: React.FC<{
       <div className="p-4 border-t border-zinc-800/80 bg-zinc-950/60 flex items-center justify-between text-xs text-zinc-500">
         <div className="flex items-center gap-2">
           <Info className="w-4 h-4 text-zinc-400" />
-          <span>Changes affect local hostname resolution immediately across all browsers and services.</span>
+          <span>{t("gateway.hosts.footerInfo")}</span>
         </div>
 
         <Button
@@ -488,7 +493,7 @@ export const HostsManagerModal: React.FC<{
           disabled={saving || cleaning}
           className="text-xs border-zinc-800 text-zinc-300 hover:bg-zinc-800"
         >
-          Close
+          {t("common.app.close")}
         </Button>
       </div>
     </ModalShell>

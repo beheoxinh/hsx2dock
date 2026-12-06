@@ -1,6 +1,7 @@
 import React, { useMemo } from "react";
 import { dependencyLayers, type ComposeServiceRow } from "../../lib/composeProject";
 import { cn } from "../../lib/utils";
+import { useTranslation } from "../../i18n";
 
 const NODE_W = 170;
 const NODE_H = 46;
@@ -9,14 +10,32 @@ const ROW_GAP = 18;
 const PAD = 16;
 const CYCLE_HEADROOM = 34;
 
-function tone(row: ComposeServiceRow): { stroke: string; fill: string; text: string; label: string } {
+function tone(
+  row: ComposeServiceRow,
+  t: ReturnType<typeof useTranslation>["t"]
+): { stroke: string; fill: string; text: string; label: string } {
   if (row.containers.length === 0)
-    return { stroke: "#3f3f46", fill: "#18181b", text: "#71717a", label: row.optional ? "not created (profile)" : "not created" };
+    return {
+      stroke: "#3f3f46",
+      fill: "#18181b",
+      text: "#71717a",
+      label: row.optional ? t("compose.graph.tone.notCreatedProfile") : t("compose.graph.tone.notCreated"),
+    };
   if (row.running === row.containers.length)
-    return { stroke: "#10b981", fill: "#022c22", text: "#d1fae5", label: `running ${row.running}` };
+    return {
+      stroke: "#10b981",
+      fill: "#022c22",
+      text: "#d1fae5",
+      label: t("compose.graph.tone.runningCount", { count: row.running }),
+    };
   if (row.running > 0)
-    return { stroke: "#f59e0b", fill: "#2a1a03", text: "#fde68a", label: `${row.running}/${row.containers.length} running` };
-  return { stroke: "#52525b", fill: "#18181b", text: "#a1a1aa", label: "stopped" };
+    return {
+      stroke: "#f59e0b",
+      fill: "#2a1a03",
+      text: "#fde68a",
+      label: t("compose.graph.tone.partial", { running: row.running, total: row.containers.length }),
+    };
+  return { stroke: "#52525b", fill: "#18181b", text: "#a1a1aa", label: t("compose.graph.tone.stopped") };
 }
 
 /**
@@ -27,6 +46,7 @@ export const GraphTab: React.FC<{ rows: ComposeServiceRow[]; onSelect?: (row: Co
   rows,
   onSelect,
 }) => {
+  const { t } = useTranslation();
   const layout = useMemo(() => {
     const specs = rows.map((r) => r.spec).filter((s): s is NonNullable<typeof s> => s !== null);
     const layers = dependencyLayers(specs);
@@ -64,15 +84,15 @@ export const GraphTab: React.FC<{ rows: ComposeServiceRow[]; onSelect?: (row: Co
     return { pos, width, height, edges };
   }, [rows]);
 
-  if (rows.length === 0) return <p className="p-6 text-center text-sm text-zinc-500">No services.</p>;
+  if (rows.length === 0) return <p className="p-6 text-center text-sm text-zinc-500">{t("compose.graph.noServices")}</p>;
   const hasEdges = layout.edges.length > 0;
 
   return (
     <div className="space-y-2">
       <p className="text-[11px] text-zinc-500">
         {hasEdges
-          ? "Arrows point from a service to what it depends on (depends_on). Compose starts the left column first."
-          : "No depends_on between these services; they start in parallel."}
+          ? t("compose.graph.hintWithEdges")
+          : t("compose.graph.hintNoEdges")}
       </p>
       <div className="overflow-auto border border-zinc-800 bg-zinc-950/60">
         <svg
@@ -80,7 +100,7 @@ export const GraphTab: React.FC<{ rows: ComposeServiceRow[]; onSelect?: (row: Co
           height={layout.height}
           viewBox={`0 0 ${layout.width} ${layout.height}`}
           role="img"
-          aria-label="Service dependency graph"
+          aria-label={t("compose.graph.ariaLabel")}
         >
           <defs>
             <marker id="compose-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -146,7 +166,7 @@ export const GraphTab: React.FC<{ rows: ComposeServiceRow[]; onSelect?: (row: Co
           {rows.map((row) => {
             const p = layout.pos.get(row.name);
             if (!p) return null;
-            const t = tone(row);
+            const nodeTone = tone(row, t);
             return (
               <g
                 key={row.name}
@@ -154,13 +174,13 @@ export const GraphTab: React.FC<{ rows: ComposeServiceRow[]; onSelect?: (row: Co
                 className={cn(onSelect && "cursor-pointer")}
                 onClick={() => onSelect?.(row)}
               >
-                <title>{`${row.name} — ${t.label}${row.spec?.image ? `\n${row.spec.image}` : ""}`}</title>
-                <rect width={NODE_W} height={NODE_H} fill={t.fill} stroke={t.stroke} strokeWidth={1.5} />
-                <text x={10} y={19} fill={t.text} fontSize={12} fontWeight={600} fontFamily="ui-sans-serif, system-ui">
+                <title>{`${row.name} — ${nodeTone.label}${row.spec?.image ? `\n${row.spec.image}` : ""}`}</title>
+                <rect width={NODE_W} height={NODE_H} fill={nodeTone.fill} stroke={nodeTone.stroke} strokeWidth={1.5} />
+                <text x={10} y={19} fill={nodeTone.text} fontSize={12} fontWeight={600} fontFamily="ui-sans-serif, system-ui">
                   {row.name.length > 20 ? `${row.name.slice(0, 19)}…` : row.name}
                 </text>
                 <text x={10} y={35} fill="#71717a" fontSize={10} fontFamily="ui-monospace, monospace">
-                  {t.label}
+                  {nodeTone.label}
                 </text>
               </g>
             );

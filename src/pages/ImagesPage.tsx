@@ -1,6 +1,7 @@
 import { useModal } from "../components/ui/ModalContext";
 import { useToast } from "../components/ui/Toast";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "../i18n";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Copy,
@@ -81,12 +82,6 @@ interface ImagesPageProps {
 
 
 const IMAGE_SORT_KEYS = ["name", "size", "created"] as const;
-type ImageSortKey = (typeof IMAGE_SORT_KEYS)[number];
-const IMAGE_SORT_OPTIONS: { key: ImageSortKey; label: string }[] = [
-  { key: "name", label: "name" },
-  { key: "size", label: "size" },
-  { key: "created", label: "created" },
-];
 /** First real tag; untagged (`<none>`) images sort last by name. */
 const imageName = (img: ImageItem) => (img.tags ?? []).find(isUsableTag) ?? "";
 const IMAGE_SORT_GETTERS = {
@@ -100,8 +95,17 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
   daemonState = "Running",
   onOpenBuilder,
 }) => {
+  const { t } = useTranslation();
   const modal = useModal();
   const toast = useToast();
+  const imageSortOptions = useMemo(
+    () => [
+      { key: "name" as const, label: t("images.sort.name") },
+      { key: "size" as const, label: t("images.sort.size") },
+      { key: "created" as const, label: t("images.sort.created") },
+    ],
+    [t]
+  );
   const [images, setImages] = useState<ImageItem[]>([]);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
@@ -158,7 +162,10 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
             setPruningAuto(true);
             const [count, space] = await api.pruneImages(true);
             if (count > 0) {
-              toast.success("Auto-pruned Dangling Images", `Cleaned ${count} images (${formatBytes(space)})`);
+              toast.success(
+                t("images.autoPrune.cleanedTitle"),
+                t("images.autoPrune.cleanedBody", { count, size: formatBytes(space) })
+              );
               const updated = await api.listImages();
               setImages(updated);
             }
@@ -172,7 +179,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
     } catch (e) {
       const msg = String(e);
       setLoadError(msg);
-      toast.error("Failed to load images", msg);
+      toast.error(t("images.loadError.toastTitle"), msg);
     } finally {
       setLoading(false);
     }
@@ -255,7 +262,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
     setPullingRefs((prev) => new Set(prev).add(target));
     setPullStatus({
       image: target,
-      status: "Initiating pull request...",
+      status: t("images.pull.initiating"),
       progress: null,
       current: null,
       total: null,
@@ -268,7 +275,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
       if (pullTargetRef.current === target) {
         setPullStatus({
           image: target,
-          status: "Failed",
+          status: t("images.pull.failed"),
           progress: null,
           current: null,
           total: null,
@@ -347,7 +354,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
     try {
       setPushStatus({
         image: target,
-        status: "Starting push…",
+        status: t("images.push.starting"),
         progress: null,
         current: null,
         total: null,
@@ -359,7 +366,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
       if (pushTargetRef.current === target) {
         setPushStatus({
           image: target,
-          status: "Failed",
+          status: t("images.push.failed"),
           progress: null,
           current: null,
           total: null,
@@ -385,10 +392,10 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
     try {
       const ref = await api.pushToLocalRegistry(source);
       setLocalPushed(ref);
-      toast.success("Pushed to local registry", ref);
+      toast.success(t("images.localPushed.toastTitle"), ref);
       await loadImages(false);
     } catch (err) {
-      toast.error("Push to local registry failed", String(err));
+      toast.error(t("images.localPushed.toastFailed"), String(err));
     } finally {
       setLocalPushing(null);
     }
@@ -397,9 +404,9 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
   const copyLocalRef = async (ref: string) => {
     try {
       await navigator.clipboard.writeText(ref);
-      toast.success("Reference copied", ref);
+      toast.success(t("images.localPushed.copiedTitle"), ref);
     } catch (e) {
-      toast.error("Copy failed", String(e));
+      toast.error(t("images.localPushed.copyFailed"), String(e));
     }
   };
 
@@ -410,7 +417,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
       const results = await api.searchHub(imageToPull.trim());
       setHubResults(results);
     } catch (e) {
-      toast.error("Docker Hub search failed", String(e));
+      toast.error(t("images.pull.searchHubError"), String(e));
     } finally {
       setSearchingHub(false);
     }
@@ -418,22 +425,26 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
 
   const handleUntag = async (tag: string) => {
     const confirmed = await modal.showConfirm(
-      `Remove tag '${tag}' from this image?\n\nThe image itself and its other tags will remain intact.`,
-      "Remove Tag",
+      t("images.untag.confirmBody", { tag }),
+      t("images.untag.confirmTitle"),
       "warning"
     );
     if (!confirmed) return;
     try {
       await api.removeImage(tag, false);
-      toast.success("Tag removed", tag);
+      toast.success(t("images.untag.successTitle"), tag);
       await loadImages(false);
     } catch (e) {
-      toast.error("Untag Error", String(e));
+      toast.error(t("images.untag.errorTitle"), String(e));
     }
   };
 
   const handleRemove = async (id: string) => {
-    const confirmed = await modal.showConfirm("Are you sure you want to remove this image?", "Remove Image", "danger");
+    const confirmed = await modal.showConfirm(
+      t("images.remove.confirmBody"),
+      t("images.remove.confirmTitle"),
+      "danger"
+    );
     if (!confirmed) return;
     try {
       // Never force on the first attempt: the engine refuses an image that a
@@ -442,19 +453,19 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
     } catch (e) {
       const message = String(e);
       if (!IN_USE_ERROR.test(message)) {
-        toast.error("Remove Error", message);
+        toast.error(t("images.remove.errorTitle"), message);
         return;
       }
       const forced = await modal.showConfirm(
-        `${message}\n\nForce removal can break containers that depend on this image. Remove it anyway?`,
-        "Force Remove Image",
+        t("images.remove.forceBody", { error: message }),
+        t("images.remove.forceTitle"),
         "danger"
       );
       if (!forced) return;
       try {
         await api.removeImage(id, true);
       } catch (forceErr) {
-        toast.error("Remove Error", String(forceErr));
+        toast.error(t("images.remove.errorTitle"), String(forceErr));
         return;
       }
     }
@@ -467,36 +478,36 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
     try {
       await api.patchAppConfig({ auto_prune_dangling_images: next });
       toast.success(
-        next ? "Auto-prune Dangling Enabled" : "Auto-prune Dangling Disabled",
-        next ? "Dangling/untagged images will be cleaned automatically" : "Automatic cleaning turned off"
+        next ? t("images.autoPrune.enabledTitle") : t("images.autoPrune.disabledTitle"),
+        next ? t("images.autoPrune.enabledBody") : t("images.autoPrune.disabledBody")
       );
       if (next) {
         await loadImages(true);
       }
     } catch (e) {
       setAutoPrune(!next);
-      toast.error("Failed to update Auto-prune setting", String(e));
+      toast.error(t("images.autoPrune.updateFailed"), String(e));
     }
   };
 
   const handlePrune = async () => {
     const choice = await modal.showChoice(
-      "Choose which images to prune from the engine.\nKind cluster node images are always protected.",
+      t("images.prune.choiceBody"),
       [
         {
           value: "all_unused",
-          label: "Prune All Unused Images",
-          hint: "Remove all standalone images not used by any container (frees maximum disk space)",
+          label: t("images.prune.allUnusedLabel"),
+          hint: t("images.prune.allUnusedHint"),
           variant: "danger",
         },
         {
           value: "dangling_only",
-          label: "Prune Dangling Only (<none>)",
-          hint: "Remove only untagged build layers",
+          label: t("images.prune.danglingOnlyLabel"),
+          hint: t("images.prune.danglingOnlyHint"),
           variant: "secondary",
         },
       ],
-      "Prune Images",
+      t("images.prune.choiceTitle"),
       "warning"
     );
 
@@ -506,16 +517,18 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
       const danglingOnly = choice === "dangling_only";
       const [count, space] = await api.pruneImages(danglingOnly);
       if (count === 0) {
-        toast.info("Prune Images", "No matching unused images found to remove.");
+        toast.info(t("images.prune.choiceTitle"), t("images.prune.noneFound"));
       } else {
         toast.success(
-          danglingOnly ? "Dangling Images Pruned" : "Unused Images Pruned",
-          `Removed ${count} image${count === 1 ? "" : "s"}, reclaimed ${formatBytes(space)}`
+          danglingOnly ? t("images.prune.danglingDoneTitle") : t("images.prune.unusedDoneTitle"),
+          count === 1
+            ? t("images.prune.doneBodyOne", { size: formatBytes(space) })
+            : t("images.prune.doneBodyMany", { count, size: formatBytes(space) })
         );
       }
       await loadImages(false);
     } catch (e) {
-      toast.error("Prune Error", String(e));
+      toast.error(t("images.prune.errorTitle"), String(e));
     }
   };
 
@@ -546,9 +559,9 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
       {/* Header & Actions */}
       <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold tracking-tight text-white">Images</h2>
+          <h2 className="text-2xl font-bold tracking-tight text-white">{t("images.title")}</h2>
           <p className="text-sm text-zinc-400 mt-1">
-            Browse local docker layers, pull from registry, and inspect tags
+            {t("images.subtitle")}
           </p>
         </div>
 
@@ -557,14 +570,14 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
             <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
             <input
               type="text"
-              placeholder="Search images or tags..."
+              placeholder={t("images.searchPlaceholder")}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="w-full h-9 pl-9 pr-4 rounded-none bg-zinc-900 border border-zinc-800 text-sm text-white placeholder-zinc-400 focus:outline-none focus:border-blue-500"
             />
           </div>
 
-          <SortControl value={sort} options={IMAGE_SORT_OPTIONS} onChange={setSort} label="Sort images" />
+          <SortControl value={sort} options={imageSortOptions} onChange={setSort} label={t("images.sort.label")} />
 
           {/* Auto-prune Dangling Toggle */}
           <button
@@ -572,8 +585,8 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
             onClick={handleToggleAutoPrune}
             title={
               autoPrune
-                ? "Auto-clear dangling images is ON (automatically removes untagged images)"
-                : "Auto-clear dangling images is OFF (click to enable)"
+                ? t("images.autoPrune.onTooltip")
+                : t("images.autoPrune.offTooltip")
             }
             className={`flex items-center gap-2 h-9 px-3 rounded-none border text-xs font-medium transition-all ${
               autoPrune
@@ -590,7 +603,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
                   : "bg-zinc-600"
               }`}
             />
-            <span className="whitespace-nowrap font-medium">Auto-clean Dangling</span>
+            <span className="whitespace-nowrap font-medium">{t("images.autoPrune.label")}</span>
             <div
               className={`relative inline-flex h-4 w-7 shrink-0 cursor-pointer rounded-none border-2 border-transparent transition-colors duration-200 ease-in-out ${
                 autoPrune ? "bg-amber-500" : "bg-zinc-700"
@@ -606,17 +619,17 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
 
           <Button variant="outline" size="sm" onClick={handlePrune} className="gap-2">
             <Trash2 className="w-4 h-4 text-rose-400" />
-            <span>Prune</span>
+            <span>{t("images.prune.button")}</span>
           </Button>
 
           <Button
             variant="secondary"
             size="sm"
             onClick={() => onOpenBuilder?.()}
-            title="Open Builder to create a build project"
+            title={t("images.build.tooltip")}
           >
             <Hammer className="w-4 h-4" />
-            <span>Build</span>
+            <span>{t("images.build.button")}</span>
           </Button>
 
           <Button
@@ -632,7 +645,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
             className="gap-2"
           >
             <Download className="w-4 h-4" />
-            <span>Pull Image</span>
+            <span>{t("images.pull.button")}</span>
           </Button>
         </div>
       </div>
@@ -640,7 +653,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
       {localPushed && (
         <div className="flex flex-wrap items-center justify-between gap-3 border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 rounded-none">
           <div className="min-w-0">
-            <p className="text-[11px] uppercase tracking-wider text-emerald-400">Pushed to local registry</p>
+            <p className="text-[11px] uppercase tracking-wider text-emerald-400">{t("images.localPushed.title")}</p>
             <p className="truncate font-mono text-xs text-zinc-200">{localPushed}</p>
           </div>
           <div className="flex items-center gap-1">
@@ -651,13 +664,13 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
               onClick={() => copyLocalRef(localPushed)}
             >
               <Copy className="w-3.5 h-3.5" />
-              Copy
+              {t("common.app.copy")}
             </Button>
             <Button
               variant="ghost"
               size="icon"
-              title="Dismiss"
-              aria-label="Dismiss"
+              title={t("images.localPushed.dismiss")}
+              aria-label={t("images.localPushed.dismiss")}
               onClick={() => setLocalPushed(null)}
               className="h-8 w-8 rounded-none"
             >
@@ -672,9 +685,9 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
         {loading && images.length === 0 && <SkeletonList rows={5} actions={4} />}
         {loadError && (
           <div className="p-4 border border-rose-500/30 bg-rose-500/10 rounded-none flex items-center justify-between gap-3 text-xs text-rose-300">
-            <span className="truncate">Could not load images: {loadError}</span>
+            <span className="truncate">{t("images.loadError.inline", { error: loadError })}</span>
             <Button variant="outline" size="sm" onClick={() => loadImages(false)} className="shrink-0">
-              Retry
+              {t("common.app.retry")}
             </Button>
           </div>
         )}
@@ -709,8 +722,8 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
                               <button
                                 type="button"
                                 onClick={() => handleUntag(tag)}
-                                title={`Untag ${tag}`}
-                                aria-label={`Untag ${tag}`}
+                                title={t("images.untag.tooltip", { tag })}
+                                aria-label={t("images.untag.tooltip", { tag })}
                                 className="p-0.5 text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 rounded-none transition-colors"
                               >
                                 <X className="w-3 h-3" />
@@ -746,10 +759,10 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
                     onClick={() => firstTag && setLoadTarget(firstTag)}
                     title={
                       !isLocalEndpoint
-                        ? "Kind clusters are unavailable while a remote endpoint is active"
+                        ? t("images.actions.loadToKindRemote")
                         : !firstTag
-                        ? "Tag this image before loading it into a kind cluster"
-                        : "Load to kind cluster"
+                        ? t("images.actions.loadToKindNeedTag")
+                        : t("images.actions.loadToKind")
                     }
                     className="text-zinc-400 hover:text-blue-400 hover:bg-blue-500/10"
                   >
@@ -759,7 +772,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
                     variant="ghost"
                     size="icon"
                     onClick={() => setTagTarget(img)}
-                    title="Add tag"
+                    title={t("images.actions.addTag")}
                     className="text-zinc-400 hover:text-amber-400 hover:bg-amber-500/10"
                   >
                     <Tag className="w-4 h-4" />
@@ -768,7 +781,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
                     variant="ghost"
                     size="icon"
                     onClick={() => setHistoryTarget(primaryTag(img))}
-                    title="Layer history"
+                    title={t("images.actions.layerHistory")}
                     className="text-zinc-400 hover:text-purple-400 hover:bg-purple-500/10"
                   >
                     <FileText className="w-4 h-4" />
@@ -780,10 +793,10 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
                     disabled={!isLocalEndpoint || !firstTag || localPushing !== null}
                     title={
                       !isLocalEndpoint
-                        ? "Local registry (localhost:5001) is unavailable while a remote endpoint is active"
+                        ? t("images.actions.pushLocalRemote")
                         : firstTag
-                        ? "Push to the local registry (localhost:5001)"
-                        : "Tag the image before pushing it to the local registry"
+                        ? t("images.actions.pushLocal")
+                        : t("images.actions.pushLocalNeedTag")
                     }
                     className="text-zinc-400 hover:text-emerald-400 hover:bg-emerald-500/10"
                   >
@@ -797,7 +810,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
                     variant="ghost"
                     size="icon"
                     onClick={() => openPush(img)}
-                    title="Push to a registry"
+                    title={t("images.actions.pushRegistry")}
                     className="text-zinc-400 hover:text-amber-400 hover:bg-amber-500/10"
                   >
                     <Upload className="w-4 h-4" />
@@ -806,7 +819,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
                     variant="ghost"
                     size="icon"
                     onClick={() => handleRemove(img.id)}
-                    title="Remove Image"
+                    title={t("images.actions.removeImage")}
                     className="text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -822,9 +835,9 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
         {!loading && !loadError && filteredImages.length === 0 && (
           <div className="py-16 text-center text-zinc-400">
             <Layers className="w-10 h-10 mx-auto text-zinc-400 mb-3" />
-            <p className="font-medium text-white">No images found</p>
+            <p className="font-medium text-white">{t("images.empty.title")}</p>
             <p className="text-xs text-zinc-400 mt-1">
-              Pull an image from Docker Hub or a registry to get started
+              {t("images.empty.subtitle")}
             </p>
           </div>
         )}
@@ -835,17 +848,17 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
         open={pullModalOpen}
         onClose={() => setPullModalOpen(false)}
         busy={isPulling}
-        ariaLabel="Pull Docker Image"
+        ariaLabel={t("images.pull.title")}
         className="w-full max-w-xl bg-zinc-950 border border-zinc-800 rounded-none shadow-2xl p-6 space-y-5"
       >
         <div className="flex items-center justify-between">
-          <h3 className="font-semibold text-lg text-white">Pull Docker Image</h3>
+          <h3 className="font-semibold text-lg text-white">{t("images.pull.title")}</h3>
           <Button
             variant="ghost"
             size="icon"
             disabled={isPulling}
             onClick={() => setPullModalOpen(false)}
-            title="Close"
+            title={t("common.app.close")}
           >
             <X className="w-5 h-5" />
           </Button>
@@ -855,13 +868,13 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
         <div className="space-y-3">
           {registries.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] text-zinc-600">From registry:</span>
+              <span className="text-[11px] text-zinc-600">{t("images.pull.fromRegistry")}</span>
               {registries.map((reg) => (
                 <button
                   key={reg.id}
                   type="button"
                   disabled={isPulling}
-                  title={`Pull from ${reg.name} (login: ${reg.username})`}
+                  title={t("images.pull.fromRegistryTooltip", { name: reg.name, username: reg.username })}
                   onClick={() => {
                     const current = imageToPull.trim();
                     if (!current) {
@@ -883,7 +896,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
           <div className="flex gap-2">
             <input
               type="text"
-              placeholder="Image tag (e.g. alpine:latest, postgres:17)"
+              placeholder={t("images.pull.placeholder")}
               value={imageToPull}
               onChange={(e) => setImageToPull(e.target.value)}
               disabled={isPulling}
@@ -895,7 +908,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
               isLoading={searchingHub}
               disabled={isPulling || !imageToPull.trim()}
             >
-              Search Hub
+              {t("images.pull.searchHub")}
             </Button>
             <Button
               variant="primary"
@@ -903,13 +916,13 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
               isLoading={isPulling}
               disabled={!imageToPull.trim()}
             >
-              Pull
+              {t("images.pull.pullButton")}
             </Button>
           </div>
 
           {/* Presets */}
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-zinc-400">Quick presets:</span>
+            <span className="text-xs text-zinc-400">{t("images.pull.presets")}</span>
             {["alpine:latest", "ubuntu:24.04", "redis:alpine", "postgres:17"].map(
               (preset) => (
                 <button
@@ -933,15 +946,15 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
               {pullStatus.done ? (
                 pullStatus.error ? (
                   <span className="text-rose-400 flex items-center gap-1 font-semibold">
-                    <AlertCircle className="w-3.5 h-3.5" /> Failed
+                    <AlertCircle className="w-3.5 h-3.5" /> {t("images.pull.failed")}
                   </span>
                 ) : (
                   <span className="text-emerald-400 flex items-center gap-1 font-semibold">
-                    <CheckCircle className="w-3.5 h-3.5" /> Finished
+                    <CheckCircle className="w-3.5 h-3.5" /> {t("images.pull.finished")}
                   </span>
                 )
               ) : (
-                <span className="text-blue-400 animate-pulse">Pulling...</span>
+                <span className="text-blue-400 animate-pulse">{t("images.pull.pulling")}</span>
               )}
             </div>
 
@@ -969,7 +982,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
         {hubResults.length > 0 && (
           <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
             <span className="text-xs font-semibold text-zinc-400 uppercase tracking-wider">
-              Docker Hub Matches
+              {t("images.pull.hubMatches")}
             </span>
             <div className="divide-y divide-zinc-800/60 border border-zinc-800 rounded-none overflow-hidden">
               {hubResults.map((res) => (
@@ -1003,20 +1016,20 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
         open={pushModalOpen}
         onClose={() => setPushModalOpen(false)}
         busy={isPushing}
-        ariaLabel="Push Image"
+        ariaLabel={t("images.push.title")}
         className="w-full max-w-xl bg-zinc-950 border border-zinc-800 rounded-none shadow-2xl p-6 space-y-5"
       >
         <div className="flex items-center justify-between">
           <h3 className="text-lg font-bold text-white flex items-center gap-2">
             <Upload className="w-5 h-5 text-amber-400" />
-            Push Image
+            {t("images.push.title")}
           </h3>
           <Button
             variant="ghost"
             size="icon"
             disabled={isPushing}
             onClick={() => setPushModalOpen(false)}
-            title="Close"
+            title={t("common.app.close")}
           >
             <X className="w-5 h-5" />
           </Button>
@@ -1025,13 +1038,13 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
         <div className="space-y-3">
           {registries.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] text-zinc-600">Push to:</span>
+              <span className="text-[11px] text-zinc-600">{t("images.push.pushTo")}</span>
               {registries.map((reg) => (
                 <button
                   key={reg.id}
                   type="button"
                   disabled={isPushing}
-                  title={`${reg.name} (login: ${reg.username})`}
+                  title={t("images.push.registryTooltip", { name: reg.name, username: reg.username })}
                   onClick={() => {
                     const current = pushTarget.trim();
                     if (!current) {
@@ -1071,14 +1084,13 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
           )}
           {registries.length === 0 && (
             <p className="text-[11px] text-amber-400/90">
-              No registry logins saved — add one in Settings → Registries,
-              or the push will be refused by the registry.
+              {t("images.push.noLoginsWarning")}
             </p>
           )}
           <div className="flex gap-2">
             <input
               type="text"
-              placeholder="ghcr.io/your-user/image:tag"
+              placeholder={t("images.push.placeholder")}
               value={pushTarget}
               onChange={(e) => setPushTarget(e.target.value)}
               disabled={isPushing}
@@ -1090,7 +1102,7 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
               isLoading={isPushing}
               disabled={!pushTarget.trim() || isPushing}
             >
-              Push
+              {t("images.push.pushButton")}
             </Button>
           </div>
         </div>
@@ -1105,16 +1117,16 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
               {pushStatus.done ? (
                 pushStatus.error ? (
                   <span className="text-rose-400 flex items-center gap-1 font-semibold shrink-0">
-                    <AlertCircle className="w-3.5 h-3.5" /> Failed
+                    <AlertCircle className="w-3.5 h-3.5" /> {t("images.push.failed")}
                   </span>
                 ) : (
                   <span className="text-emerald-400 flex items-center gap-1 font-semibold shrink-0">
-                    <CheckCircle className="w-3.5 h-3.5" /> Pushed
+                    <CheckCircle className="w-3.5 h-3.5" /> {t("images.push.pushed")}
                   </span>
                 )
               ) : (
                 <span className="text-amber-400 animate-pulse shrink-0">
-                  Pushing…
+                  {t("images.push.pushing")}
                 </span>
               )}
             </div>

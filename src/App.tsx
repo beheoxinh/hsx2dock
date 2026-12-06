@@ -52,6 +52,7 @@ import { startContainerOpsSync, subscribeOpNotices } from "./lib/containerOps";
 import { primeDashboardStore, resetDashboardEngineData } from "./lib/dashboardStore";
 import { alertKindLabel } from "./lib/clusterAlerts";
 import { initTheme } from "./lib/theme";
+import { initLanguage, useTranslation } from "./i18n";
 import {
   refreshRuns,
   requestNewProject,
@@ -95,6 +96,7 @@ const MainLayout: React.FC = () => {
   // Cluster requested by a tray row click; consumed by KubernetesPage.
   const [trayCluster, setTrayCluster] = useState<string | null>(null);
   const toast = useToast();
+  const { t } = useTranslation();
   const builderBadge = useBuilderBadge();
   const { containers } = useContainerStore();
   const runningContainersCount =
@@ -120,12 +122,16 @@ const MainLayout: React.FC = () => {
       ? localStorage.getItem("theme")
       : null;
     initTheme(legacyTheme);
-    if (!localStorage.getItem("hsx2dock-theme")) {
+    initLanguage();
+    if (!localStorage.getItem("hsx2dock-theme") || !localStorage.getItem("hsx2dock-lang")) {
       api
         .getAppConfig()
         .then((cfg) => {
           if (!localStorage.getItem("hsx2dock-theme") && cfg.theme) {
             initTheme(cfg.theme);
+          }
+          if (!localStorage.getItem("hsx2dock-lang") && (cfg.language === "en" || cfg.language === "vi")) {
+            initLanguage(cfg.language);
           }
         })
         .catch(() => {});
@@ -157,11 +163,11 @@ const MainLayout: React.FC = () => {
     void refreshRuns().catch(() => {});
     const stopBuilderFinish = subscribeBuilderFinished((run) => {
       if (run.status === "succeeded") {
-        toast.success("Build finished", `${run.project_name} · ${formatMs(run.duration_ms)}`);
+        toast.success(t("common.app.buildFinished"), `${run.project_name} · ${formatMs(run.duration_ms)}`);
       } else if (run.status === "failed") {
-        toast.error("Build failed", `${run.project_name}: ${run.error ?? "see the build log"}`);
+        toast.error(t("common.app.buildFailed"), `${run.project_name}: ${run.error ?? t("common.app.seeBuildLog")}`);
       } else if (run.status === "cancelled") {
-        toast.info("Build cancelled", run.project_name);
+        toast.info(t("common.app.buildCancelled"), run.project_name);
       }
     });
     // Warm the Dashboard too: it is the opening screen, so its engine figures,
@@ -310,7 +316,7 @@ const MainLayout: React.FC = () => {
         void primeDashboardStore(true);
       }
     } catch (e) {
-      toast.error("Failed to toggle engine", String(e));
+      toast.error(t("common.app.toggleEngineError"), String(e));
       // The daemon may have died mid-startup; never leave a stale "Running"
       // button behind — re-read the real state from the backend.
       try {
@@ -361,7 +367,7 @@ const MainLayout: React.FC = () => {
       setWizardEditTarget({ id: containerId, details });
       setIsWizardOpen(true);
     } catch (err) {
-      toast.error("Cannot inspect container", String(err));
+      toast.error(t("common.app.cannotInspectContainer"), String(err));
     }
   };
 
@@ -417,8 +423,8 @@ const MainLayout: React.FC = () => {
               transition={{ duration: 0.18, ease: "easeInOut" }}
               className="h-full w-full"
             >
-              <ErrorBoundary key={activeTab} label="This page">
-              <Suspense fallback={<div className="h-full w-full flex items-center justify-center text-xs text-zinc-500">Loading…</div>}>
+              <ErrorBoundary key={activeTab} label={t("common.errorBoundary.pageLabel")}>
+              <Suspense fallback={<div className="h-full w-full flex items-center justify-center text-xs text-zinc-500">{t("common.app.loading")}</div>}>
                 {activeTab === "dashboard" && (
                   <DashboardPage
                     daemonState={daemonState}
@@ -488,7 +494,7 @@ const MainLayout: React.FC = () => {
       {selectedContainerId && (
         <ErrorBoundary
           key={selectedContainerId}
-          label="Container details"
+          label={t("common.errorBoundary.containerDetailsLabel")}
           onDismiss={() => {
             setSelectedContainerId(null);
             setDrawerDebug(false);
@@ -519,7 +525,7 @@ const MainLayout: React.FC = () => {
       {/* Run / Edit Container Wizard Modal */}
       {isWizardOpen && (
         <ErrorBoundary
-          label="Run container wizard"
+          label={t("common.errorBoundary.runWizardLabel")}
           onDismiss={() => {
             setIsWizardOpen(false);
             setWizardEditTarget(null);

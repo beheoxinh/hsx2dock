@@ -5,6 +5,7 @@ import { ModalShell } from "../ui/ModalShell";
 import { StatusBadge } from "../ui/StatusBadge";
 import { api, disposeListener, events } from "../../lib/api";
 import type { KindCluster, KindProgressPayload } from "../../types";
+import { useTranslation } from "../../i18n";
 
 interface LoadToKindModalProps {
   /** `repo:tag` to load; null closes the modal. */
@@ -17,6 +18,7 @@ interface LoadToKindModalProps {
  * The log pane mirrors the `kind-progress` stream while the load runs.
  */
 export const LoadToKindModal: React.FC<LoadToKindModalProps> = ({ image, onClose }) => {
+  const { t } = useTranslation();
   const [clusters, setClusters] = useState<KindCluster[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [loadingClusters, setLoadingClusters] = useState(false);
@@ -62,7 +64,7 @@ export const LoadToKindModal: React.FC<LoadToKindModalProps> = ({ image, onClose
     try {
       setLoading(true);
       setDone(false);
-      setLines([{ action: "load", name: selected, line: `Loading ${image} into ${selected}…` }]);
+      setLines([{ action: "load", name: selected, line: t("images.kind.loadingLine", { image, cluster: selected }) }]);
       await api.loadImageToCluster(selected, image);
       setDone(true);
     } catch (e) {
@@ -82,7 +84,7 @@ export const LoadToKindModal: React.FC<LoadToKindModalProps> = ({ image, onClose
       open={Boolean(image)}
       onClose={handleClose}
       busy={loading}
-      ariaLabel="Load to cluster"
+      ariaLabel={t("images.kind.title")}
       className="w-full max-w-md bg-zinc-900 border border-zinc-800 rounded-none shadow-2xl"
     >
       <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-800">
@@ -91,7 +93,7 @@ export const LoadToKindModal: React.FC<LoadToKindModalProps> = ({ image, onClose
             <Hexagon className="w-4 h-4 text-blue-400" />
           </div>
           <div className="min-w-0">
-            <h3 className="text-sm font-semibold text-white">Load to cluster</h3>
+            <h3 className="text-sm font-semibold text-white">{t("images.kind.title")}</h3>
             <p className="text-[11px] text-zinc-500 font-mono truncate" title={image ?? ""}>
               {image ?? ""}
             </p>
@@ -102,7 +104,7 @@ export const LoadToKindModal: React.FC<LoadToKindModalProps> = ({ image, onClose
           onClick={handleClose}
           disabled={loading}
           className="text-zinc-400 hover:text-white disabled:opacity-50"
-          title={loading ? "Wait for the load to finish" : "Close"}
+          title={loading ? t("images.kind.waitLoad") : t("common.app.close")}
         >
           <X className="w-4 h-4" />
         </button>
@@ -112,7 +114,7 @@ export const LoadToKindModal: React.FC<LoadToKindModalProps> = ({ image, onClose
         {loadingClusters && (
           <div className="flex items-center gap-2 text-xs text-zinc-400 py-2">
             <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            <span>Listing clusters…</span>
+            <span>{t("images.kind.listingClusters")}</span>
           </div>
         )}
 
@@ -123,9 +125,9 @@ export const LoadToKindModal: React.FC<LoadToKindModalProps> = ({ image, onClose
         {!loadingClusters && !listError && clusters.length === 0 && (
           <div className="py-4 text-center">
             <FolderOpen className="w-8 h-8 mx-auto text-zinc-500 mb-2" />
-            <p className="text-sm text-zinc-300">No kind clusters yet</p>
+            <p className="text-sm text-zinc-300">{t("images.kind.noClustersTitle")}</p>
             <p className="text-xs text-zinc-500 mt-1">
-              Create one on the Kubernetes page, then load this image.
+              {t("images.kind.noClustersSubtitle")}
             </p>
           </div>
         )}
@@ -185,7 +187,7 @@ export const LoadToKindModal: React.FC<LoadToKindModalProps> = ({ image, onClose
 
       <div className="flex items-center justify-end gap-2 px-5 py-4 border-t border-zinc-800">
         <Button variant="ghost" size="sm" onClick={handleClose} disabled={loading}>
-          {done ? "Close" : "Cancel"}
+          {done ? t("common.app.close") : t("common.app.cancel")}
         </Button>
         {!done && (
           <Button
@@ -200,13 +202,13 @@ export const LoadToKindModal: React.FC<LoadToKindModalProps> = ({ image, onClose
             ) : (
               <Rocket className="w-4 h-4" />
             )}
-            <span>{loading ? "Loading…" : "Load Image"}</span>
+            <span>{loading ? t("images.kind.loadingButton") : t("images.kind.loadButton")}</span>
           </Button>
         )}
         {done && (
           <Button variant="primary" size="sm" onClick={handleClose} className="gap-2">
             <CheckCircle2 className="w-4 h-4" />
-            <span>Done</span>
+            <span>{t("common.app.done")}</span>
           </Button>
         )}
       </div>

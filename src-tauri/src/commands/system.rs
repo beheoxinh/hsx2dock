@@ -157,10 +157,13 @@ pub(crate) async fn refresh_shim_async(state: &AppState) {
 
 #[tauri::command]
 pub async fn save_app_config(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     config: AppConfig,
 ) -> Result<(), String> {
-    save_app_config_core(&state, config).await
+    save_app_config_core(&state, config).await?;
+    crate::tray::refresh_tray(&app);
+    Ok(())
 }
 
 /// App-free core of [`save_app_config`], shared with the MCP server.
@@ -246,10 +249,13 @@ async fn save_config_from_live(
 /// re-sending the whole config, which loses any change made in between.
 #[tauri::command]
 pub async fn patch_app_config(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     patch: serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
-    patch_app_config_core(state.inner(), patch).await
+    patch_app_config_core(state.inner(), patch).await?;
+    crate::tray::refresh_tray(&app);
+    Ok(())
 }
 
 pub(crate) async fn patch_app_config_core(
@@ -270,6 +276,7 @@ const PATCHABLE_CONFIG_KEYS: &[&str] = &[
     "cli_bridge_enabled",
     "cli_bridge_set_default",
     "theme",
+    "language",
     "close_to_tray",
     "auto_start_on_boot",
     "start_minimized",

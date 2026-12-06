@@ -6,6 +6,7 @@ import { useBuilderSelector } from "../../lib/builderStore";
 import { isActiveStatus, runElapsedMs, formatMs } from "../../lib/builderSteps";
 import { isRemoteContext } from "../../lib/builderProject";
 import { formatBytes } from "../../lib/utils";
+import { useTranslation } from "../../i18n";
 import type { BuildProject, BuildRun } from "../../types";
 import { RunStatusBadge, TagBadge, formatWhen, shortPath, timeAgo } from "./builderUi";
 
@@ -31,6 +32,7 @@ export interface BuilderProjectCardProps {
  * itself does not re-render on every progress frame.
  */
 const LiveProgress: React.FC<{ run: BuildRun }> = ({ run }) => {
+  const { t } = useTranslation();
   const steps = useBuilderSelector((s) => s.data[run.id]?.steps);
   const list = steps ?? [];
   const done = list.filter((s) => s.status === "done" || s.status === "cached" || s.status === "error").length;
@@ -38,10 +40,10 @@ const LiveProgress: React.FC<{ run: BuildRun }> = ({ run }) => {
   const current = list.find((s) => s.status === "running")?.name;
   const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
   return (
-    <div className="hidden min-w-0 w-64 shrink-0 xl:block" aria-label={`Build progress ${done} of ${total} steps`}>
+    <div className="hidden min-w-0 w-64 shrink-0 xl:block" aria-label={t("builder.card.progressAria", { done, total })}>
       <div className="flex items-center justify-between font-mono text-[11px] text-sky-300">
         <span>
-          {run.status === "queued" ? "queued" : `steps ${done}/${total || "?"}`}
+          {run.status === "queued" ? t("builder.card.queued") : t("builder.card.stepsProgress", { done, total: total || "?" })}
         </span>
         <span className="text-zinc-500">{run.status === "running" ? formatMs(runElapsedMs(run, Date.now())) : ""}</span>
       </div>
@@ -62,16 +64,20 @@ const LiveProgress: React.FC<{ run: BuildRun }> = ({ run }) => {
  * watch state), bake, remote context, pushed or archived output. Each has a hint.
  */
 const CardBadges: React.FC<{ project: BuildProject }> = ({ project: p }) => {
+  const { t } = useTranslation();
   const watch = useBuilderSelector((s) => s.status?.watching.find((w) => w.project_id === p.id) ?? null);
   const watchState: { tone: BadgeTone; hint: string } | null = !p.watch
     ? null
     : watch?.error
-      ? { tone: "danger", hint: `Watch failed: ${watch.error}` }
+      ? { tone: "danger", hint: t("builder.card.watchFailed", { error: watch.error }) }
       : watch?.partial
-        ? { tone: "warning", hint: `Watching ${watch.dirs} folders, more than the limit: some changes are missed` }
+        ? { tone: "warning", hint: t("builder.card.watchPartial", { dirs: watch.dirs }) }
         : watch
-          ? { tone: "info", hint: `Watching ${watch.dirs} folder${watch.dirs === 1 ? "" : "s"} for changes` }
-          : { tone: "muted", hint: "Watch is set but not active yet" };
+          ? {
+              tone: "info",
+              hint: watch.dirs === 1 ? t("builder.card.watchActiveOne") : t("builder.card.watchActiveMany", { dirs: watch.dirs }),
+            }
+          : { tone: "muted", hint: t("builder.card.watchPending") };
   const remote = isRemoteContext(p.context_dir);
   return (
     <div className="hidden shrink-0 items-center gap-1 sm:flex">
@@ -81,22 +87,22 @@ const CardBadges: React.FC<{ project: BuildProject }> = ({ project: p }) => {
         </IconBadge>
       )}
       {p.kind === "bake" && (
-        <IconBadge hint="Bake project: built from bake files" tone="accent">
+        <IconBadge hint={t("builder.card.bakeHint")} tone="accent">
           <Layers className="h-3.5 w-3.5" />
         </IconBadge>
       )}
       {remote && (
-        <IconBadge hint="Remote context: the build fetches the repository" tone="info">
+        <IconBadge hint={t("builder.card.remoteHint")} tone="info">
           <Globe className="h-3.5 w-3.5" />
         </IconBadge>
       )}
       {p.output === "push" && (
-        <IconBadge hint="Pushes the image to a registry" tone="accent">
+        <IconBadge hint={t("builder.card.pushHint")} tone="accent">
           <Upload className="h-3.5 w-3.5" />
         </IconBadge>
       )}
       {(p.output === "oci" || p.output === "tar") && (
-        <IconBadge hint={p.output === "oci" ? "Writes an OCI archive file" : "Writes a Docker archive file"} tone="neutral">
+        <IconBadge hint={p.output === "oci" ? t("builder.card.ociHint") : t("builder.card.tarHint")} tone="neutral">
           <Archive className="h-3.5 w-3.5" />
         </IconBadge>
       )}
@@ -115,6 +121,7 @@ const BuilderProjectCardImpl: React.FC<BuilderProjectCardProps> = ({
   onEdit,
   onDelete,
 }) => {
+  const { t } = useTranslation();
   const stop = (fn: () => void) => (e: React.MouseEvent) => {
     e.stopPropagation();
     fn();
@@ -132,7 +139,7 @@ const BuilderProjectCardImpl: React.FC<BuilderProjectCardProps> = ({
       ) : lastRun ? (
         <RunStatusBadge status={lastRun.status} />
       ) : (
-        <IconBadge hint="Never built" tone="muted">
+        <IconBadge hint={t("builder.card.neverBuilt")} tone="muted">
           <Hammer className="h-3.5 w-3.5" />
         </IconBadge>
       )}
@@ -142,8 +149,8 @@ const BuilderProjectCardImpl: React.FC<BuilderProjectCardProps> = ({
           <span className="truncate font-semibold text-white">{p.name}</span>
           <CardBadges project={p} />
           <div className="hidden min-w-0 items-center gap-1 md:flex">
-            {p.tags.slice(0, CARD_TAGS).map((t) => (
-              <TagBadge key={t} tag={t} />
+            {p.tags.slice(0, CARD_TAGS).map((tag) => (
+              <TagBadge key={tag} tag={tag} />
             ))}
             {hiddenTags > 0 && <span className="text-[10px] text-zinc-500">+{hiddenTags}</span>}
           </div>
@@ -151,7 +158,7 @@ const BuilderProjectCardImpl: React.FC<BuilderProjectCardProps> = ({
         <p className="truncate font-mono text-[11px] text-zinc-500" title={`${p.context_dir} · ${p.dockerfile}`}>
           {shortPath(p.context_dir)}
           {p.dockerfile !== "Dockerfile" ? ` · ${p.dockerfile}` : ""}
-          {p.target ? ` · target ${p.target}` : ""}
+          {p.target ? t("builder.card.targetSegment", { target: p.target }) : ""}
         </p>
       </div>
 
@@ -166,7 +173,7 @@ const BuilderProjectCardImpl: React.FC<BuilderProjectCardProps> = ({
             </div>
           </>
         ) : (
-          <div className="text-zinc-600">Never built</div>
+          <div className="text-zinc-600">{t("builder.card.neverBuilt")}</div>
         )}
       </div>
 
@@ -178,22 +185,22 @@ const BuilderProjectCardImpl: React.FC<BuilderProjectCardProps> = ({
           variant="primary"
           className="rounded-none"
           onClick={stop(() => onBuild(p))}
-          title="Build this project"
+          title={t("builder.card.buildTitle")}
         >
-          <Zap className="h-3.5 w-3.5" /> Build
+          <Zap className="h-3.5 w-3.5" /> {t("builder.card.buildButton")}
         </Button>
-        <IconAction title="Build without cache" onClick={() => onBuildNoCache(p)}>
+        <IconAction title={t("builder.card.buildNoCacheTitle")} onClick={() => onBuildNoCache(p)}>
           <Hammer className="h-4 w-4" />
         </IconAction>
         {active && activeRun && (
-          <IconAction title="Cancel the running build" onClick={() => onCancel(activeRun.id)} danger>
+          <IconAction title={t("builder.card.cancelTitle")} onClick={() => onCancel(activeRun.id)} danger>
             <Square className="h-4 w-4" />
           </IconAction>
         )}
-        <IconAction title="Edit project" onClick={() => onEdit(p)}>
+        <IconAction title={t("builder.card.editTitle")} onClick={() => onEdit(p)}>
           <Pencil className="h-4 w-4" />
         </IconAction>
-        <IconAction title="Delete project" onClick={() => onDelete(p)} danger>
+        <IconAction title={t("builder.card.deleteTitle")} onClick={() => onDelete(p)} danger>
           <Trash2 className="h-4 w-4" />
         </IconAction>
       </div>

@@ -31,7 +31,7 @@ import {
   subscribeComposeWatchEnded,
   useComposeStore,
 } from "../lib/composeStore";
-import { alertsFor, clearAlerts, mergeAlerts, ALERT_KIND_LABEL } from "../lib/composeAlerts";
+import { alertsFor, alertKindLabel, clearAlerts, mergeAlerts } from "../lib/composeAlerts";
 import { historyOf, pruneHistory, recordSample } from "../lib/composeHistory";
 import { pickStats, projectUsage, type ProjectUsage } from "../lib/composeStats";
 import {
@@ -55,6 +55,7 @@ import type {
   ContainerStats,
   DaemonState,
 } from "../types";
+import { useTranslation, type TranslationKey } from "../i18n";
 
 interface ComposePageProps {
   /** Engine state — the page renders an EngineGate panel unless Running. */
@@ -70,12 +71,12 @@ const EVENT_MAX_WAIT_MS = 2000;
 /** Image checks are spaced out so a page visit does not fire one registry request per project at once. */
 const UPDATE_STAGGER_MS = 800;
 
-const STATUS_FILTERS: { key: ComposeStatusFilter; label: string }[] = [
-  { key: "all", label: "All" },
-  { key: "running", label: "Running" },
-  { key: "partial", label: "Partial" },
-  { key: "stopped", label: "Stopped" },
-  { key: "error", label: "Error" },
+const STATUS_FILTERS: { key: ComposeStatusFilter; labelKey: TranslationKey }[] = [
+  { key: "all", labelKey: "compose.page.filter.all" },
+  { key: "running", labelKey: "compose.page.filter.running" },
+  { key: "partial", labelKey: "compose.page.filter.partial" },
+  { key: "stopped", labelKey: "compose.page.filter.stopped" },
+  { key: "error", labelKey: "compose.page.filter.error" },
 ];
 
 /** Shared empty list so cards without updates keep the same prop identity. */
@@ -92,6 +93,7 @@ function folderName(filePath: string): string {
 
 export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running" }) => {
   const toast = useToast();
+  const { t } = useTranslation();
   const { gatewayRoutes } = useContainerStore();
   const [projects, setProjects] = useState<ComposeProjectInfo[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -206,13 +208,13 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
     const offAlert = disposeListener(
       events.onComposeAlert((a) => {
         setAlerts((prev) => mergeAlerts([a], prev));
-        toast.error(`${a.project}/${a.service}: ${ALERT_KIND_LABEL[a.kind] ?? a.kind}`, a.message);
+        toast.error(`${a.project}/${a.service}: ${alertKindLabel(a.kind)}`, a.message);
       })
     );
     const offWatch = subscribeComposeWatchEnded((e) => {
       const failed = e.code !== null && e.code !== 0;
-      if (failed) toast.error("Watch stopped with an error", `exit code ${e.code}`);
-      else toast.info("Watch stopped");
+      if (failed) toast.error(t("compose.page.watch.stoppedError"), t("compose.page.watch.exitCode", { code: String(e.code) }));
+      else toast.info(t("compose.page.watch.stopped"));
       void load();
     });
     const offEndpoint = disposeListener(
@@ -234,7 +236,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
       refreshTimer.current = null;
       refreshDeadline.current = null;
     };
-  }, [load, scheduleRefresh, toast]);
+  }, [load, scheduleRefresh, t, toast]);
 
   // Alerts raised before the page opened: seeded once, merged with live ones.
   useEffect(() => {
@@ -291,22 +293,31 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
     async (project: string, title: string, fn: (opId: string) => Promise<unknown>) => {
       const res = await runComposeOp(project, title, fn);
       if (!res.ok) {
-        toast.error(`${title} failed`, res.error.length > 300 ? `${res.error.slice(0, 300)}…` : res.error);
+        toast.error(t("compose.page.opFailed", { title }), res.error.length > 300 ? `${res.error.slice(0, 300)}…` : res.error);
       }
       void load();
     },
-    [load, toast]
+    [load, t, toast]
   );
 
-  const projectAction = (p: ComposeProjectInfo, action: "start" | "stop" | "restart") =>
-    runOp(p.name, `${action[0].toUpperCase()}${action.slice(1)} ${p.name}`, (opId) => api.composeProjectAction(p.name, action, opId));
+  const projectAction = (p: ComposeProjectInfo, action: "start" | "stop" | "restart") => {
+    const title =
+      action === "start"
+        ? t("compose.page.op.start", { name: p.name })
+        : action === "stop"
+          ? t("compose.page.op.stop", { name: p.name })
+          : t("compose.page.op.restart", { name: p.name });
+    return runOp(p.name, title, (opId) => api.composeProjectAction(p.name, action, opId));
+  };
 
   const up = (p: ComposeProjectInfo, options?: ComposeUpOptions) => {
     if (!options && (!p.path || p.config_error)) {
       return projectAction(p, "start");
     }
-    return runOp(p.name, options ? `Up ${p.name} (options)` : `Up ${p.name}`, (opId) =>
-      api.composeUp(p.path, options, opId)
+    return runOp(
+      p.name,
+      options ? t("compose.page.op.upOptions", { name: p.name }) : t("compose.page.op.up", { name: p.name }),
+      (opId) => api.composeUp(p.path, options, opId)
     );
   };
 
@@ -318,14 +329,16 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
     });
 
   const down = (p: ComposeProjectInfo, options: ComposeDownOptions) =>
-    runOp(p.name, `Down ${p.name}`, (opId) =>
+    runOp(p.name, t("compose.page.op.down", { name: p.name }), (opId) =>
       p.path && !p.config_error ? api.composeDown(p.path, options, opId) : api.composeProjectAction(p.name, "down", opId)
     );
 
   const serviceAction = (p: ComposeProjectInfo, row: ComposeServiceRow, action: ComposeServiceAction, replicas?: number) =>
     runOp(
       p.name,
-      action === "scale" ? `Scale ${p.name}/${row.name} to ${replicas}` : `${action} ${p.name}/${row.name}`,
+      action === "scale"
+        ? t("compose.page.op.serviceScale", { project: p.name, service: row.name, replicas: replicas ?? 0 })
+        : t("compose.page.op.serviceAction", { action, project: p.name, service: row.name }),
       (opId) => api.composeServiceAction(p.name, p.path || null, row.name, action, replicas, opId)
     );
 
@@ -334,14 +347,14 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
    * panel as a running op; the `compose-watch-ended` event closes it.
    */
   const startWatch = async (p: ComposeProjectInfo) => {
-    const id = beginWatchOp(p.name, `Watch ${p.name}`);
+    const id = beginWatchOp(p.name, t("compose.page.op.watch", { name: p.name }));
     try {
       await api.composeWatchStart(p.path, id);
-      toast.success("Watch started", p.name);
+      toast.success(t("compose.page.watch.started"), p.name);
       void load();
     } catch (e) {
       failComposeOp(id, String(e));
-      toast.error("Watch did not start", String(e));
+      toast.error(t("compose.page.watch.startError"), String(e));
     }
   };
 
@@ -349,7 +362,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
     try {
       await api.composeWatchStop(p.path);
     } catch (e) {
-      toast.error("Could not stop the watch", String(e));
+      toast.error(t("compose.page.watch.stopError"), String(e));
     }
   };
 
@@ -359,7 +372,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
       setAlerts((prev) => clearAlerts(prev, project));
       setAlertsProject(null);
     } catch (e) {
-      toast.error("Could not clear alerts", String(e));
+      toast.error(t("compose.page.alerts.clearError"), String(e));
     }
   };
 
@@ -367,23 +380,23 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
     try {
       if (p.pinned) {
         await api.composeUnpinProject(p.path);
-        toast.success("Removed from list", p.path);
+        toast.success(t("compose.page.pin.removed"), p.path);
       } else {
         await api.composePinProject(p.path);
-        toast.success("Saved to list", p.path);
+        toast.success(t("compose.page.pin.saved"), p.path);
       }
       void load();
     } catch (e) {
-      toast.error("Could not update the list", String(e));
+      toast.error(t("compose.page.pin.error"), String(e));
     }
   };
 
   const copyPath = async (p: ComposeProjectInfo) => {
     try {
       await navigator.clipboard.writeText(p.path);
-      toast.success("Path copied", p.path);
+      toast.success(t("compose.page.copy.success"), p.path);
     } catch (e) {
-      toast.error("Copy failed", String(e));
+      toast.error(t("compose.page.copy.error"), String(e));
     }
   };
 
@@ -391,7 +404,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
     try {
       await api.composeOpenFolder(p.path);
     } catch (e) {
-      toast.error("Could not open the folder", String(e));
+      toast.error(t("compose.page.folder.error"), String(e));
     }
   };
 
@@ -438,7 +451,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
   const buildProject = useStableCallback((p: ComposeProjectInfo) => setBuildFor(p));
   const pullUpdatesProject = useStableCallback((p: ComposeProjectInfo) => {
     const names = (updates[p.path] ?? []).filter((u) => u.status === "update").map((u) => u.service);
-    void pull(p, { services: names }, `Pull updates for ${p.name}`);
+    void pull(p, { services: names }, t("compose.page.op.pullUpdates", { name: p.name }));
   });
   const showAlertsProject = useStableCallback((p: ComposeProjectInfo) => setAlertsProject(p.name));
   const startWatchProject = useStableCallback((p: ComposeProjectInfo) => void startWatch(p));
@@ -460,9 +473,9 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
     <div className="mx-auto max-w-7xl space-y-5 p-8">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-2xl font-bold tracking-tight text-white">Docker Compose</h2>
+          <h2 className="text-2xl font-bold tracking-tight text-white">{t("compose.page.title")}</h2>
           <p className="mt-1 text-sm text-zinc-400">
-            Multi-container projects: lifecycle per project and per service, logs, config and env files
+            {t("compose.page.subtitle")}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -471,23 +484,23 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
             variant="ghost"
             className="rounded-none"
             onClick={() => void load(true)}
-            title="Reload the project list"
+            title={t("compose.page.reloadTitle")}
           >
             <RefreshCw className={cn("h-4 w-4", refreshing && "animate-spin")} />
           </Button>
           <Button size="sm" variant="outline" className="rounded-none" onClick={() => setAdding(true)}>
-            <FilePlus2 className="h-4 w-4" /> Add project
+            <FilePlus2 className="h-4 w-4" /> {t("compose.page.addProject")}
           </Button>
           <Button size="sm" variant="primary" className="rounded-none" onClick={() => setCreating(true)}>
-            <PackagePlus className="h-4 w-4" /> New project
+            <PackagePlus className="h-4 w-4" /> {t("compose.page.newProject")}
           </Button>
         </div>
       </div>
 
       {projects.length > 0 && (
         <div className="flex flex-wrap items-center gap-2">
-          <SearchBox value={query} onChange={setQuery} placeholder="Search projects, services, images, paths" />
-          <div className="flex border border-zinc-700" role="group" aria-label="Filter by status">
+          <SearchBox value={query} onChange={setQuery} placeholder={t("compose.page.searchPlaceholder")} />
+          <div className="flex border border-zinc-700" role="group" aria-label={t("compose.page.filterAria")}>
             {STATUS_FILTERS.map((f, i) => (
               <button
                 key={f.key}
@@ -501,7 +514,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
                   statusFilter === f.key ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
                 )}
               >
-                {f.label}
+                {t(f.labelKey)}
                 <span className="font-mono text-[10px] text-zinc-500">{counts[f.key]}</span>
               </button>
             ))}
@@ -510,11 +523,11 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
             value={sortKey}
             onChange={(e) => setSortKey(e.target.value as ComposeSortKey)}
             className={cn(inputClass, "w-auto rounded-none")}
-            aria-label="Sort projects"
+            aria-label={t("compose.page.sortAria")}
           >
-            <option value="status">Sort: status</option>
-            <option value="name">Sort: name</option>
-            <option value="services">Sort: services</option>
+            <option value="status">{t("compose.page.sort.status")}</option>
+            <option value="name">{t("compose.page.sort.name")}</option>
+            <option value="services">{t("compose.page.sort.services")}</option>
           </select>
         </div>
       )}
@@ -532,24 +545,23 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
       ) : projects.length === 0 ? (
         <div className="border border-dashed border-zinc-800 py-20 text-center">
           <FileCode2 className="mx-auto mb-3 h-10 w-10 text-zinc-600" />
-          <h3 className="text-lg font-semibold text-white">No compose projects yet</h3>
+          <h3 className="text-lg font-semibold text-white">{t("compose.page.empty.title")}</h3>
           <p className="mx-auto mt-1 max-w-md text-sm text-zinc-400">
-            Start from a template, describe running containers, import an export, or add a compose file or scan a folder
-            for them. Projects started elsewhere show up here on their own while their containers exist.
+            {t("compose.page.empty.desc")}
           </p>
           <div className="mt-4 flex items-center justify-center gap-2">
             <Button size="sm" variant="outline" className="rounded-none" onClick={() => setAdding(true)}>
-              <FilePlus2 className="h-4 w-4" /> Add project
+              <FilePlus2 className="h-4 w-4" /> {t("compose.page.addProject")}
             </Button>
             <Button size="sm" variant="primary" className="rounded-none" onClick={() => setCreating(true)}>
-              <PackagePlus className="h-4 w-4" /> New project
+              <PackagePlus className="h-4 w-4" /> {t("compose.page.newProject")}
             </Button>
           </div>
         </div>
       ) : visible.length === 0 ? (
         <div className="border border-dashed border-zinc-800 py-14 text-center text-sm text-zinc-400">
           <SearchX className="mx-auto mb-2 h-8 w-8 text-zinc-600" />
-          No project matches.
+          {t("compose.page.noMatch")}
           <button
             type="button"
             className="ml-1 text-indigo-300 hover:underline"
@@ -558,7 +570,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
               setStatusFilter("all");
             }}
           >
-            Clear filters
+            {t("compose.page.clearFilters")}
           </button>
         </div>
       ) : (
@@ -599,8 +611,12 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
             );
           })}
           <p className="flex items-center gap-1.5 pt-1 text-[11px] text-zinc-600">
-            <Layers className="h-3 w-3" /> {visible.length} of {projects.length} projects · updates on Docker events, full
-            refresh every {POLL_MS / 1000}s
+            <Layers className="h-3 w-3" />{" "}
+            {t("compose.page.footerCount", {
+              visible: visible.length,
+              total: projects.length,
+              seconds: POLL_MS / 1000,
+            })}
           </p>
         </div>
       )}
@@ -641,7 +657,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
             void load();
             if (upNow) {
               const name = folderName(path);
-              void runOp(name, `Up ${name}`, (opId) => api.composeUp(path, undefined, opId));
+              void runOp(name, t("compose.page.op.up", { name }), (opId) => api.composeUp(path, undefined, opId));
             }
           }}
         />
@@ -675,7 +691,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
           onSubmit={(options) => {
             const p = pullFor;
             setPullFor(null);
-            void pull(p, options, `Pull ${p.name}`);
+            void pull(p, options, t("compose.page.op.pull", { name: p.name }));
           }}
         />
       )}
@@ -686,7 +702,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
           onSubmit={(options: ComposeBuildOptions) => {
             const p = buildFor;
             setBuildFor(null);
-            void runOp(p.name, `Build ${p.name}`, (opId) => api.composeBuild(p.path, options, opId));
+            void runOp(p.name, t("compose.page.op.build", { name: p.name }), (opId) => api.composeBuild(p.path, options, opId));
           }}
         />
       )}

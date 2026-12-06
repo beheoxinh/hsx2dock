@@ -61,16 +61,10 @@ import { useProgressiveList } from "../hooks/useProgressiveList";
 import { useListSort } from "../hooks/useListSort";
 import { sortItems } from "../lib/listSort";
 import { SortControl } from "./ui/SortControl";
+import { useTranslation } from "../i18n";
 
 const GROUP_SORT_KEYS = ["custom", "name", "containers", "running"] as const;
-type GroupSortKey = (typeof GROUP_SORT_KEYS)[number];
 type GroupSection = "compose" | "user";
-const GROUP_SORT_OPTIONS: { key: GroupSortKey; label: string }[] = [
-  { key: "custom", label: "custom (drag)" },
-  { key: "name", label: "name" },
-  { key: "containers", label: "containers" },
-  { key: "running", label: "running" },
-];
 
 type DetailsTab = "logs" | "inspect" | "stats" | "terminal";
 type RouteLike = { domain: string; path?: string | null };
@@ -226,24 +220,30 @@ const GroupPowerButtons: React.FC<{
   restart?: boolean;
   onBulk: (action: "start" | "stop" | "restart") => void;
 }> = ({ name, op, busy, restart, onBulk }) => {
+  const { t } = useTranslation();
   const progress =
     op && op.total > 0 ? `${Math.min(op.completed, op.total)}/${op.total}` : null;
   const verbLabel: Record<string, string> = {
-    start: "Starting",
-    stop: "Stopping",
-    restart: "Restarting",
+    start: t("containers.groups.opStarting"),
+    stop: t("containers.groups.opStopping"),
+    restart: t("containers.groups.opRestarting"),
   };
   if (op) {
+    const actionLabel = verbLabel[op.op] ?? t("containers.groups.opWorking");
     return (
       <span
         role="status"
         aria-live="polite"
-        title={`${verbLabel[op.op] ?? "Working"} ${name}${progress ? ` — ${progress} done` : ""}`}
+        title={t("containers.groups.opProgressTitle", {
+          action: actionLabel,
+          name,
+          progress: progress ? t("containers.groups.opProgressSuffix", { progress }) : "",
+        })}
         className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/10 px-2.5 text-[11px] font-medium text-blue-300"
       >
         <Loader2 className="w-3.5 h-3.5 animate-spin" />
         <span className="whitespace-nowrap">
-          {verbLabel[op.op] ?? "Working"}
+          {actionLabel}
           {progress ? ` ${progress}` : "…"}
         </span>
       </span>
@@ -254,8 +254,8 @@ const GroupPowerButtons: React.FC<{
       <Button
         variant="ghost"
         size="icon"
-        title="Start group"
-        aria-label={`Start group ${name}`}
+        title={t("containers.groups.startGroupTitle")}
+        aria-label={t("containers.groups.startGroupAria", { name })}
         disabled={busy}
         onClick={() => onBulk("start")}
         className="text-emerald-400 hover:text-emerald-300 hover:bg-emerald-500/10"
@@ -265,8 +265,8 @@ const GroupPowerButtons: React.FC<{
       <Button
         variant="ghost"
         size="icon"
-        title="Stop group"
-        aria-label={`Stop group ${name}`}
+        title={t("containers.groups.stopGroupTitle")}
+        aria-label={t("containers.groups.stopGroupAria", { name })}
         disabled={busy}
         onClick={() => onBulk("stop")}
         className="text-rose-400 hover:text-rose-300 hover:bg-rose-500/10"
@@ -279,8 +279,8 @@ const GroupPowerButtons: React.FC<{
         <Button
           variant="ghost"
           size="icon"
-          title="Restart project"
-          aria-label={`Restart project ${name}`}
+          title={t("containers.groups.restartProjectTitle")}
+          aria-label={t("containers.groups.restartProjectAria", { name })}
           disabled={busy}
           onClick={() => onBulk("restart")}
           className="text-blue-400 hover:text-blue-300 hover:bg-blue-500/10"
@@ -317,8 +317,9 @@ const GroupName: React.FC<{
   onChange: (name: string) => void;
   onCommit: () => void;
   onCancel: () => void;
-}> = ({ name, countLabel, editing, onChange, onCommit, onCancel }) =>
-  editing !== null ? (
+}> = ({ name, countLabel, editing, onChange, onCommit, onCancel }) => {
+  const { t } = useTranslation();
+  return editing !== null ? (
     <input
       autoFocus
       value={editing}
@@ -328,7 +329,7 @@ const GroupName: React.FC<{
         if (e.key === "Escape") onCancel();
       }}
       onBlur={onCommit}
-      aria-label="Group name"
+      aria-label={t("containers.groups.groupNameAria")}
       className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-800/80 px-1.5 py-0.5 text-sm text-white focus:border-indigo-500 focus:outline-none"
     />
   ) : (
@@ -337,6 +338,7 @@ const GroupName: React.FC<{
       <span className="shrink-0 text-[11px] text-zinc-500">{countLabel}</span>
     </>
   );
+};
 
 /**
  * Which group cards the user left expanded. Purely presentational, so it lives
@@ -416,6 +418,16 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
 }) => {
   const toast = useToast();
   const modal = useModal();
+  const { t, lang } = useTranslation();
+  const groupSortOptions = useMemo(
+    () => [
+      { key: "custom" as const, label: t("containers.groups.sort.custom") },
+      { key: "name" as const, label: t("containers.groups.sort.name") },
+      { key: "containers" as const, label: t("containers.groups.sort.containers") },
+      { key: "running" as const, label: t("containers.groups.sort.running") },
+    ],
+    [lang]
+  );
   // Restored from the last session: a group the user opened stays open.
   const [expanded, setExpanded] = useState<Record<string, boolean>>(loadExpandedGroups);
   const [isolatedOnTop, setIsolatedOnTop] = useState(loadIsolatedOnTop);
@@ -540,7 +552,7 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
         )
       );
     } catch (e) {
-      toast.error("Could not update auto-start", String(e));
+      toast.error(t("containers.groups.autoStartUpdateFailed"), String(e));
     }
   };
 
@@ -557,7 +569,7 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
         : persistedComposeGroup(project, g.container_ids, nextAutoStart);
       await saveAll(upsertGroupInPlace(latest, nextGroup));
     } catch (e) {
-      toast.error("Could not update auto-start", String(e));
+      toast.error(t("containers.groups.autoStartUpdateFailed"), String(e));
     }
   };
 
@@ -581,7 +593,7 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
           };
       await saveAll(upsertGroupInPlace(latest, nextGroup));
     } catch (e) {
-      toast.error("Could not update auto-start", String(e));
+      toast.error(t("containers.groups.autoStartUpdateFailed"), String(e));
     }
   };
 
@@ -603,7 +615,12 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
         else await api.stopContainerGroup(g.id);
       } catch (e) {
         releaseGroup(g.id);
-        toast.error(`Could not ${action} group`, String(e));
+        toast.error(
+          t("containers.groups.bulkActionFailed", {
+            action: t(`containers.ops.verb.${action}`),
+          }),
+          String(e)
+        );
       }
     }
   );
@@ -625,7 +642,7 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
       settleGroup(g.id);
     } catch (e) {
       clearGroup(g.id);
-      toast.error("Could not restart project", String(e));
+      toast.error(t("containers.groups.composeRestartFailed"), String(e));
     } finally {
       releaseGroup(g.id);
       onChanged?.();
@@ -636,15 +653,18 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
     const project = g.id.slice("compose:".length);
     const members = membersOf(g);
     const confirmed = await modal.showConfirm(
-      `This will stop and remove all ${members.length} containers belonging to this project (compose down).`,
-      `Delete Compose Project "${project}"?`,
+      t("containers.groups.deleteComposeBody", { count: members.length }),
+      t("containers.groups.deleteComposeTitle", { name: project }),
       "danger"
     );
     if (!confirmed) return;
     // The confirm dialog is open for a while: read the saved groups as they are
     // now, not as they were when the button was clicked.
     if (!requestGroup(g.id, "remove")) {
-      toast.error("Project busy", "It is already being started, stopped or removed.");
+      toast.error(
+        t("containers.groups.projectBusyTitle"),
+        t("containers.groups.projectBusyDesc")
+      );
       return;
     }
     markQueued(
@@ -654,7 +674,10 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
     );
     try {
       const out = await api.composeProjectAction(project, "down");
-      toast.success("Project deleted", out.trim() ? `${project}: ${out.trim()}` : project);
+      toast.success(
+        t("containers.groups.projectDeleted"),
+        out.trim() ? `${project}: ${out.trim()}` : project
+      );
       // Clean up saved order entry if any
       await saveAll(getContainerStore().groups.filter((x) => x.id !== g.id));
       forgetGroupExpanded(g.id);
@@ -665,10 +688,10 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
         await Promise.allSettled(members.map((c) => api.removeContainer(c.id, true)));
         await saveAll(getContainerStore().groups.filter((x) => x.id !== g.id));
         forgetGroupExpanded(g.id);
-        toast.success("Project deleted", project);
+        toast.success(t("containers.groups.projectDeleted"), project);
         onChanged?.();
       } catch (err) {
-        toast.error("Could not delete compose project", String(err));
+        toast.error(t("containers.groups.deleteComposeFailed"), String(err));
       }
     } finally {
       settleGroup(g.id);
@@ -680,32 +703,40 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
     const members = membersOf(g);
     const choice = await modal.showChoice(
       members.length === 0
-        ? `This group is empty. Removing it will not affect any containers.`
-        : `This group currently contains ${members.length} container${members.length === 1 ? "" : "s"}. Choose how you would like to proceed:`,
+        ? t("containers.groups.deleteEmptyMsg")
+        : members.length === 1
+          ? t("containers.groups.deleteNonEmptyMsgOne")
+          : t("containers.groups.deleteNonEmptyMsgMany", { count: members.length }),
       members.length === 0
         ? [
-            { value: "keep", label: "Delete Group", variant: "danger" },
+            { value: "keep", label: t("containers.groups.deleteGroupBtn"), variant: "danger" },
           ]
         : [
             {
               value: "keep",
-              label: "Delete Group Only",
-              hint: `Keep ${members.length} container${members.length === 1 ? "" : "s"} and move them to Isolated`,
+              label: t("containers.groups.deleteGroupOnlyBtn"),
+              hint:
+                members.length === 1
+                  ? t("containers.groups.deleteGroupOnlyHintOne")
+                  : t("containers.groups.deleteGroupOnlyHintMany", { count: members.length }),
               variant: "secondary",
             },
             {
               value: "delete",
-              label: "Delete Group and Containers",
-              hint: "Permanently stop and delete all member containers from the Docker engine",
+              label: t("containers.groups.deleteGroupAndContainersBtn"),
+              hint: t("containers.groups.deleteGroupAndContainersHint"),
               variant: "danger",
             },
           ],
-      `Delete "${g.name}"`,
+      t("containers.groups.deleteGroupModalTitle", { name: g.name }),
       "danger"
     );
     if (!choice) return;
     if (isGroupBusy(g.id)) {
-      toast.error("Group busy", `"${g.name}" is being started or stopped. Try again when it finishes.`);
+      toast.error(
+        t("containers.groups.groupBusyTitle"),
+        t("containers.groups.groupBusyDesc", { name: g.name })
+      );
       return;
     }
     try {
@@ -725,13 +756,13 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
         const failed = results.filter((r) => r.status === "rejected").length;
         if (failed > 0) {
           toast.error(
-            "Some containers survived",
-            `${failed} of ${members.length} could not be deleted.`
+            t("containers.groups.someSurvivedTitle"),
+            t("containers.groups.someSurvivedDesc", { failed, total: members.length })
           );
         } else {
           toast.success(
-            "Containers deleted",
-            `${members.length} removed from the engine.`
+            t("containers.groups.containersDeletedTitle"),
+            t("containers.groups.containersDeletedDesc", { count: members.length })
           );
         }
         onChanged?.();
@@ -741,16 +772,16 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
       // The group is gone, so its remembered expansion must go too — a future
       // group that happens to reuse the id would otherwise open by surprise.
       forgetGroupExpanded(g.id);
-      toast.success("Group deleted", g.name);
+      toast.success(t("containers.groups.groupDeletedTitle"), g.name);
     } catch (e) {
-      toast.error("Could not delete group", String(e));
+      toast.error(t("containers.groups.deleteGroupFailed"), String(e));
     }
   };
 
   /** Creates an empty group immediately — members are added by dragging. */
   const createGroup = async () => {
     const latest = getContainerStore().groups;
-    const base = "New group";
+    const base = t("containers.groups.newGroupDefaultName");
     let name = base;
     let n = 2;
     const taken = new Set(
@@ -770,7 +801,7 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
       await saveAll([...latest, next]);
       setEditing({ id: next.id, name });
     } catch (e) {
-      toast.error("Could not create group", String(e));
+      toast.error(t("containers.groups.createGroupFailed"), String(e));
     } finally {
       setSaving(false);
     }
@@ -789,7 +820,7 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
         latest.map((x) => (x.id === current.id ? { ...x, name } : x))
       );
     } catch (e) {
-      toast.error("Could not rename group", String(e));
+      toast.error(t("containers.groups.renameGroupFailed"), String(e));
     }
   };
 
@@ -968,7 +999,7 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
     try {
       await saveAll(applySectionOrder(latest, ordered));
     } catch (err) {
-      toast.error("Could not save group order", String(err));
+      toast.error(t("containers.groups.saveOrderFailed"), String(err));
     }
   });
 
@@ -1048,7 +1079,7 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
   const gripCompose = useStableCallback((id: string, e: React.PointerEvent) => startGroupDrag(id, "compose", e));
   const gripUser = useStableCallback((id: string, e: React.PointerEvent) => startGroupDrag(id, "user", e));
   const gripBlocked = groupNeedle
-    ? "Clear the group search to reorder groups"
+    ? t("containers.groups.gripBlocked")
     : null;
 
   /** Drop line position inside `section`: the id it sits before, or "end". */
@@ -1091,8 +1122,11 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
         const ownId = composeId(target.compose_project);
         if (groupId !== ownId) {
           toast.error(
-            "Managed by compose",
-            `${target.name.replace(/^\//, "")} belongs to project "${target.compose_project}" and cannot leave it.`
+            t("containers.groups.managedByComposeTitle"),
+            t("containers.groups.managedByComposeDesc", {
+              name: target.name.replace(/^\//, ""),
+              project: target.compose_project,
+            })
           );
           return;
         }
@@ -1118,7 +1152,7 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
             )
           );
         } catch (err) {
-          toast.error("Could not reorder project", String(err));
+          toast.error(t("containers.groups.reorderProjectFailed"), String(err));
         }
         return;
       }
@@ -1126,8 +1160,8 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
       // A compose project group is not a destination for loose containers.
       if (groupId && groupId.startsWith("compose:")) {
         toast.error(
-          "Project group is read-only",
-          "Compose containers are managed by their project."
+          t("containers.groups.projectReadOnlyTitle"),
+          t("containers.groups.projectReadOnlyDesc")
         );
         return;
       }
@@ -1153,7 +1187,7 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
                 reorderMember(latest, map, target.id, groupId, nextIds)
               );
             } catch (err) {
-              toast.error("Could not reorder group", String(err));
+              toast.error(t("containers.groups.reorderGroupFailed"), String(err));
             }
           }
         }
@@ -1167,11 +1201,11 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
         if (groupId) setGroupExpanded(groupId, true);
         const label = target.name.replace(/^\//, "");
         const dest = groupId
-          ? latest.find((g) => g.id === groupId)?.name ?? "group"
-          : "Isolated";
-        toast.success("Container moved", `${label} → ${dest}`);
+          ? latest.find((g) => g.id === groupId)?.name ?? t("containers.groups.fallbackGroupDest")
+          : t("containers.groups.isolatedName");
+        toast.success(t("containers.groups.containerMovedTitle"), `${label} → ${dest}`);
       } catch (err) {
-        toast.error("Could not move container", String(err));
+        toast.error(t("containers.groups.moveContainerFailed"), String(err));
       }
     }
   );
@@ -1223,10 +1257,10 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
         <div className="flex min-w-0 items-center gap-2 text-zinc-400">
           <FolderTree className="w-4 h-4 shrink-0" />
           <span className="shrink-0 text-xs font-semibold uppercase tracking-wider">
-            Groups
+            {t("containers.groups.title")}
           </span>
           <span className="truncate text-[11px] text-zinc-600">
-            drag a card into a group to move it · drag a group's grip to reorder groups
+            {t("containers.groups.dragHint")}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -1239,33 +1273,38 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
             onKeyDown={(e) => {
               if (e.key === "Escape") setGroupQuery("");
             }}
-            placeholder="Search groups..."
-            aria-label="Search groups by name"
+            placeholder={t("containers.groups.searchPlaceholder")}
+            aria-label={t("containers.groups.searchAria")}
             className="h-9 w-full rounded-none border border-zinc-800 bg-zinc-900/90 pl-8 pr-7 text-xs text-white placeholder-zinc-500 focus:border-blue-500 focus:outline-none"
           />
           {groupQuery && (
             <button
               type="button"
               onClick={() => setGroupQuery("")}
-              title="Clear group search"
-              aria-label="Clear group search"
+              title={t("containers.groups.clearSearch")}
+              aria-label={t("containers.groups.clearSearch")}
               className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 text-zinc-500 hover:text-zinc-200"
             >
               <X className="h-3.5 w-3.5" />
             </button>
           )}
         </div>
-        <SortControl value={groupSort} options={GROUP_SORT_OPTIONS} onChange={setGroupSort} label="Sort groups" />
+        <SortControl
+          value={groupSort}
+          options={groupSortOptions}
+          onChange={setGroupSort}
+          label={t("containers.groups.sortLabel")}
+        />
         <Button
           variant="outline"
           size="sm"
           className="shrink-0 gap-1.5 border-emerald-500/60 bg-emerald-500/10 text-xs text-emerald-300 hover:border-emerald-400 hover:bg-emerald-500/20 hover:text-emerald-200"
           onClick={createGroup}
           disabled={saving}
-          title="Create an empty group"
+          title={t("containers.groups.newGroupTitle")}
         >
           <Plus className="w-3.5 h-3.5" />
-          New group
+          {t("containers.groups.newGroupButton")}
         </Button>
         </div>
       </div>
@@ -1278,7 +1317,7 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
 
         {groupNeedle && shownComposeGroups.length === 0 && shownUserGroups.length === 0 && (
           <p className="border border-dashed border-zinc-800 px-3 py-2 text-xs text-zinc-500">
-            No group matches "{groupQuery.trim()}".
+            {t("containers.groups.noGroupMatch", { query: groupQuery.trim() })}
           </p>
         )}
 
@@ -1483,6 +1522,7 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
   gripBlocked,
   dragging = false,
 }) {
+  const { t } = useTranslation();
   const onToggle = () => onToggleId(g.id);
   const onRenameStart = () => onRenameStartG(g);
   const onRenameChange = (name: string) => onRenameChangeG(g, name);
@@ -1550,10 +1590,10 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
       }`}
       title={
         compose
-          ? `Compose project — managed by docker compose`
+          ? t("containers.groups.composeCardTitle")
           : g.auto_start
-            ? "Auto-starts with the engine"
-            : "Manual start only"
+            ? t("containers.groups.autoStartOnCardTitle")
+            : t("containers.groups.autoStartOffCardTitle")
       }
     >
       <div className="flex items-center gap-2 px-4 pt-3 pb-2">
@@ -1563,8 +1603,8 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
             data-no-drag
             onPointerDown={gripBlocked ? undefined : (e) => onGripDown(g.id, e)}
             disabled={!!gripBlocked}
-            title={gripBlocked ?? "Drag to reorder groups"}
-            aria-label={`Reorder group ${g.name}`}
+            title={gripBlocked ?? t("containers.groups.dragToReorder")}
+            aria-label={t("containers.groups.reorderAria", { name: g.name })}
             style={{ touchAction: "none" }}
             className="-ml-2 shrink-0 p-0.5 text-zinc-600 hover:text-zinc-300 enabled:cursor-grab disabled:opacity-40"
           >
@@ -1576,7 +1616,11 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
             type="button"
             onClick={onToggle}
             aria-expanded={isOpen}
-            aria-label={isOpen ? `Collapse ${g.name}` : `Expand ${g.name}`}
+            aria-label={
+              isOpen
+                ? t("containers.groups.collapseAria", { name: g.name })
+                : t("containers.groups.expandAria", { name: g.name })
+            }
             className="flex min-w-0 flex-1 items-center gap-2 rounded-lg text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-500"
           >
             <ChevronDown
@@ -1587,7 +1631,10 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
             <FolderOpen className="w-4 h-4 shrink-0 text-indigo-400" />
             <GroupName
               name={g.name}
-              countLabel={`${running}/${members.length} running`}
+              countLabel={t("containers.groups.runningCount", {
+                running,
+                total: members.length,
+              })}
               editing={editing}
               onChange={onRenameChange}
               onCommit={onRenameCommit}
@@ -1604,7 +1651,14 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
             )}
             <GroupName
               name={g.name}
-              countLabel={hasMembers ? `${running}/${members.length} running` : "empty"}
+              countLabel={
+                hasMembers
+                  ? t("containers.groups.runningCount", {
+                      running,
+                      total: members.length,
+                    })
+                  : t("containers.groups.emptyCount")
+              }
               editing={editing}
               onChange={onRenameChange}
               onCommit={onRenameCommit}
@@ -1618,7 +1672,7 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
         {compose && (
           <span className="inline-flex shrink-0 items-center gap-1 rounded-none border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-sky-300">
             <Boxes className="w-3 h-3" />
-            compose
+            {t("containers.groups.composeBadge")}
           </span>
         )}
 
@@ -1632,11 +1686,11 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
           <Switch
             checked={g.auto_start}
             onChange={onAutoStart}
-            label="Auto-start"
+            label={t("containers.groups.autoStartLabel")}
             title={
               g.auto_start
-                ? "Auto-start on — starts with the engine"
-                : "Auto-start off — manual start only"
+                ? t("containers.groups.autoStartOnTitle")
+                : t("containers.groups.autoStartOffTitle")
             }
             className="mr-1.5"
           />
@@ -1653,8 +1707,8 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
             <Button
               variant="ghost"
               size="icon"
-              title="Group logs"
-              aria-label={`View group logs for ${g.name}`}
+              title={t("containers.groups.groupLogsTitle")}
+              aria-label={t("containers.groups.viewGroupLogsAria", { name: g.name })}
               onClick={onOpenLogs}
               className="text-zinc-400 hover:text-indigo-300 hover:bg-indigo-500/10"
             >
@@ -1665,8 +1719,8 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
             <Button
               variant="ghost"
               size="icon"
-              title="Rename group"
-              aria-label={`Rename group ${g.name}`}
+              title={t("containers.groups.renameGroupTitle")}
+              aria-label={t("containers.groups.renameGroupAria", { name: g.name })}
               onClick={onRenameStart}
               className="text-zinc-400 hover:text-white"
             >
@@ -1676,8 +1730,16 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
           <Button
             variant="ghost"
             size="icon"
-            title={compose ? "Delete compose project" : "Delete group"}
-            aria-label={compose ? `Delete compose project ${g.name}` : `Delete group ${g.name}`}
+            title={
+              compose
+                ? t("containers.groups.deleteComposeProjectTitle")
+                : t("containers.groups.deleteGroupTitle")
+            }
+            aria-label={
+              compose
+                ? t("containers.groups.deleteComposeProjectAria", { name: g.name })
+                : t("containers.groups.deleteGroupAria", { name: g.name })
+            }
             disabled={busy}
             onClick={onDelete}
             className="text-zinc-400 hover:text-rose-400"
@@ -1741,17 +1803,19 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
                   .slice(0, 3)
                   .map((c) => c.name.replace(/^\//, ""))
                   .join(", ")}
-                {members.length > 3 ? ` +${members.length - 3} more` : ""}
+                {members.length > 3
+                  ? ` ${t("containers.groups.moreMembers", { count: members.length - 3 })}`
+                  : ""}
               </span>
               <span className="shrink-0 text-[11px] text-zinc-600">
-                {isOver ? "Release to move here" : "Expand"}
+                {isOver ? t("containers.groups.releaseToMove") : t("containers.groups.expand")}
               </span>
             </button>
           )
         ) : (
           <DropZone isOver={isOver}>
             <p className="text-xs text-zinc-500">
-              Drop container cards here to add them
+              {t("containers.groups.dropHereHint")}
             </p>
           </DropZone>
         )}
@@ -1795,11 +1859,13 @@ const IsolatedCard: React.FC<IsolatedCardProps> = ({
   onBulk,
   children,
 }) => {
+  const { t } = useTranslation();
   const drop = useDropTarget(null);
   const groupOp = useGroupOp(ISOLATED_GROUP_ID);
   const hasMembers = isolated.length > 0;
   const running = isolated.filter((c) => c.state === "running").length;
   const acceptsDrop = drop.isOver && drop.payload?.composeOwned !== true;
+  const isolatedLabel = t("containers.groups.isolatedName");
 
   return (
     <div
@@ -1810,14 +1876,18 @@ const IsolatedCard: React.FC<IsolatedCardProps> = ({
           ? "border-emerald-500/70 bg-emerald-500/5 ring-1 ring-emerald-500/40"
           : "border-zinc-800/80"
       }`}
-      title="Containers that are not in any group"
+      title={t("containers.groups.isolatedTitle")}
     >
       <div className="flex items-center gap-2 px-4 pt-3 pb-2">
         <button
           type="button"
           onClick={onToggle}
           aria-expanded={isOpen}
-          aria-label={isOpen ? "Collapse Isolated" : "Expand Isolated"}
+          aria-label={
+            isOpen
+              ? t("containers.groups.collapseIsolatedAria")
+              : t("containers.groups.expandIsolatedAria")
+          }
           className="flex min-w-0 flex-1 items-center gap-2 rounded-lg text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-500"
         >
           <ChevronDown
@@ -1827,12 +1897,15 @@ const IsolatedCard: React.FC<IsolatedCardProps> = ({
           />
           <FolderTree className="w-4 h-4 shrink-0 text-zinc-400" />
           <span className="truncate text-sm font-semibold text-zinc-300">
-            Isolated
+            {isolatedLabel}
           </span>
           <span className="shrink-0 text-[11px] text-zinc-500">
             {hasMembers
-              ? `${running}/${isolated.length} running`
-              : "every container is grouped"}
+              ? t("containers.groups.runningCount", {
+                  running,
+                  total: isolated.length,
+                })
+              : t("containers.groups.isolatedEmptyCount")}
           </span>
         </button>
 
@@ -1841,8 +1914,16 @@ const IsolatedCard: React.FC<IsolatedCardProps> = ({
             variant="ghost"
             size="icon"
             onClick={onMove}
-            title={onTop ? "Shown above the groups — click to move it below" : "Shown below the groups — click to move it to the top"}
-            aria-label={onTop ? "Move Isolated below the groups" : "Move Isolated above the groups"}
+            title={
+              onTop
+                ? t("containers.groups.moveIsolatedBelowTitle")
+                : t("containers.groups.moveIsolatedAboveTitle")
+            }
+            aria-label={
+              onTop
+                ? t("containers.groups.moveIsolatedBelowAria")
+                : t("containers.groups.moveIsolatedAboveAria")
+            }
             className="mr-1 text-zinc-400 hover:text-white"
           >
             {onTop ? <ArrowDownToLine className="w-3.5 h-3.5" /> : <ArrowUpToLine className="w-3.5 h-3.5" />}
@@ -1850,17 +1931,17 @@ const IsolatedCard: React.FC<IsolatedCardProps> = ({
           <Switch
             checked={autoStart}
             onChange={onAutoStart}
-            label="Auto-start"
+            label={t("containers.groups.autoStartLabel")}
             title={
               autoStart
-                ? "Auto-start on — starts with the engine"
-                : "Auto-start off — manual start only"
+                ? t("containers.groups.autoStartOnTitle")
+                : t("containers.groups.autoStartOffTitle")
             }
             className="mr-1.5"
           />
           {hasMembers && (
             <GroupPowerButtons
-              name="Isolated"
+              name={isolatedLabel}
               op={groupOp}
               busy={!!groupOp}
               onBulk={(action) => action !== "restart" && onBulk(action)}
@@ -1874,7 +1955,7 @@ const IsolatedCard: React.FC<IsolatedCardProps> = ({
           <div className="space-y-3">
             {children ?? (
               <p className="px-1 text-xs text-zinc-500">
-                No ungrouped containers to show
+                {t("containers.groups.noUngrouped")}
               </p>
             )}
           </div>
@@ -1882,11 +1963,11 @@ const IsolatedCard: React.FC<IsolatedCardProps> = ({
           <DropZone isOver={acceptsDrop}>
             <p className="text-xs text-zinc-500">
               {hasMembers
-                ? "Expand to see the containers that are not in any group"
-                : "Containers created outside a group appear here"}
+                ? t("containers.groups.isolatedCollapsedHint")
+                : t("containers.groups.isolatedEmptyHint")}
             </p>
             <p className="text-[11px] text-zinc-600">
-              Drop a card here to take it out of its group
+              {t("containers.groups.isolatedDropHint")}
             </p>
           </DropZone>
         )}

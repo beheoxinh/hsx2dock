@@ -3,7 +3,22 @@ import { Power, Loader2, AlertTriangle, PackageOpen } from "lucide-react";
 import { Button } from "./Button";
 import { useToast } from "./Toast";
 import { api } from "../../lib/api";
+import { useTranslation, type TranslationKey } from "../../i18n";
 import type { DaemonState } from "../../types";
+
+const RESOURCE_KEYS: Record<string, TranslationKey> = {
+  resources: "common.gate.resource.default",
+  containers: "common.gate.resource.containers",
+  images: "common.gate.resource.images",
+  volumes: "common.gate.resource.volumes",
+  networks: "common.gate.resource.networks",
+  compose: "common.gate.resource.compose",
+  "compose projects": "common.gate.resource.compose",
+  kubernetes: "common.gate.resource.kubernetes",
+  clusters: "common.gate.resource.kubernetes",
+  builder: "common.gate.resource.builder",
+  gateway: "common.gate.resource.gateway",
+};
 
 /**
  * Gate for every page that talks to Docker. Renders its children only while
@@ -18,6 +33,7 @@ export const EngineGate: React.FC<{
   children: React.ReactNode;
 }> = ({ state, resource = "resources", children }) => {
   const toast = useToast();
+  const { t } = useTranslation();
   const [toggling, setToggling] = useState(false);
 
   if (state === "Running") return <>{children}</>;
@@ -33,7 +49,7 @@ export const EngineGate: React.FC<{
       setToggling(true);
       await api.toggleEngine();
     } catch (e) {
-      toast.error("Could not start the engine", String(e));
+      toast.error(t("common.gate.startError"), String(e));
     } finally {
       setToggling(false);
     }
@@ -41,21 +57,24 @@ export const EngineGate: React.FC<{
 
   const title = transient
     ? state === "Installing"
-      ? "Installing the Docker engine…"
+      ? t("common.gate.title.installing")
       : state === "Stopping"
-        ? "Stopping the Docker engine…"
-        : "Starting the Docker engine…"
+        ? t("common.gate.title.stopping")
+        : t("common.gate.title.starting")
     : notInstalled
-      ? "Docker engine is not installed"
+      ? t("common.gate.title.notInstalled")
       : error
-        ? "Docker engine failed"
-        : "Docker engine is stopped";
+        ? t("common.gate.title.error")
+        : t("common.gate.title.stopped");
+
+  const resourceKey = RESOURCE_KEYS[resource.toLowerCase()];
+  const localizedResource = resourceKey ? t(resourceKey) : resource;
 
   const body = transient
-    ? "This page opens automatically once the engine is ready."
+    ? t("common.gate.body.transient")
     : notInstalled
-      ? "The bundled rootless engine has not been installed yet — finish the setup on the Dashboard, then come back."
-      : `The ${resource} on this page live in the app's bundled rootless engine. Start it to continue.`;
+      ? t("common.gate.body.notInstalled")
+      : t("common.gate.body.stopped", { resource: localizedResource });
 
   return (
     <div className="h-full flex items-center justify-center p-8">
@@ -99,7 +118,7 @@ export const EngineGate: React.FC<{
             ) : (
               <Power className="w-4 h-4" />
             )}
-            Start Docker engine
+            {t("common.gate.startButton")}
           </Button>
         )}
       </div>

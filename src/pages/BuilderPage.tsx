@@ -26,6 +26,7 @@ import {
 import { useStableCallback } from "../hooks/useStableCallback";
 import { isActiveStatus } from "../lib/builderSteps";
 import { cn } from "../lib/utils";
+import { useTranslation } from "../i18n";
 import type { BuildProject, BuildRun, DaemonState } from "../types";
 
 interface BuilderPageProps {
@@ -41,12 +42,6 @@ type DialogState = { mode: "new" } | { mode: "edit"; project: BuildProject } | n
 
 type BuilderSection = "projects" | "builders" | "cache";
 
-const SECTIONS: { key: BuilderSection; label: string; icon: React.ReactNode }[] = [
-  { key: "projects", label: "Projects", icon: <Hammer className="h-3.5 w-3.5" /> },
-  { key: "builders", label: "Builders", icon: <Container className="h-3.5 w-3.5" /> },
-  { key: "cache", label: "Cache", icon: <Database className="h-3.5 w-3.5" /> },
-];
-
 /** The section survives a remount (leaving the page and coming back), like the Settings tab. */
 let lastBuilderSection: BuilderSection = "projects";
 
@@ -59,6 +54,7 @@ let lastBuilderSection: BuilderSection = "projects";
 export const BuilderPage: React.FC<BuilderPageProps> = ({ daemonState = "Running", onOpenSettings }) => {
   const toast = useToast();
   const modal = useModal();
+  const { t } = useTranslation();
   const engineUp = daemonState === "Running";
   const projects = useBuilderSelector((s) => s.projects);
   const projectsLoaded = useBuilderSelector((s) => s.projectsLoaded);
@@ -118,24 +114,24 @@ export const BuilderPage: React.FC<BuilderPageProps> = ({ daemonState = "Running
           setSelectedId(p.id);
         }
       } catch (e) {
-        toast.error("Build did not start", String(e));
+        toast.error(t("builder.page.toast.startFailed"), String(e));
       }
     },
-    [toast]
+    [toast, t]
   );
 
   const cancelRun = useCallback(
     (runId: string) => {
-      api.builderCancel(runId).catch((e) => toast.error("Could not cancel the build", String(e)));
+      api.builderCancel(runId).catch((e) => toast.error(t("builder.page.toast.cancelFailed"), String(e)));
     },
-    [toast]
+    [toast, t]
   );
 
   const deleteProject = useCallback(
     async (p: BuildProject) => {
       const ok = await modal.showConfirm(
-        `Delete build project "${p.name}" and its build history? This cannot be undone.`,
-        "Delete build project",
+        t("builder.page.confirm.deleteBody", { name: p.name }),
+        t("builder.page.confirm.deleteTitle"),
         "warning"
       );
       if (!ok) return;
@@ -143,13 +139,13 @@ export const BuilderPage: React.FC<BuilderPageProps> = ({ daemonState = "Running
         await api.builderDeleteProject(p.id);
         forgetRuns(Object.values(runs).filter((r) => r.project_id === p.id).map((r) => r.id));
         if (selectedId === p.id) setSelectedId(null);
-        toast.success("Project deleted", p.name);
+        toast.success(t("builder.page.toast.deleted"), p.name);
         await refreshProjects();
       } catch (e) {
-        toast.error("Could not delete the project", String(e));
+        toast.error(t("builder.page.toast.deleteFailed"), String(e));
       }
     },
-    [modal, runs, selectedId, toast]
+    [modal, runs, selectedId, toast, t]
   );
 
   // Card handlers keep one identity so memoised rows skip re-rendering.
@@ -161,33 +157,38 @@ export const BuilderPage: React.FC<BuilderPageProps> = ({ daemonState = "Running
 
   if (!engineUp) {
     return (
-      <EngineGate state={daemonState} resource="image builds">
+      <EngineGate state={daemonState} resource={t("builder.page.gateResource")}>
         {null}
       </EngineGate>
     );
   }
 
   const parallel = status?.max_parallel ?? 1;
+  const sections: { key: BuilderSection; label: string; icon: React.ReactNode }[] = [
+    { key: "projects", label: t("builder.page.section.projects"), icon: <Hammer className="h-3.5 w-3.5" /> },
+    { key: "builders", label: t("builder.page.section.builders"), icon: <Container className="h-3.5 w-3.5" /> },
+    { key: "cache", label: t("builder.page.section.cache"), icon: <Database className="h-3.5 w-3.5" /> },
+  ];
 
   return (
     <div className="mx-auto max-w-7xl space-y-5 p-8">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-2xl font-bold tracking-tight text-white">Builder</h2>
+          <h2 className="text-2xl font-bold tracking-tight text-white">{t("builder.page.title")}</h2>
           <p className="mt-1 text-sm text-zinc-400">
-            Build images from project folders with BuildKit. Each project keeps its tags, arguments and build history.
+            {t("builder.page.subtitle")}
           </p>
         </div>
         {section === "projects" && (
           <Button size="sm" variant="primary" className="rounded-none" onClick={() => setDialog({ mode: "new" })}>
-            <PackagePlus className="h-4 w-4" /> New project
+            <PackagePlus className="h-4 w-4" /> {t("builder.page.newProject")}
           </Button>
         )}
       </div>
 
       {/* Sections */}
-      <div role="tablist" aria-label="Builder sections" className="flex gap-0 overflow-x-auto border-b border-zinc-800">
-        {SECTIONS.map((s) => (
+      <div role="tablist" aria-label={t("builder.page.sectionsAria")} className="flex gap-0 overflow-x-auto border-b border-zinc-800">
+        {sections.map((s) => (
           <button
             key={s.key}
             type="button"
@@ -210,30 +211,30 @@ export const BuilderPage: React.FC<BuilderPageProps> = ({ daemonState = "Running
           {/* Engine status and concurrency */}
           <div className="flex flex-wrap items-center gap-3 border border-zinc-800 bg-zinc-900/50 px-3 py-2 text-xs">
             {status === null ? (
-              <span className="text-zinc-500">Checking buildx…</span>
+              <span className="text-zinc-500">{t("builder.page.checkingBuildx")}</span>
             ) : status.buildx_installed ? (
               <span className="inline-flex items-center gap-1.5 border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-emerald-300">
                 <Hammer className="h-3.5 w-3.5" /> BuildKit {status.buildx_version ? `· buildx ${status.buildx_version}` : "· buildx"}
               </span>
             ) : (
               <span className="inline-flex items-center gap-2 border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-amber-200">
-                <FileCog className="h-3.5 w-3.5" /> BuildKit not installed — using classic builder
+                <FileCog className="h-3.5 w-3.5" /> {t("builder.page.buildkitMissing")}
                 {onOpenSettings && (
                   <Button size="sm" variant="ghost" className="h-6 rounded-none px-2 text-amber-200" onClick={onOpenSettings}>
-                    <Settings className="h-3 w-3" /> Open Settings
+                    <Settings className="h-3 w-3" /> {t("builder.page.openSettings")}
                   </Button>
                 )}
               </span>
             )}
             <span className="ml-auto flex items-center gap-2 text-zinc-400">
-              <label htmlFor="builder-parallel">Parallel builds</label>
+              <label htmlFor="builder-parallel">{t("builder.page.parallelBuilds")}</label>
               <select
                 id="builder-parallel"
-                aria-label="Parallel builds"
+                aria-label={t("builder.page.parallelBuilds")}
                 value={parallel}
                 disabled={status === null}
                 onChange={(e) => {
-                  setMaxParallel(Number(e.target.value)).catch((err) => toast.error("Could not change the limit", String(err)));
+                  setMaxParallel(Number(e.target.value)).catch((err) => toast.error(t("builder.page.toast.parallelFailed"), String(err)));
                 }}
                 className={cn("h-7 border border-zinc-700 bg-zinc-900 px-2 text-xs text-zinc-100 outline-none focus:border-blue-500 rounded-none")}
               >
@@ -243,7 +244,7 @@ export const BuilderPage: React.FC<BuilderPageProps> = ({ daemonState = "Running
                   </option>
                 ))}
               </select>
-              <span className="text-zinc-500">{activeCount} active</span>
+              <span className="text-zinc-500">{t("builder.page.activeCount", { count: activeCount })}</span>
             </span>
           </div>
 
@@ -260,14 +261,13 @@ export const BuilderPage: React.FC<BuilderPageProps> = ({ daemonState = "Running
           ) : projects.length === 0 ? (
             <div className="border border-dashed border-zinc-800 py-20 text-center">
               <Hammer className="mx-auto mb-3 h-10 w-10 text-zinc-600" />
-              <h3 className="text-lg font-semibold text-white">No build projects yet</h3>
+              <h3 className="text-lg font-semibold text-white">{t("builder.page.emptyTitle")}</h3>
               <p className="mx-auto mt-1 max-w-md text-sm text-zinc-400">
-                A build project points at a folder with a Dockerfile and names the images it produces. Build it as often as you
-                like; the history keeps every run.
+                {t("builder.page.emptyBody")}
               </p>
               <div className="mt-4">
                 <Button size="sm" variant="primary" className="rounded-none" onClick={() => setDialog({ mode: "new" })}>
-                  <PackagePlus className="h-4 w-4" /> New project
+                  <PackagePlus className="h-4 w-4" /> {t("builder.page.newProject")}
                 </Button>
               </div>
             </div>

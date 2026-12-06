@@ -14,6 +14,17 @@ import { Button } from "../ui/Button";
 import { StatusBadge } from "../ui/StatusBadge";
 import { useModal } from "../ui/ModalContext";
 import { useToast } from "../ui/Toast";
+import { useTranslation, type TranslationKey } from "../../i18n";
+
+const ADDON_STATE_KEYS: Record<string, TranslationKey> = {
+  ready: "kubernetes.addons.state.ready",
+  progressing: "kubernetes.addons.state.progressing",
+  installing: "kubernetes.addons.state.installing",
+  uninstalling: "kubernetes.addons.state.uninstalling",
+  error: "kubernetes.addons.state.error",
+  "not-installed": "kubernetes.addons.state.not-installed",
+  unknown: "kubernetes.addons.state.unknown",
+};
 
 /** Rolling log kept per addon. */
 const LOG_LIMIT = 50;
@@ -31,6 +42,7 @@ export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
   cluster,
   refreshKey,
 }) => {
+  const { t } = useTranslation();
   const toast = useToast();
   const modal = useModal();
 
@@ -127,12 +139,12 @@ export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
           const err = p.error;
           if (err) {
             setErrors((prev) => ({ ...prev, [p.addon]: err }));
-            toast.error(`${p.addon} failed`, err);
+            toast.error(t("kubernetes.addons.addonFailed", { addon: p.addon }), err);
           }
           if (p.done) void load();
         })
       ),
-    [cluster, load, toast]
+    [cluster, load, toast, t]
   );
 
   const runOp = async (a: AddonStatus, install: boolean) => {
@@ -148,7 +160,13 @@ export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
       await load();
     } catch (e) {
       if (activeClusterRef.current === target) {
-        toast.error(`${install ? "Install" : "Uninstall"} ${a.name} failed`, String(e));
+        toast.error(
+          t("kubernetes.addons.opFailed", {
+            op: install ? t("kubernetes.addons.opInstall") : t("kubernetes.addons.opUninstall"),
+            name: a.name,
+          }),
+          String(e)
+        );
       }
     } finally {
       if (activeClusterRef.current === target) {
@@ -160,8 +178,8 @@ export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
   const uninstall = async (a: AddonStatus) => {
     const target = cluster;
     const ok = await modal.showConfirm(
-      `Uninstall ${a.name} from cluster ${target}?`,
-      "Uninstall addon",
+      t("kubernetes.addons.uninstallConfirm", { name: a.name, cluster: target }),
+      t("kubernetes.addons.uninstallTitle"),
       "danger"
     );
     if (ok && activeClusterRef.current === target) await runOp(a, false);
@@ -171,11 +189,11 @@ export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
     const target = cluster;
     setTokenBusy(true);
     try {
-      const t = await api.dashboardToken(target);
-      if (activeClusterRef.current === target) setToken(t);
+      const tok = await api.dashboardToken(target);
+      if (activeClusterRef.current === target) setToken(tok);
     } catch (e) {
       if (activeClusterRef.current === target) {
-        toast.error("Could not get the dashboard token", String(e));
+        toast.error(t("kubernetes.addons.tokenFailed"), String(e));
       }
     } finally {
       if (activeClusterRef.current === target) setTokenBusy(false);
@@ -186,9 +204,9 @@ export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
     if (!token) return;
     try {
       await navigator.clipboard.writeText(token);
-      toast.success("Token copied");
+      toast.success(t("kubernetes.addons.tokenCopied"));
     } catch (e) {
-      toast.error("Copy failed", String(e));
+      toast.error(t("kubernetes.page.copyFailed"), String(e));
     }
   };
 
@@ -221,7 +239,7 @@ export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
       await openExternalUrl(toHttpsUrl(info.url));
     } catch (e) {
       if (activeClusterRef.current === target) {
-        toast.error("Could not open the dashboard", String(e));
+        toast.error(t("kubernetes.addons.openFailed"), String(e));
       }
     } finally {
       if (activeClusterRef.current === target) setOpening(false);
@@ -232,17 +250,17 @@ export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
     <div className="space-y-3">
       {loadError && (
         <div className="rounded-none border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300 break-words">
-          Could not load addons: {loadError}
+          {t("kubernetes.addons.loadFailed", { error: loadError })}
         </div>
       )}
 
       {addons === null && !loadError && (
-        <p className="text-sm text-zinc-500">Loading addons…</p>
+        <p className="text-sm text-zinc-500">{t("kubernetes.addons.loading")}</p>
       )}
 
       {addons !== null && addons.length === 0 && (
         <p className="rounded-none border border-zinc-800 px-4 py-6 text-center text-sm text-zinc-500">
-          No addons are available for this cluster.
+          {t("kubernetes.addons.empty")}
         </p>
       )}
 
@@ -256,6 +274,7 @@ export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
             const isDashboard = a.id === DASHBOARD_ADDON_ID && a.state === "ready";
             const log = logs[a.id] ?? [];
             const isOpen = !!expanded[a.id];
+            const stateKey = ADDON_STATE_KEYS[a.state];
 
             return (
               <div key={a.id} className="space-y-2 px-4 py-3">
@@ -266,6 +285,7 @@ export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
                       <span className="font-mono text-xs text-zinc-500">{a.version}</span>
                       <StatusBadge
                         status={a.state}
+                        label={stateKey ? t(stateKey) : a.state}
                         tone={addonStateTone(a.state)}
                         className="rounded-none"
                       />
@@ -290,7 +310,7 @@ export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
                         onClick={() => setExpanded((prev) => ({ ...prev, [a.id]: !isOpen }))}
                       >
                         {isOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                        Log
+                        {t("kubernetes.addons.log")}
                       </Button>
                     )}
                     {canInstall && (
@@ -302,7 +322,7 @@ export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
                         isLoading={!!opBusy[a.id]}
                         onClick={() => void runOp(a, true)}
                       >
-                        Install
+                        {t("kubernetes.addons.install")}
                       </Button>
                     )}
                     {canUninstall && (
@@ -314,7 +334,7 @@ export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
                         isLoading={!!opBusy[a.id]}
                         onClick={() => void uninstall(a)}
                       >
-                        Uninstall
+                        {t("kubernetes.addons.uninstall")}
                       </Button>
                     )}
                   </div>
@@ -330,7 +350,7 @@ export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
                         isLoading={tokenBusy}
                         onClick={() => void getToken()}
                       >
-                        Get token
+                        {t("kubernetes.addons.getToken")}
                       </Button>
                       <Button
                         size="sm"
@@ -339,7 +359,7 @@ export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
                         isLoading={opening}
                         onClick={() => void openDashboard()}
                       >
-                        Open
+                        {t("kubernetes.addons.open")}
                       </Button>
                     </div>
                     {token && (
@@ -357,7 +377,7 @@ export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
                           onClick={() => void copyToken()}
                         >
                           <Copy className="h-3.5 w-3.5" />
-                          Copy
+                          {t("common.app.copy")}
                         </Button>
                       </div>
                     )}

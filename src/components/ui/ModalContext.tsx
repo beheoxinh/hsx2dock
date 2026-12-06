@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { motion, AnimatePresence } from "framer-motion";
 import { AlertTriangle, Info, HelpCircle, CheckCircle2, X } from "lucide-react";
 import { Button } from "./Button";
+import { t, useTranslation } from "../../i18n";
 
 export type ModalType =
   | "info"
@@ -53,6 +54,7 @@ interface ModalContextType {
 const ModalContext = createContext<ModalContextType | undefined>(undefined);
 
 export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
+  const { t: translate } = useTranslation();
   const [modalState, setModalState] = useState<{
     isOpen: boolean;
     options: ModalOptions;
@@ -72,23 +74,23 @@ export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     setModalState({ isOpen: true, options, resolve });
   }, []);
 
-  const showAlert = useCallback((message: string, title: string = "Notice", type: ModalType = "info"): Promise<void> => {
+  const showAlert = useCallback((message: string, title?: string, type: ModalType = "info"): Promise<void> => {
     return new Promise((resolve) => {
-      open({ message, title, type, confirmText: "OK" }, resolve, undefined);
+      open({ message, title: title ?? t("common.modal.notice"), type, confirmText: t("common.app.ok") }, resolve, undefined);
     });
   }, [open]);
 
-  const showConfirm = useCallback((message: string, title: string = "Confirmation", type: ModalType = "warning"): Promise<boolean> => {
+  const showConfirm = useCallback((message: string, title?: string, type: ModalType = "warning"): Promise<boolean> => {
     return new Promise((resolve) => {
-      open({ message, title, type, confirmText: "Confirm", cancelText: "Cancel" }, resolve, false);
+      open({ message, title: title ?? t("common.modal.confirmation"), type, confirmText: t("common.app.confirm"), cancelText: t("common.app.cancel") }, resolve, false);
     });
   }, [open]);
 
-  const showPrompt = useCallback((message: string, defaultValue: string = "", title: string = "Input Required"): Promise<string | null> => {
+  const showPrompt = useCallback((message: string, defaultValue: string = "", title?: string): Promise<string | null> => {
     setPromptInput(defaultValue);
     return new Promise((resolve) => {
       open(
-        { message, title, type: "prompt", confirmText: "Submit", cancelText: "Cancel", defaultValue },
+        { message, title: title ?? t("common.modal.inputRequired"), type: "prompt", confirmText: t("common.app.submit"), cancelText: t("common.app.cancel"), defaultValue },
         resolve,
         null
       );
@@ -98,11 +100,11 @@ export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) =
   const showChoice = useCallback((
     message: string,
     choices: ModalChoice[],
-    title: string = "Choose an action",
+    title?: string,
     type: ModalType = "warning"
   ): Promise<string | null> => {
     return new Promise((resolve) => {
-      open({ message, title, type, choices }, resolve, null);
+      open({ message, title: title ?? t("common.modal.chooseAction"), type, choices }, resolve, null);
     });
   }, [open]);
 
@@ -321,7 +323,7 @@ export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) =
               <div className="flex items-center justify-end gap-3 px-6 py-4 bg-zinc-950/40 border-t border-zinc-800/80">
                 {currentOptions?.choices ? (
                   <Button type="button" variant="ghost" onClick={() => handleClose(null)}>
-                    Cancel
+                    {translate("common.app.cancel")}
                   </Button>
                 ) : (
                   <>
@@ -337,7 +339,7 @@ export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) =
                 )
               }
                       >
-                        {currentOptions?.cancelText || "Cancel"}
+                        {currentOptions?.cancelText || translate("common.app.cancel")}
                       </Button>
                     )}
                     <Button
@@ -346,7 +348,7 @@ export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) =
                       onClick={() => handleClose(currentOptions?.type === "prompt" ? promptInput : true)}
                       autoFocus
                     >
-                      {currentOptions?.confirmText || "OK"}
+                      {currentOptions?.confirmText || translate("common.app.ok")}
                     </Button>
                   </>
                 )}

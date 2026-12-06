@@ -10,6 +10,7 @@ import React, {
 } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { CheckCircle2, AlertCircle, Info, X } from "lucide-react";
+import { t as translate } from "../../i18n/core.ts";
 
 type ToastType = "success" | "error" | "info";
 
@@ -157,7 +158,7 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       <div
         className="fixed bottom-5 right-5 z-[120] flex w-[min(22rem,calc(100vw-2rem))] flex-col gap-2 pointer-events-none"
         role="region"
-        aria-label="Notifications"
+        aria-label={translate("common.toast.regionLabel")}
         aria-live="polite"
       >
         <AnimatePresence initial={false}>
@@ -227,7 +228,7 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
                   e.stopPropagation();
                   removeToast(t.id);
                 }}
-                aria-label="Dismiss notification"
+                aria-label={translate("common.toast.dismissLabel")}
                 className="-mr-1 shrink-0 rounded-none p-0.5 text-zinc-500 transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-zinc-500"
               >
                 <X className="w-3.5 h-3.5" />

@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { motion } from "framer-motion";
 import { cn } from "../../lib/utils";
+import { useTranslation, type TranslationKey } from "../../i18n";
 import type { DaemonState } from "../../types";
 
 export type NavTab =
@@ -43,100 +44,100 @@ interface SidebarProps {
 
 interface NavItem {
   id: NavTab;
-  label: string;
-  description: string;
+  labelKey: TranslationKey;
+  descKey: TranslationKey;
   icon: React.ComponentType<{ className?: string }>;
 }
 
 interface NavSection {
-  title: string;
+  titleKey: TranslationKey;
   items: NavItem[];
 }
 
 /** Grouped navigation menu for better visual hierarchy and spacing */
 const SECTIONS: NavSection[] = [
   {
-    title: "Overview",
+    titleKey: "common.nav.section.overview",
     items: [
       {
         id: "dashboard",
-        label: "Dashboard",
-        description: "Engine metrics & resources",
+        labelKey: "common.nav.dashboard.label",
+        descKey: "common.nav.dashboard.desc",
         icon: LayoutDashboard,
       },
     ],
   },
   {
-    title: "Workloads & Storage",
+    titleKey: "common.nav.section.workloads",
     items: [
       {
         id: "containers",
-        label: "Containers",
-        description: "Running containers & groups",
+        labelKey: "common.nav.containers.label",
+        descKey: "common.nav.containers.desc",
         icon: Box,
       },
       {
         id: "images",
-        label: "Images",
-        description: "Local images & registries",
+        labelKey: "common.nav.images.label",
+        descKey: "common.nav.images.desc",
         icon: Layers,
       },
       {
         id: "builder",
-        label: "Builder",
-        description: "Build images with BuildKit",
+        labelKey: "common.nav.builder.label",
+        descKey: "common.nav.builder.desc",
         icon: Hammer,
       },
       {
         id: "volumes",
-        label: "Volumes",
-        description: "Persistent disk storage",
+        labelKey: "common.nav.volumes.label",
+        descKey: "common.nav.volumes.desc",
         icon: HardDrive,
       },
       {
         id: "networks",
-        label: "Networks",
-        description: "Bridges, overlays & custom",
+        labelKey: "common.nav.networks.label",
+        descKey: "common.nav.networks.desc",
         icon: Network,
       },
     ],
   },
   {
-    title: "Orchestration & Gateway",
+    titleKey: "common.nav.section.orchestration",
     items: [
       {
         id: "compose",
-        label: "Compose",
-        description: "Multi-service stacks",
+        labelKey: "common.nav.compose.label",
+        descKey: "common.nav.compose.desc",
         icon: FileCode2,
       },
       {
         id: "kubernetes",
-        label: "Kubernetes",
-        description: "Kind clusters & node control",
+        labelKey: "common.nav.kubernetes.label",
+        descKey: "common.nav.kubernetes.desc",
         icon: Hexagon,
       },
       {
         id: "gateway",
-        label: "Gateway",
-        description: "Caddy HTTPS reverse proxy",
+        labelKey: "common.nav.gateway.label",
+        descKey: "common.nav.gateway.desc",
         icon: Globe,
       },
     ],
   },
   {
-    title: "System & Tools",
+    titleKey: "common.nav.section.system",
     items: [
       {
         id: "mcp",
-        label: "MCP Server",
-        description: "AI agent protocol endpoint",
+        labelKey: "common.nav.mcp.label",
+        descKey: "common.nav.mcp.desc",
         icon: Bot,
       },
       {
         id: "settings",
-        label: "Settings",
-        description: "Engine, tools & preferences",
+        labelKey: "common.nav.settings.label",
+        descKey: "common.nav.settings.desc",
         icon: Settings,
       },
     ],
@@ -150,20 +151,21 @@ export const Sidebar = React.memo<SidebarProps>(function Sidebar({
   runningContainersCount = 0,
   builderBadge = null,
 }) {
+  const { t } = useTranslation();
   const footerStatus =
     daemonState === "Running"
-      ? { iconClass: "text-emerald-400", text: "Daemon online & healthy" }
+      ? { iconClass: "text-emerald-400", text: t("common.sidebar.footer.running") }
       : daemonState === "Starting"
-        ? { iconClass: "text-blue-400", text: "Daemon starting…" }
+        ? { iconClass: "text-blue-400", text: t("common.sidebar.footer.starting") }
         : daemonState === "Stopping"
-          ? { iconClass: "text-amber-400", text: "Daemon stopping…" }
+          ? { iconClass: "text-amber-400", text: t("common.sidebar.footer.stopping") }
           : daemonState === "Installing"
-            ? { iconClass: "text-sky-400", text: "Installing Docker engine…" }
+            ? { iconClass: "text-sky-400", text: t("common.sidebar.footer.installing") }
             : daemonState === "NotInstalled"
-              ? { iconClass: "text-amber-400", text: "Engine not installed" }
+              ? { iconClass: "text-amber-400", text: t("common.sidebar.footer.notInstalled") }
               : typeof daemonState === "object"
-                ? { iconClass: "text-rose-400", text: daemonState.Error || "Daemon error" }
-                : { iconClass: "text-zinc-500", text: "Daemon stopped" };
+                ? { iconClass: "text-rose-400", text: daemonState.Error || t("common.sidebar.footer.error") }
+                : { iconClass: "text-zinc-500", text: t("common.sidebar.footer.stopped") };
 
   return (
     <aside className="w-80 shrink-0 bg-zinc-950 border-r border-zinc-800/80 flex flex-col h-full select-none">
@@ -178,11 +180,11 @@ export const Sidebar = React.memo<SidebarProps>(function Sidebar({
               Hsx2Dock
             </h1>
             <span className="text-[10px] font-medium uppercase px-1.5 py-0.5 rounded-none bg-blue-500/10 text-blue-400 border border-blue-500/20">
-              Desktop
+              {t("common.app.desktopBadge")}
             </span>
           </div>
           <p className="text-[11.5px] text-zinc-400 font-normal truncate mt-0.5">
-            Docker &amp; Container Suite
+            {t("common.app.brandSubtitle")}
           </p>
         </div>
       </div>
@@ -190,9 +192,9 @@ export const Sidebar = React.memo<SidebarProps>(function Sidebar({
       {/* Navigation */}
       <nav className="flex-1 py-4 px-3.5 space-y-5 overflow-y-auto custom-scrollbar">
         {SECTIONS.map((section) => (
-          <div key={section.title} className="space-y-1.5">
+          <div key={section.titleKey} className="space-y-1.5">
             <div className="px-3 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400/80">
-              {section.title}
+              {t(section.titleKey)}
             </div>
 
             <div className="space-y-1">
@@ -245,7 +247,7 @@ export const Sidebar = React.memo<SidebarProps>(function Sidebar({
                             isActive ? "text-white" : "text-zinc-200 group-hover:text-white"
                           )}
                         >
-                          {item.label}
+                          {t(item.labelKey)}
                         </span>
                         <span
                           className={cn(
@@ -255,7 +257,7 @@ export const Sidebar = React.memo<SidebarProps>(function Sidebar({
                               : "text-zinc-400 group-hover:text-zinc-300"
                           )}
                         >
-                          {item.description}
+                          {t(item.descKey)}
                         </span>
                       </span>
                     </div>
@@ -267,7 +269,11 @@ export const Sidebar = React.memo<SidebarProps>(function Sidebar({
                     )}
                     {builderMark?.kind === "count" && (
                       <span
-                        title={`${builderMark.count} build${builderMark.count === 1 ? "" : "s"} running`}
+                        title={
+                          builderMark.count === 1
+                            ? t("common.sidebar.builder.runningOne")
+                            : t("common.sidebar.builder.runningMany", { count: builderMark.count })
+                        }
                         className="relative z-10 shrink-0 rounded-none border border-sky-500/40 bg-sky-500/20 px-2 py-0.5 text-[11px] font-semibold text-sky-300"
                       >
                         {builderMark.count}
@@ -276,8 +282,8 @@ export const Sidebar = React.memo<SidebarProps>(function Sidebar({
                     {builderMark?.kind === "dot" && (
                       <span
                         role="img"
-                        aria-label="Last build failed"
-                        title="Last build failed"
+                        aria-label={t("common.sidebar.builder.lastFailed")}
+                        title={t("common.sidebar.builder.lastFailed")}
                         className="relative z-10 h-2.5 w-2.5 shrink-0 rounded-full bg-rose-500"
                       />
                     )}
@@ -294,7 +300,7 @@ export const Sidebar = React.memo<SidebarProps>(function Sidebar({
         <div className="flex items-center gap-2.5 px-3 py-2 rounded-none bg-zinc-900/50 border border-zinc-800/80 text-xs text-zinc-300 shadow-inner">
           <Activity className={cn("w-4 h-4 shrink-0", footerStatus.iconClass)} />
           <div className="min-w-0 flex-1 flex flex-col">
-            <span className="text-[12px] font-medium text-zinc-200 truncate leading-tight">Rootless Docker</span>
+            <span className="text-[12px] font-medium text-zinc-200 truncate leading-tight">{t("common.app.rootlessDocker")}</span>
             <span className="text-[10px] text-zinc-400 truncate" title={footerStatus.text}>
               {footerStatus.text}
             </span>

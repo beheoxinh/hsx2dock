@@ -3,6 +3,7 @@
  * Deployment + Service generator, unified-diff classification for the
  * colored diff view, and parsing of selector-log lines. No DOM, no IPC.
  */
+import { t } from "../i18n/core.ts";
 
 export type QuickServiceType = "none" | "ClusterIP" | "NodePort";
 
@@ -44,7 +45,7 @@ export function parseEnvLines(text: string): { pairs: [string, string][]; errors
     const eq = line.indexOf("=");
     const key = eq < 0 ? line : line.slice(0, eq).trim();
     if (eq < 0 || !ENV_NAME.test(key)) {
-      errors.push(`Env line ${i + 1}: expected KEY=value`);
+      errors.push(t("kubernetes.lib.manifest.envLineInvalid", { line: i + 1 }));
       return;
     }
     pairs.push([key, line.slice(eq + 1)]);
@@ -58,20 +59,20 @@ export function validateQuickDeploy(input: QuickDeployInput): string[] {
   const name = input.name.trim();
   const namespace = input.namespace.trim();
   if (!DNS_LABEL.test(name) || name.length > 63)
-    errors.push("Name must be a DNS label: lowercase letters, digits and '-' (max 63)");
+    errors.push(t("kubernetes.lib.manifest.nameInvalid"));
   if (!input.image.trim() || /\s/.test(input.image.trim()))
-    errors.push("Image is required and cannot contain spaces");
+    errors.push(t("kubernetes.lib.manifest.imageInvalid"));
   if (!DNS_LABEL.test(namespace) || namespace.length > 63)
-    errors.push("Namespace must be a DNS label (max 63)");
+    errors.push(t("kubernetes.lib.manifest.namespaceInvalid"));
   if (!Number.isInteger(input.replicas) || input.replicas < 0 || input.replicas > 50)
-    errors.push("Replicas must be 0–50");
+    errors.push(t("kubernetes.lib.manifest.replicasInvalid"));
   if (!Number.isInteger(input.containerPort) || input.containerPort < 0 || input.containerPort > 65535)
-    errors.push("Container port must be 0–65535");
+    errors.push(t("kubernetes.lib.manifest.containerPortInvalid"));
   if (input.serviceType === "NodePort" && input.nodePort !== 0 &&
       (input.nodePort < 30000 || input.nodePort > 32767))
-    errors.push("NodePort must be 30000–32767 (or 0 for automatic)");
+    errors.push(t("kubernetes.lib.manifest.nodePortInvalid"));
   if (input.serviceType !== "none" && input.containerPort === 0)
-    errors.push("A Service needs a container port");
+    errors.push(t("kubernetes.lib.manifest.serviceNeedsPort"));
   errors.push(...parseEnvLines(input.env).errors);
   return errors;
 }

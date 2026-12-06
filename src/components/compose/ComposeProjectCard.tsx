@@ -38,6 +38,7 @@ import {
 import type { ProjectHistory } from "../../lib/composeHistory";
 import { cn, formatBytes } from "../../lib/utils";
 import type { ComposeImageUpdate, ComposeProjectInfo } from "../../types";
+import { useTranslation } from "../../i18n";
 
 /**
  * Handlers receive their project, so the page can pass one stable function per
@@ -78,61 +79,63 @@ export interface ComposeProjectCardProps {
   onOpenFolder: ProjectHandler;
 }
 
-const SOURCE_HINT: Record<string, string> = {
-  settings: "The default compose file from Settings",
-  pinned: "Saved in the project list",
-  labels: "Found from running containers' compose labels (not saved)",
-};
-
 /**
  * One compose project as a full-width row card: status icon, name and file,
  * icon badges and actions on top; an info strip with services, ports, health
  * and resource use below. Clicking the card opens the details drawer.
  */
 const ComposeProjectCardView: React.FC<ComposeProjectCardProps> = (props) => {
+  const { t, translateStatus } = useTranslation();
   const { project: p, busy, history, cpu, mem, sampled } = props;
   // Bind the project into a handler; the menu and buttons take no arguments.
   const act = (fn: ProjectHandler) => () => fn(p);
   const status = projectStatus(p);
   const style = STATUS_STYLE[status];
+  const statusLabel = t(style.labelKey);
   const { running, total } = projectCounts(p);
   const ports = projectPorts(p);
   const health = projectHealth(p);
   const hasFile = Boolean(p.path) && !p.config_error;
   const anyRunning = running > 0;
-  const noFileHint = "This project has no readable compose file; only start/stop/restart by project name work";
+  const noFileHint = t("compose.card.noFileHint");
   // Build and watch only make sense when the file declares them.
   const hasBuild = (p.declared ?? []).some((s) => s.build);
   const hasWatch = (p.declared ?? []).some((s) => s.watch);
+  const sourceHint =
+    p.source === "settings"
+      ? t("compose.card.source.settings")
+      : p.source === "pinned"
+        ? t("compose.card.source.pinned")
+        : t("compose.card.source.labels");
 
   const menu: OverflowItem[] = [
     {
       key: "pull",
-      label: "Pull images…",
+      label: t("compose.card.menu.pull"),
       icon: <Download className="h-3.5 w-3.5" />,
       onSelect: act(props.onPull),
       disabled: busy || !hasFile,
-      title: hasFile ? "Download newer images for the declared services" : noFileHint,
+      title: hasFile ? t("compose.card.menu.pullTitle") : noFileHint,
     },
     ...(hasBuild
       ? [
           {
             key: "build",
-            label: "Build images…",
+            label: t("compose.card.menu.build"),
             icon: <Hammer className="h-3.5 w-3.5" />,
             onSelect: act(props.onBuild),
             disabled: busy || !hasFile,
-            title: hasFile ? "Build the services that have a build section" : noFileHint,
+            title: hasFile ? t("compose.card.menu.buildTitle") : noFileHint,
           },
         ]
       : []),
     {
       key: "options",
-      label: "Up with options…",
+      label: t("compose.card.menu.upOptions"),
       icon: <SlidersHorizontal className="h-3.5 w-3.5" />,
       onSelect: act(props.onUpOptions),
       disabled: busy || !hasFile,
-      title: hasFile ? "Choose profiles, env file and recreate options" : noFileHint,
+      title: hasFile ? t("compose.card.menu.upOptionsTitle") : noFileHint,
       dividerBefore: true,
     },
     ...(hasWatch
@@ -140,72 +143,72 @@ const ComposeProjectCardView: React.FC<ComposeProjectCardProps> = (props) => {
           p.watching
             ? {
                 key: "watch-stop",
-                label: "Stop watch",
+                label: t("compose.card.menu.stopWatch"),
                 icon: <EyeOff className="h-3.5 w-3.5" />,
                 onSelect: act(props.onStopWatch),
                 disabled: busy,
-                title: "End the docker compose watch session started from here",
+                title: t("compose.card.menu.stopWatchTitle"),
                 dividerBefore: true,
               }
             : {
                 key: "watch-start",
-                label: "Start watch",
+                label: t("compose.card.menu.startWatch"),
                 icon: <Eye className="h-3.5 w-3.5" />,
                 onSelect: act(props.onStartWatch),
                 disabled: busy || !hasFile,
-                title: hasFile ? "Sync and rebuild services on file changes (docker compose watch)" : noFileHint,
+                title: hasFile ? t("compose.card.menu.startWatchTitle") : noFileHint,
                 dividerBefore: true,
               },
         ]
       : []),
     {
       key: "export",
-      label: "Export…",
+      label: t("compose.card.menu.export"),
       icon: <PackageCheck className="h-3.5 w-3.5" />,
       onSelect: act(props.onExport),
       disabled: !p.path,
-      title: p.path ? "Pack the compose file (and optionally .env) into an archive" : noFileHint,
+      title: p.path ? t("compose.card.menu.exportTitle") : noFileHint,
       dividerBefore: true,
     },
     {
       key: "pin",
-      label: p.pinned ? "Remove from list" : "Save to list",
+      label: p.pinned ? t("compose.card.menu.unpin") : t("compose.card.menu.pin"),
       icon: p.pinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />,
       onSelect: act(props.onTogglePin),
       disabled: !p.path || p.source === "settings",
       title:
         p.source === "settings"
-          ? "This is the default file from Settings"
+          ? t("compose.card.menu.pinSettingsTitle")
           : p.pinned
-            ? "Forget the project here; files and containers stay"
-            : "Keep this project listed even when it is not running",
+            ? t("compose.card.menu.unpinTitle")
+            : t("compose.card.menu.pinTitle"),
       dividerBefore: true,
     },
     {
       key: "copy",
-      label: "Copy file path",
+      label: t("compose.card.menu.copyPath"),
       icon: <Copy className="h-3.5 w-3.5" />,
       onSelect: act(props.onCopyPath),
       disabled: !p.path,
     },
     {
       key: "folder",
-      label: "Open folder",
+      label: t("compose.card.menu.openFolder"),
       icon: <FolderOpen className="h-3.5 w-3.5" />,
       onSelect: act(props.onOpenFolder),
       disabled: !p.working_dir,
     },
     {
       key: "down",
-      label: "Down (remove containers)…",
+      label: t("compose.card.menu.down"),
       icon: <Power className="h-3.5 w-3.5" />,
       onSelect: act(props.onDown),
       disabled: busy || p.services.length === 0,
       danger: true,
       dividerBefore: true,
       title: hasFile
-        ? "Stop and remove the project's containers and networks"
-        : "Stop and remove the project's containers and networks (by project name)",
+        ? t("compose.card.menu.downTitleFile")
+        : t("compose.card.menu.downTitleName"),
     },
   ];
 
@@ -225,8 +228,8 @@ const ComposeProjectCardView: React.FC<ComposeProjectCardProps> = (props) => {
       <div className="flex items-center gap-3 border-b border-zinc-800/80 px-4 py-3">
         <span
           role="img"
-          aria-label={`Status: ${style.label}`}
-          title={`${style.label} — ${running}/${total} services running`}
+          aria-label={t("compose.card.statusAria", { label: statusLabel })}
+          title={t("compose.card.statusTitle", { label: statusLabel, running, total })}
           className={cn("flex h-8 w-8 shrink-0 items-center justify-center border", style.box)}
         >
           {busy ? (
@@ -240,10 +243,10 @@ const ComposeProjectCardView: React.FC<ComposeProjectCardProps> = (props) => {
             <h3 className="truncate font-semibold text-white" title={p.name}>
               {p.name}
             </h3>
-            {p.pinned && <Pin className="h-3 w-3 shrink-0 text-indigo-400" aria-label="Saved" />}
+            {p.pinned && <Pin className="h-3 w-3 shrink-0 text-indigo-400" aria-label={t("compose.card.pinnedAria")} />}
           </div>
-          <p className="truncate font-mono text-[11px] text-zinc-500" title={p.path || SOURCE_HINT[p.source ?? "labels"]}>
-            {p.path || "compose file unknown"}
+          <p className="truncate font-mono text-[11px] text-zinc-500" title={p.path || sourceHint}>
+            {p.path || t("compose.card.fileUnknown")}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -255,8 +258,12 @@ const ComposeProjectCardView: React.FC<ComposeProjectCardProps> = (props) => {
                 e.stopPropagation();
                 props.onShowAlerts(p);
               }}
-              title={props.latestAlert ? `${props.alertCount} alert(s). Latest: ${props.latestAlert}` : "Alerts"}
-              aria-label={`${props.alertCount} compose alert(s), show list`}
+              title={
+                props.latestAlert
+                  ? t("compose.card.alertsTitle", { count: props.alertCount, message: props.latestAlert })
+                  : t("compose.card.alertsTitleFallback")
+              }
+              aria-label={t("compose.card.alertsAria", { count: props.alertCount })}
               className="inline-flex h-6 shrink-0 items-center gap-1 rounded-none border border-rose-500/50 bg-rose-500/10 px-1.5 font-mono text-[11px] text-rose-300 hover:bg-rose-500/20"
             >
               <BellRing className="h-3.5 w-3.5" aria-hidden="true" />
@@ -272,60 +279,62 @@ const ComposeProjectCardView: React.FC<ComposeProjectCardProps> = (props) => {
                 e.stopPropagation();
                 props.onPullUpdates(p);
               }}
-              title={`Pull newer images: ${props.updates.map((u) => u.service).join(", ")}`}
-              aria-label={`${props.updates.length} image updates, pull them`}
+              title={t("compose.card.updatesTitle", { services: props.updates.map((u) => u.service).join(", ") })}
+              aria-label={t("compose.card.updatesAria", { count: props.updates.length })}
               className="inline-flex h-6 shrink-0 items-center gap-1 rounded-none border border-amber-500/40 bg-amber-500/10 px-1.5 text-[11px] text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
             >
               <ArrowUpCircle className="h-3.5 w-3.5" aria-hidden="true" />
-              {props.updates.length} image update{props.updates.length === 1 ? "" : "s"}
+              {props.updates.length === 1
+                ? t("compose.card.updatesOne")
+                : t("compose.card.updatesMany", { count: props.updates.length })}
             </button>
           )}
           {p.config_error && (
-            <IconBadge tone="danger" hint={`Compose file problem: ${p.config_error}`}>
+            <IconBadge tone="danger" hint={t("compose.card.badge.configError", { error: p.config_error })}>
               <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
             </IconBadge>
           )}
           {p.watching && (
-            <IconBadge tone="success" hint="compose watch is running: files are synced and services rebuilt on change">
+            <IconBadge tone="success" hint={t("compose.card.badge.watching")}>
               {/* Static: a watch runs for hours and a pulse repaints every frame. */}
               <Eye className="h-3.5 w-3.5" aria-hidden="true" />
             </IconBadge>
           )}
           {p.override_file && (
-            <IconBadge tone="info" hint={`Override file: ${p.override_file} is merged on Up`}>
+            <IconBadge tone="info" hint={t("compose.card.badge.override", { file: p.override_file })}>
               <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />
             </IconBadge>
           )}
           {health !== "none" && (
             <IconBadge
               tone={health === "healthy" ? "success" : health === "starting" ? "info" : "warning"}
-              hint={`Healthchecks: ${health}`}
+              hint={t("compose.card.badge.health", { health: translateStatus(health) })}
             >
               <HeartPulse className="h-3.5 w-3.5" aria-hidden="true" />
             </IconBadge>
           )}
           {p.env_file && (
-            <IconBadge tone="neutral" hint={`Has an env file: ${p.env_file}`}>
+            <IconBadge tone="neutral" hint={t("compose.card.badge.env", { file: p.env_file })}>
               <FileKey2 className="h-3.5 w-3.5" aria-hidden="true" />
             </IconBadge>
           )}
           {(p.profiles?.length ?? 0) > 0 && (
-            <IconBadge tone="accent" hint={`Profiles: ${p.profiles!.join(", ")}`}>
+            <IconBadge tone="accent" hint={t("compose.card.badge.profiles", { profiles: p.profiles!.join(", ") })}>
               <Tags className="h-3.5 w-3.5" aria-hidden="true" />
             </IconBadge>
           )}
           <span className="mx-1 h-6 w-px bg-zinc-800" aria-hidden="true" />
           {status === "running" ? (
-            <IconAction title="Restart all services" onClick={act(props.onRestart)} disabled={busy} className="rounded-none">
+            <IconAction title={t("compose.card.action.restartAll")} onClick={act(props.onRestart)} disabled={busy} className="rounded-none">
               <RotateCw className="h-4 w-4" />
             </IconAction>
           ) : (
             <IconAction
               title={
                 hasFile
-                  ? "Up: create and start all services"
+                  ? t("compose.card.action.upAll")
                   : p.services.length > 0
-                    ? "Start all existing services (by project name)"
+                    ? t("compose.card.action.startExisting")
                     : noFileHint
               }
               onClick={act(props.onUp)}
@@ -336,20 +345,20 @@ const ComposeProjectCardView: React.FC<ComposeProjectCardProps> = (props) => {
             </IconAction>
           )}
           <IconAction
-            title="Stop all services (containers are kept)"
+            title={t("compose.card.action.stopAll")}
             onClick={act(props.onStop)}
             disabled={busy || !anyRunning}
             className="rounded-none"
           >
             <Square className="h-4 w-4" />
           </IconAction>
-          <IconAction title="Open details" onClick={act(props.onOpen)} className="rounded-none">
+          <IconAction title={t("compose.card.action.openDetails")} onClick={act(props.onOpen)} className="rounded-none">
             <PanelRightOpen className="h-4 w-4" />
           </IconAction>
           <span onClick={(e) => e.stopPropagation()}>
             <ClusterOverflowMenu
               items={menu}
-              label={`More actions for ${p.name}`}
+              label={t("compose.card.menu.moreActionsAria", { name: p.name })}
               icon={<Ellipsis className="h-4 w-4" />}
             />
           </span>
@@ -357,15 +366,15 @@ const ComposeProjectCardView: React.FC<ComposeProjectCardProps> = (props) => {
       </div>
 
       <dl className="grid grid-cols-2 divide-zinc-800 sm:grid-cols-3 lg:grid-cols-[8rem_8rem_minmax(0,1fr)_9rem_9rem_7rem] lg:divide-x">
-        <InfoCell label="Services" title="Services with at least one running container / services in use">
+        <InfoCell label={t("compose.card.cell.services")} title={t("compose.card.cell.servicesTitle")}>
           <span className={cn(status === "partial" && "text-amber-300")}>
             {running}/{total}
           </span>
         </InfoCell>
-        <InfoCell label="Containers">
+        <InfoCell label={t("compose.card.cell.containers")}>
           {p.services.filter((c) => c.state === "running").length}/{p.services.length}
         </InfoCell>
-        <InfoCell label="Ports" className="col-span-2 sm:col-span-1">
+        <InfoCell label={t("compose.card.cell.ports")} className="col-span-2 sm:col-span-1">
           {ports.length === 0 ? (
             <span className="text-zinc-600">—</span>
           ) : (
@@ -377,28 +386,34 @@ const ComposeProjectCardView: React.FC<ComposeProjectCardProps> = (props) => {
             </span>
           )}
         </InfoCell>
-        <InfoCell label="CPU" title="Sum over the project's running containers, with the recent trend">
+        <InfoCell label={t("compose.card.cell.cpu")} title={t("compose.card.cell.cpuTitle")}>
           {sampled > 0 ? (
             <span className="flex items-center gap-2">
               {`${cpu.toFixed(1)}%`}
-              <Sparkline values={history.cpu} label="CPU history" className="text-sky-400" />
+              <Sparkline values={history.cpu} label={t("compose.card.cell.cpuHistory")} className="text-sky-400" />
             </span>
           ) : (
             "—"
           )}
         </InfoCell>
-        <InfoCell label="Memory" title="Sum over the project's running containers, with the recent trend">
+        <InfoCell label={t("compose.card.cell.memory")} title={t("compose.card.cell.memoryTitle")}>
           {sampled > 0 ? (
             <span className="flex items-center gap-2">
               {formatBytes(mem)}
-              <Sparkline values={history.mem} label="Memory history" className="text-violet-400" />
+              <Sparkline values={history.mem} label={t("compose.card.cell.memoryHistory")} className="text-violet-400" />
             </span>
           ) : (
             "—"
           )}
         </InfoCell>
-        <InfoCell label="Source" title={SOURCE_HINT[p.source ?? "labels"]}>
-          <span className="text-zinc-400">{p.source === "labels" ? "labels" : p.source === "settings" ? "settings" : "saved"}</span>
+        <InfoCell label={t("compose.card.cell.source")} title={sourceHint}>
+          <span className="text-zinc-400">
+            {p.source === "labels"
+              ? t("compose.card.source.shortLabels")
+              : p.source === "settings"
+                ? t("compose.card.source.shortSettings")
+                : t("compose.card.source.shortSaved")}
+          </span>
         </InfoCell>
       </dl>
     </div>

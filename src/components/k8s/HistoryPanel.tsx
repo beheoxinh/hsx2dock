@@ -10,8 +10,7 @@ import {
   recentHistory,
 } from "../../lib/clusterHistory";
 import type { HistoryRange, HistorySample } from "../../types";
-
-const EMPTY_HINT = "No samples yet. The app records one sample per minute while it runs.";
+import { useTranslation } from "../../i18n";
 
 const COLOR_CPU = "#38bdf8"; // sky-400
 const COLOR_MEM = "#a78bfa"; // violet-400
@@ -36,6 +35,7 @@ export const HistoryPanel: React.FC<{ cluster: string; refreshKey?: number }> = 
   cluster,
   refreshKey,
 }) => {
+  const { t } = useTranslation();
   const [range, setRange] = useState<HistoryRange>("1h");
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [failed, setFailed] = useState<Failed | null>(null);
@@ -95,10 +95,10 @@ export const HistoryPanel: React.FC<{ cluster: string; refreshKey?: number }> = 
   return (
     <div className="rounded-none border border-zinc-800 bg-zinc-950">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-3 py-2">
-        <h3 className="text-sm font-medium text-white">History</h3>
+        <h3 className="text-sm font-medium text-white">{t("kubernetes.history.title")}</h3>
         <div
           role="group"
-          aria-label="History range"
+          aria-label={t("kubernetes.history.rangeAria")}
           className="inline-flex border border-zinc-800"
         >
           {HISTORY_RANGES.map((r) => {
@@ -124,7 +124,7 @@ export const HistoryPanel: React.FC<{ cluster: string; refreshKey?: number }> = 
 
       {error && (
         <div className="border-b border-rose-900/60 bg-rose-950/30 px-3 py-2 text-xs text-rose-300">
-          Could not load history: {error}
+          {t("kubernetes.history.loadFailed", { error })}
         </div>
       )}
 
@@ -140,37 +140,37 @@ export const HistoryPanel: React.FC<{ cluster: string; refreshKey?: number }> = 
       )}
 
       {isEmpty && (
-        <div className="px-4 py-8 text-center text-sm text-zinc-500">{EMPTY_HINT}</div>
+        <div className="px-4 py-8 text-center text-sm text-zinc-500">{t("kubernetes.history.empty")}</div>
       )}
 
       {recent && recent.length > 0 && (
         <>
           <div className="grid grid-cols-1 divide-y divide-zinc-800 md:grid-cols-3 md:divide-x md:divide-y-0">
-            <ChartCell title="CPU" value={latest ? `${latest.cpuPercent.toFixed(1)}%` : "-"}>
+            <ChartCell title={t("kubernetes.history.cpu")} value={latest ? `${latest.cpuPercent.toFixed(1)}%` : "-"}>
               <AreaChart
-                series={[{ name: "CPU", color: COLOR_CPU, data: cpuData }]}
+                series={[{ name: t("kubernetes.history.cpu"), color: COLOR_CPU, data: cpuData }]}
                 formatValue={(v) => `${v.toFixed(1)}%`}
                 timeHint={range}
               />
             </ChartCell>
             <ChartCell
-              title="Memory"
+              title={t("kubernetes.history.memory")}
               value={latest ? `${Math.round(latest.memMb)} MiB` : "-"}
             >
               <AreaChart
-                series={[{ name: "Memory", color: COLOR_MEM, data: memData }]}
+                series={[{ name: t("kubernetes.history.memory"), color: COLOR_MEM, data: memData }]}
                 formatValue={(v) => `${Math.round(v)} MiB`}
                 timeHint={range}
               />
             </ChartCell>
             <ChartCell
-              title="Pods"
+              title={t("kubernetes.history.pods")}
               value={latest ? `${latest.runningPods} / ${latest.pods}` : "-"}
             >
               <AreaChart
                 series={[
-                  { name: "Running", color: COLOR_RUNNING, data: runningData },
-                  { name: "Total", color: COLOR_TOTAL, data: totalData },
+                  { name: t("kubernetes.history.seriesRunning"), color: COLOR_RUNNING, data: runningData },
+                  { name: t("kubernetes.history.seriesTotal"), color: COLOR_TOTAL, data: totalData },
                 ]}
                 formatValue={(v) => String(Math.round(v))}
                 timeHint={range}
@@ -180,13 +180,13 @@ export const HistoryPanel: React.FC<{ cluster: string; refreshKey?: number }> = 
 
           {latest && (
             <div className="grid grid-cols-2 divide-x divide-zinc-800 border-t border-zinc-800 sm:grid-cols-4">
-              <SummaryCell label="CPU" value={`${latest.cpuPercent.toFixed(1)}%`} />
-              <SummaryCell label="Memory" value={`${Math.round(latest.memMb)} MiB`} />
+              <SummaryCell label={t("kubernetes.history.cpu")} value={`${latest.cpuPercent.toFixed(1)}%`} />
+              <SummaryCell label={t("kubernetes.history.memory")} value={`${Math.round(latest.memMb)} MiB`} />
               <SummaryCell
-                label="Pods running / total"
+                label={t("kubernetes.history.podsRunningTotal")}
                 value={`${latest.runningPods} / ${latest.pods}`}
               />
-              <SummaryCell label="Sampled" value={formatRelativeTime(latest.t)} />
+              <SummaryCell label={t("kubernetes.history.sampled")} value={formatRelativeTime(latest.t)} />
             </div>
           )}
         </>

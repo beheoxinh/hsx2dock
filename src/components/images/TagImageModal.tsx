@@ -6,6 +6,7 @@ import { api } from "../../lib/api";
 import { truncateId } from "../../lib/utils";
 import { useToast } from "../ui/Toast";
 import type { ImageItem } from "../../types";
+import { useTranslation } from "../../i18n";
 
 interface TagImageModalProps {
   /** Image to tag; null closes the modal. */
@@ -36,6 +37,7 @@ export const TagImageModal: React.FC<TagImageModalProps> = ({
   onClose,
   onSuccess,
 }) => {
+  const { t } = useTranslation();
   const toast = useToast();
   const [repo, setRepo] = useState("");
   const [tag, setTag] = useState("latest");
@@ -73,11 +75,11 @@ export const TagImageModal: React.FC<TagImageModalProps> = ({
     try {
       setSaving(true);
       await api.tagImage(image.id, trimmedRepo, trimmedTag);
-      toast.success("Tag added", `${trimmedRepo}:${trimmedTag}`);
+      toast.success(t("images.tag.successTitle"), `${trimmedRepo}:${trimmedTag}`);
       onSuccess?.();
       onClose();
     } catch (e) {
-      toast.error("Could not tag image", String(e));
+      toast.error(t("images.tag.errorTitle"), String(e));
     } finally {
       setSaving(false);
     }
@@ -88,32 +90,32 @@ export const TagImageModal: React.FC<TagImageModalProps> = ({
       open={Boolean(image)}
       onClose={onClose}
       busy={saving}
-      ariaLabel="Add tag"
+      ariaLabel={t("images.tag.title")}
       className="w-full max-w-md bg-zinc-950 border border-zinc-800 rounded-none shadow-2xl p-6 space-y-5"
     >
       <div className="flex items-center justify-between">
         <h3 className="font-semibold text-lg text-white flex items-center gap-2">
           <Tag className="w-4 h-4 text-amber-400" />
-          Add tag
+          {t("images.tag.title")}
         </h3>
-        <Button variant="ghost" size="icon" onClick={onClose} disabled={saving} title="Close">
+        <Button variant="ghost" size="icon" onClick={onClose} disabled={saving} title={t("common.app.close")}>
           <X className="w-5 h-5" />
         </Button>
       </div>
 
       {image && (
         <p className="text-xs text-zinc-500">
-          Points another name at{" "}
+          {t("images.tag.descBefore")}{" "}
           <span className="font-mono text-zinc-300">
             {primaryUsableTag(image) ?? truncateId(image.id)}
           </span>
-          . No new layers are created.
+          {t("images.tag.descAfter")}
         </p>
       )}
 
       <div className="flex items-end gap-2">
         <div className="flex-1 min-w-0">
-          <label className="block text-xs text-zinc-400 mb-1.5">Repository</label>
+          <label className="block text-xs text-zinc-400 mb-1.5">{t("images.tag.repoLabel")}</label>
           <input
             value={repo}
             onChange={(e) => setRepo(e.target.value)}
@@ -125,7 +127,7 @@ export const TagImageModal: React.FC<TagImageModalProps> = ({
         </div>
         <span className="text-zinc-500 pb-2.5 font-mono">:</span>
         <div className="w-32">
-          <label className="block text-xs text-zinc-400 mb-1.5">Tag</label>
+          <label className="block text-xs text-zinc-400 mb-1.5">{t("images.tag.tagLabel")}</label>
           <input
             value={tag}
             onChange={(e) => setTag(e.target.value)}
@@ -138,7 +140,7 @@ export const TagImageModal: React.FC<TagImageModalProps> = ({
 
       <div className="flex justify-end gap-2">
         <Button variant="ghost" size="sm" onClick={onClose} disabled={saving}>
-          Cancel
+          {t("common.app.cancel")}
         </Button>
         <Button
           variant="primary"
@@ -147,7 +149,7 @@ export const TagImageModal: React.FC<TagImageModalProps> = ({
           disabled={!valid || saving}
           isLoading={saving}
         >
-          Add tag
+          {t("images.tag.title")}
         </Button>
       </div>
     </ModalShell>

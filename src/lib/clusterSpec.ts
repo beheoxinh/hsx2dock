@@ -5,6 +5,7 @@
  * the authority (its preview `errors` decide whether a cluster can be made).
  */
 import type { ClusterPreset, ClusterSpec, HostMountSpec, PortMappingSpec } from "../types";
+import { t } from "../i18n/core.ts";
 
 export const MAX_NODES = 10;
 export const CONTROL_PLANE_OPTIONS = [1, 3, 5] as const;
@@ -14,6 +15,9 @@ export const RESERVED_HOST_PORTS = { min: 16443, max: 16999 } as const;
 export const UNFORWARDED_HOST_PORTS = { min: 32768, max: 60999 } as const;
 export const PORT_RANGE_HINT =
   "Host ports 16443–16999 are reserved; 32768–60999 are not forwarded to the host.";
+export function portRangeHint(): string {
+  return t("kubernetes.lib.spec.portRangeHint");
+}
 /** Rough working-set estimate per kind node, shown as a hint only. */
 export const RAM_PER_NODE_GB = 1.5;
 export const LOCAL_REGISTRY_HOST = "localhost:5001";
@@ -121,33 +125,35 @@ export function presetFromSpec(name: string, description: string, spec: ClusterS
 
 export function validateClusterName(name: string): string | null {
   const value = name.trim();
-  if (!value) return "Name is required.";
+  if (!value) return t("kubernetes.lib.spec.nameRequired");
   // Mirrors `check_cluster_name` in kind.rs: the name reaches kind arguments
   // and node-state paths.
   if (!NAME_PATTERN.test(value) || value.includes("..")) {
-    return "Use lowercase letters, digits, '-' and '.', starting with a letter or digit.";
+    return t("kubernetes.lib.spec.namePattern");
   }
-  if (value.length > 50) return "At most 50 characters.";
+  if (value.length > 50) return t("kubernetes.lib.spec.nameMax");
   return null;
 }
 
 export function validatePresetName(name: string): string | null {
   const trimmed = name.trim();
-  if (!trimmed) return "Preset name is required.";
-  if (trimmed.length > 60) return "Preset name must be 1–60 characters.";
+  if (!trimmed) return t("kubernetes.lib.spec.presetNameRequired");
+  if (trimmed.length > 60) return t("kubernetes.lib.spec.presetNameLength");
   return null;
 }
 
 export function validateImage(image: string | null): string | null {
   if (image === null) return null;
   if (!image || image.length > 255 || /[\s"'\\]/.test(image)) {
-    return "Node image is not a valid image reference.";
+    return t("kubernetes.lib.spec.imageInvalid");
   }
   return null;
 }
 
 export function validateContainerPort(port: number): string | null {
-  return Number.isInteger(port) && port >= 1 && port <= 65535 ? null : "Port must be 1–65535.";
+  return Number.isInteger(port) && port >= 1 && port <= 65535
+    ? null
+    : t("kubernetes.lib.spec.portRange");
 }
 
 /** Host port check; the reserved and unforwarded ranges get a specific message. */
@@ -155,10 +161,10 @@ export function validateHostPort(port: number): string | null {
   const base = validateContainerPort(port);
   if (base) return base;
   if (port >= RESERVED_HOST_PORTS.min && port <= RESERVED_HOST_PORTS.max) {
-    return "Port is reserved by the app (16443–16999).";
+    return t("kubernetes.lib.spec.portReserved");
   }
   if (port >= UNFORWARDED_HOST_PORTS.min && port <= UNFORWARDED_HOST_PORTS.max) {
-    return "Port is not forwarded to the host (32768–60999).";
+    return t("kubernetes.lib.spec.portUnforwarded");
   }
   return null;
 }
@@ -169,38 +175,40 @@ export function validateCidr(cidr: string | null): string | null {
   if (!value) return null;
   const slash = value.indexOf("/");
   if (slash <= 0 || slash === value.length - 1 || value.indexOf("/", slash + 1) !== -1) {
-    return "Use IPv4 or IPv6 CIDR notation, e.g. 10.244.0.0/16 or fd00:10:244::/56.";
+    return t("kubernetes.lib.spec.cidrFormat");
   }
   const ip = value.slice(0, slash);
   const lenStr = value.slice(slash + 1);
   if (!/^\d+$/.test(lenStr)) {
-    return "Use IPv4 or IPv6 CIDR notation, e.g. 10.244.0.0/16 or fd00:10:244::/56.";
+    return t("kubernetes.lib.spec.cidrFormat");
   }
   const prefix = Number(lenStr);
   if (IPV4_PATTERN.test(ip)) {
-    if (!isValidIpv4(ip) || prefix > 32) return "Not a valid IPv4 CIDR.";
+    if (!isValidIpv4(ip) || prefix > 32) return t("kubernetes.lib.spec.cidrIpv4Invalid");
     return null;
   }
   if (ip.includes(":")) {
-    if (!isValidIpv6(ip) || prefix > 128) return "Not a valid IPv6 CIDR.";
+    if (!isValidIpv6(ip) || prefix > 128) return t("kubernetes.lib.spec.cidrIpv6Invalid");
     return null;
   }
-  return "Use IPv4 or IPv6 CIDR notation, e.g. 10.244.0.0/16 or fd00:10:244::/56.";
+  return t("kubernetes.lib.spec.cidrFormat");
 }
 
 export function validateFeatureGate(gate: string): string | null {
-  return FEATURE_GATE_PATTERN.test(gate.trim()) ? null : "Use Name=true or Name=false.";
+  return FEATURE_GATE_PATTERN.test(gate.trim())
+    ? null
+    : t("kubernetes.lib.spec.featureGateFormat");
 }
 
 export function validateMount(mount: HostMountSpec): string | null {
   const host = mount.hostPath.trim();
-  if (!host) return "Host path is required.";
+  if (!host) return t("kubernetes.lib.spec.mountHostRequired");
   if (!(host.startsWith("/") || /^[A-Za-z]:[\\/]/.test(host)) || mount.hostPath.includes("..")) {
-    return "Host path must be absolute.";
+    return t("kubernetes.lib.spec.mountHostAbsolute");
   }
   const target = mount.containerPath.trim();
   if (!target.startsWith("/") || mount.containerPath.includes("..") || target === "/") {
-    return "Container path must be absolute.";
+    return t("kubernetes.lib.spec.mountContainerAbsolute");
   }
   if (
     target === "/var/lib/containerd" ||
@@ -208,7 +216,7 @@ export function validateMount(mount: HostMountSpec): string | null {
     target === "/etc/kubernetes" ||
     target.startsWith("/etc/kubernetes/")
   ) {
-    return `${mount.containerPath} is managed by the app.`;
+    return t("kubernetes.lib.spec.mountManaged", { path: mount.containerPath });
   }
   return null;
 }
@@ -222,23 +230,25 @@ export function validateSpec(spec: ClusterSpec): string[] {
   const imageIssue = validateImage(spec.image);
   if (imageIssue) issues.push(imageIssue);
   if (!(CONTROL_PLANE_OPTIONS as readonly number[]).includes(spec.controlPlanes)) {
-    issues.push("Control planes must be 1, 3 or 5.");
+    issues.push(t("kubernetes.lib.spec.controlPlanesInvalid"));
   }
-  if (totalNodes(spec) > MAX_NODES) issues.push(`At most ${MAX_NODES} nodes in total.`);
+  if (totalNodes(spec) > MAX_NODES) {
+    issues.push(t("kubernetes.lib.spec.maxNodes", { max: MAX_NODES }));
+  }
   if (spec.ingress) {
     for (const port of [spec.ingressHttpPort, spec.ingressHttpsPort]) {
       const issue = validateHostPort(port);
-      if (issue) issues.push(`Ingress port ${port}: ${issue}`);
+      if (issue) issues.push(t("kubernetes.lib.spec.ingressPortIssue", { port, issue }));
     }
   }
   spec.portMappings.forEach((p, i) => {
     const c = validateContainerPort(p.containerPort);
-    if (c) issues.push(`Port mapping ${i + 1} container port: ${c}`);
+    if (c) issues.push(t("kubernetes.lib.spec.portMappingContainerIssue", { index: i + 1, issue: c }));
     if (!PROTOCOLS.has((p.protocol ?? "").toUpperCase())) {
-      issues.push(`Port mapping ${i + 1} protocol must be TCP, UDP or SCTP.`);
+      issues.push(t("kubernetes.lib.spec.portMappingProtocolInvalid", { index: i + 1 }));
     }
     const h = validateHostPort(p.hostPort);
-    if (h) issues.push(`Port mapping ${i + 1} host port: ${h}`);
+    if (h) issues.push(t("kubernetes.lib.spec.portMappingHostIssue", { index: i + 1, issue: h }));
   });
   const hostPorts: { port: number; proto: string }[] = [
     ...(spec.ingress
@@ -255,27 +265,34 @@ export function validateSpec(spec: ClusterSpec): string[] {
   const seen = new Set<string>();
   for (const { port, proto } of hostPorts) {
     const key = `${port}/${proto}`;
-    if (seen.has(key)) issues.push(`Host port ${port} is used more than once (${proto}).`);
+    if (seen.has(key)) {
+      issues.push(t("kubernetes.lib.spec.hostPortDuplicate", { port, proto }));
+    }
     seen.add(key);
   }
   const podIssue = validateCidr(spec.podSubnet);
-  if (podIssue) issues.push(`Pod subnet: ${podIssue}`);
+  if (podIssue) issues.push(t("kubernetes.lib.spec.podSubnetIssue", { issue: podIssue }));
   const svcIssue = validateCidr(spec.serviceSubnet);
-  if (svcIssue) issues.push(`Service subnet: ${svcIssue}`);
+  if (svcIssue) issues.push(t("kubernetes.lib.spec.serviceSubnetIssue", { issue: svcIssue }));
   spec.featureGates.forEach((g) => {
     const issue = validateFeatureGate(g);
-    if (issue) issues.push(`Feature gate "${g}": ${issue}`);
+    if (issue) issues.push(t("kubernetes.lib.spec.featureGateIssue", { gate: g, issue }));
   });
   const mountTargets = new Set<string>();
   spec.mounts.forEach((m, i) => {
     const issue = validateMount(m);
     if (issue) {
-      issues.push(`Mount ${i + 1}: ${issue}`);
+      issues.push(t("kubernetes.lib.spec.mountIssue", { index: i + 1, issue }));
       return;
     }
     const norm = m.containerPath.trim().replace(/\/+$/, "");
     if (mountTargets.has(norm)) {
-      issues.push(`Mount ${i + 1}: container path ${m.containerPath} is used twice.`);
+      issues.push(
+        t("kubernetes.lib.spec.mountContainerDuplicate", {
+          index: i + 1,
+          path: m.containerPath,
+        })
+      );
     } else {
       mountTargets.add(norm);
     }

@@ -4,6 +4,7 @@
  * helpers the form needs for remote contexts and platform emulation.
  */
 import type { BinfmtStatus, BuildProject } from "../types";
+import { t } from "../i18n/core.ts";
 
 /** Tokens a tag template may use; the backend expands them (local time). */
 export const TAG_TOKENS = ["git-sha", "git-branch", "date", "time", "datetime", "timestamp", "project"] as const;
@@ -162,8 +163,8 @@ function isValidIpv6Literal(addr: string): boolean {
 
 /** Mirrors Rust `buildx::validate_image_ref` (including IPv6 `[::1]` registry hosts). */
 export function validateImageRef(ref: string): string | null {
-  if (!ref || ref.length > 255) return `Invalid tag '${ref}': length must be 1–255.`;
-  if (ref.includes("@")) return `Invalid tag '${ref}': digests cannot be used as build tags.`;
+  if (!ref || ref.length > 255) return t("builder.validate.tagLength", { ref });
+  if (ref.includes("@")) return t("builder.validate.tagDigest", { ref });
   const slashIdx = ref.lastIndexOf("/");
   const afterSlash = slashIdx >= 0 ? slashIdx + 1 : 0;
   const colonInTail = ref.indexOf(":", afterSlash);
@@ -175,15 +176,15 @@ export function validateImageRef(ref: string): string | null {
     tag = ref.slice(lastColon + 1);
   }
   if (tag !== null) {
-    if (!tag || tag.length > 128) return `Invalid tag '${ref}': the tag part must be 1–128 characters.`;
+    if (!tag || tag.length > 128) return t("builder.validate.tagPartLength", { ref });
     if (/^[.-]/.test(tag) || !/^[A-Za-z0-9_.-]+$/.test(tag)) {
-      return `Invalid tag '${ref}': the tag part allows letters, digits, '_', '.' and '-' and cannot start with '.' or '-'.`;
+      return t("builder.validate.tagPartChars", { ref });
     }
   }
   const parts = name.split("/");
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
-    if (!part) return `Invalid tag '${ref}': empty path component.`;
+    if (!part) return t("builder.validate.tagEmptyComponent", { ref });
     const isHost =
       i === 0 &&
       parts.length > 1 &&
@@ -191,25 +192,25 @@ export function validateImageRef(ref: string): string | null {
     if (isHost) {
       if (part.startsWith("[")) {
         const close = part.indexOf("]");
-        if (close < 0) return `Invalid tag '${ref}': invalid IPv6 registry host.`;
+        if (close < 0) return t("builder.validate.tagIpv6Host", { ref });
         const addr = part.slice(1, close);
         const rest = part.slice(close + 1);
-        if (!isValidIpv6Literal(addr)) return `Invalid tag '${ref}': invalid IPv6 registry host.`;
+        if (!isValidIpv6Literal(addr)) return t("builder.validate.tagIpv6Host", { ref });
         if (rest) {
-          if (!/^:\d+$/.test(rest)) return `Invalid tag '${ref}': invalid registry host port.`;
+          if (!/^:\d+$/.test(rest)) return t("builder.validate.tagHostPort", { ref });
           const port = Number(rest.slice(1));
-          if (!Number.isInteger(port) || port > 65535) return `Invalid tag '${ref}': invalid registry host port.`;
+          if (!Number.isInteger(port) || port > 65535) return t("builder.validate.tagHostPort", { ref });
         }
         continue;
       }
-      if (!/^[A-Za-z0-9.:-]+$/.test(part)) return `Invalid tag '${ref}': invalid registry host.`;
+      if (!/^[A-Za-z0-9.:-]+$/.test(part)) return t("builder.validate.tagHost", { ref });
       continue;
     }
     if (!/^[a-z0-9._-]+$/.test(part)) {
-      return `Invalid tag '${ref}': repository names must be lowercase letters, digits, '.', '_' or '-'.`;
+      return t("builder.validate.tagRepoChars", { ref });
     }
     if (!/^[a-z0-9].*[a-z0-9]$|^[a-z0-9]$/.test(part)) {
-      return `Invalid tag '${ref}': path components must start and end with a letter or digit.`;
+      return t("builder.validate.tagComponentBounds", { ref });
     }
   }
   return null;
@@ -217,7 +218,7 @@ export function validateImageRef(ref: string): string | null {
 
 function validateTagTemplate(template: string, projectName: string): string | null {
   const tpl = template.trim();
-  if (!tpl) return "Empty tag.";
+  if (!tpl) return t("builder.validate.emptyTag");
   let out = "";
   let rest = tpl;
   while (true) {
@@ -229,7 +230,7 @@ function validateTagTemplate(template: string, projectName: string): string | nu
     out += rest.slice(0, open);
     const after = rest.slice(open + 1);
     const close = after.indexOf("}");
-    if (close === -1) return `Unclosed '{' in tag '${tpl}'.`;
+    if (close === -1) return t("builder.validate.unclosedBrace", { tpl });
     const token = after.slice(0, close);
     const proj =
       projectName
@@ -245,7 +246,7 @@ function validateTagTemplate(template: string, projectName: string): string | nu
       timestamp: "1700000000",
       project: proj,
     };
-    if (!(token in sample)) return `Unknown token {${token}}.`;
+    if (!(token in sample)) return t("builder.validate.unknownToken", { token });
     out += sample[token];
     rest = after.slice(close + 1);
   }
@@ -261,23 +262,23 @@ export function validateProject(p: BuildProject): ProjectErrors {
   const e: ProjectErrors = {};
   const remote = isRemoteContext(p.context_dir);
   const isBake = p.kind === "bake";
-  const tags = p.tags.map((t) => t.trim()).filter(Boolean);
+  const tags = p.tags.map((tag) => tag.trim()).filter(Boolean);
 
-  if (!p.name.trim()) e.name = "Name is required.";
-  if (!p.context_dir.trim()) e.context_dir = "Choose a build context folder.";
+  if (!p.name.trim()) e.name = t("builder.validate.nameRequired");
+  if (!p.context_dir.trim()) e.context_dir = t("builder.validate.contextRequired");
 
   if (!isBake) {
     const df = p.dockerfile.trim();
-    if (!df) e.dockerfile = "Dockerfile path is required.";
-    else if (isAbsolute(df) || hasParentSegment(df)) e.dockerfile = "Use a path relative to the context.";
+    if (!df) e.dockerfile = t("builder.validate.dockerfileRequired");
+    else if (isAbsolute(df) || hasParentSegment(df)) e.dockerfile = t("builder.validate.dockerfileRelative");
   }
-  if (!isBake && tags.length === 0) e.tags = "At least one tag is required.";
+  if (!isBake && tags.length === 0) e.tags = t("builder.validate.tagRequired");
   const unknown = unknownTagTokens(tags);
   if (unknown.length > 0) {
-    e.tags = `Unknown token ${unknown.join(", ")}.`;
+    e.tags = t("builder.validate.unknownTokens", { tokens: unknown.join(", ") });
   } else {
-    for (const t of tags) {
-      const tagErr = validateTagTemplate(t, p.name);
+    for (const tag of tags) {
+      const tagErr = validateTagTemplate(tag, p.name);
       if (tagErr) {
         e.tags = tagErr;
         break;
@@ -285,65 +286,65 @@ export function validateProject(p: BuildProject): ProjectErrors {
     }
   }
 
-  if (remote && isBake) e.bake = "Remote contexts cannot use bake files.";
+  if (remote && isBake) e.bake = t("builder.validate.remoteBake");
   if (isBake && p.bake_files.some((f) => isAbsolute(f.trim()) || hasParentSegment(f.trim()) || f.trim() === "")) {
-    e.bake = "Bake files are relative to the context and cannot be empty.";
-  } else if (isBake && p.bake_targets.some((t) => !BAKE_TARGET_RE.test(t.trim()))) {
-    e.bake = "Bake target names must start with a letter or digit and use only letters, digits, '_', '.' or '-'.";
+    e.bake = t("builder.validate.bakeFilesRelative");
+  } else if (isBake && p.bake_targets.some((bt) => !BAKE_TARGET_RE.test(bt.trim()))) {
+    e.bake = t("builder.validate.bakeTargets");
   }
 
   const badPlatform = p.platforms.find((x) => !PLATFORM_RE.test(x.trim()));
-  if (badPlatform) e.platforms = `Not a platform: ${badPlatform}.`;
+  if (badPlatform) e.platforms = t("builder.validate.badPlatform", { platform: badPlatform });
 
   if (!isBake) {
     const keys = p.build_args.map((a) => a.key.trim());
-    if (keys.some((k) => k === "")) e.build_args = "Every build argument needs a name.";
+    if (keys.some((k) => k === "")) e.build_args = t("builder.validate.argNameRequired");
     else if (keys.some((k) => !BUILD_ARG_NAME_RE.test(k))) {
-      e.build_args = "Build argument names may only use letters, digits and '_'.";
-    } else if (duplicates(keys)) e.build_args = "Build argument names must be unique.";
+      e.build_args = t("builder.validate.argNameChars");
+    } else if (duplicates(keys)) e.build_args = t("builder.validate.argNameUnique");
 
-    if (!["", "default", "host", "none"].includes(p.network)) e.network = "Unknown network mode.";
+    if (!["", "default", "host", "none"].includes(p.network)) e.network = t("builder.validate.networkUnknown");
 
     const secretIds = p.secrets.map((s) => s.id.trim());
     if (secretIds.some((id) => !SECRET_ID_RE.test(id))) {
-      e.secrets = "Each secret id may only use letters, digits, '_', '-' and '.'.";
+      e.secrets = t("builder.validate.secretIdChars");
     } else if (duplicates(secretIds)) {
-      e.secrets = "Secret ids must be unique.";
+      e.secrets = t("builder.validate.secretIdUnique");
     } else if (p.secrets.some((s) => (s.source === "file" ? !isAbsolute(s.value.trim()) : !ENV_NAME_RE.test(s.value.trim())))) {
-      e.secrets = "File secrets need an absolute path; env secrets need a variable name.";
+      e.secrets = t("builder.validate.secretValueInvalid");
     }
 
-    if (p.add_hosts.some((h) => !ADD_HOST_RE.test(h.trim()))) e.add_hosts = "Use name:ip or name:host-gateway.";
+    if (p.add_hosts.some((h) => !ADD_HOST_RE.test(h.trim()))) e.add_hosts = t("builder.validate.addHostInvalid");
     const labelKeys = p.labels.map((l) => l.key.trim());
-    if (labelKeys.some((k) => k === "")) e.labels = "Every label needs a key.";
-    else if (labelKeys.some((k) => /\s/.test(k) || k.includes("="))) e.labels = "Label keys cannot contain spaces or '='.";
-    else if (duplicates(labelKeys)) e.labels = "Label keys must be unique.";
-    if (p.shm_size.trim() && !SHM_SIZE_RE.test(p.shm_size.trim())) e.shm_size = "Use a number with an optional b, k, m or g.";
-    if (p.ulimits.some((u) => !ULIMIT_RE.test(u.trim()))) e.ulimits = "Use name=soft or name=soft:hard (or -1), e.g. nofile=1024:2048.";
+    if (labelKeys.some((k) => k === "")) e.labels = t("builder.validate.labelKeyRequired");
+    else if (labelKeys.some((k) => /\s/.test(k) || k.includes("="))) e.labels = t("builder.validate.labelKeyChars");
+    else if (duplicates(labelKeys)) e.labels = t("builder.validate.labelKeyUnique");
+    if (p.shm_size.trim() && !SHM_SIZE_RE.test(p.shm_size.trim())) e.shm_size = t("builder.validate.shmSizeInvalid");
+    if (p.ulimits.some((u) => !ULIMIT_RE.test(u.trim()))) e.ulimits = t("builder.validate.ulimitInvalid");
     if ([...p.cache_from, ...p.cache_to].some((c) => c.trim() && !CACHE_SPEC_RE.test(c.trim()))) {
-      e.cache = "Cache specs start with type=, e.g. type=registry,ref=reg/app:cache.";
+      e.cache = t("builder.validate.cacheSpecInvalid");
     }
   }
 
   if (p.output === "oci" || p.output === "tar") {
-    if (isBake) e.output = "Bake builds can only load or push.";
-    if (!isAbsolute(p.output_dest.trim())) e.output_dest = "Give an absolute file path for this output.";
+    if (isBake) e.output = t("builder.validate.bakeOutput");
+    if (!isAbsolute(p.output_dest.trim())) e.output_dest = t("builder.validate.outputDestAbs");
   }
   if (p.push_after && (p.output !== "load" || tags.length === 0)) {
-    e.push_after = "Push after build needs the load output and at least one tag.";
+    e.push_after = t("builder.validate.pushAfterInvalid");
   }
   if (p.kind_cluster && (p.output !== "load" || tags.length === 0)) {
-    e.kind_cluster = "Loading into kind needs the load output and a tag.";
+    e.kind_cluster = t("builder.validate.kindClusterInvalid");
   }
   if ((p.compose_file.trim() === "") !== (p.compose_service.trim() === "")) {
-    e.compose = "Pick both a compose file and a service, or neither.";
+    e.compose = t("builder.validate.composePair");
   } else if (p.compose_file && tags.length === 0) {
-    e.compose = "Attaching to a compose service needs a tag.";
+    e.compose = t("builder.validate.composeNeedsTag");
   }
 
-  if (remote && p.watch) e.watch = "Remote contexts cannot be watched.";
+  if (remote && p.watch) e.watch = t("builder.validate.remoteWatch");
   if (!Number.isInteger(p.watch_debounce_ms) || p.watch_debounce_ms < 300 || p.watch_debounce_ms > 60000) {
-    e.watch_debounce_ms = "Debounce must be between 300 and 60000 ms.";
+    e.watch_debounce_ms = t("builder.validate.watchDebounce");
   }
   return e;
 }

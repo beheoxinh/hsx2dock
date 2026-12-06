@@ -1,6 +1,7 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import { setGatewayRoutes, useContainerStore } from "../lib/containerStore";
 import { findMappedContainer, mappedTargetDrift } from "../lib/gatewayDrift";
+import { useTranslation } from "../i18n";
 import {
   Globe,
   ShieldCheck,
@@ -56,21 +57,23 @@ const buildRouteUrl = (
   const effectivePath = rawPath && !rawPath.startsWith("/") ? `/${rawPath}` : rawPath;
   return `https://${host}${portSuffix}${effectivePath}`;
 };
-type RouteSortKey = (typeof ROUTE_SORT_KEYS)[number];
-const ROUTE_SORT_OPTIONS: { key: RouteSortKey; label: string }[] = [
-  { key: "domain", label: "domain" },
-  { key: "type", label: "type" },
-  { key: "container", label: "container" },
-  { key: "status", label: "status" },
-  { key: "target", label: "target" },
-];
-
 interface GatewayPageProps {
   daemonState: DaemonState;
 }
 
 export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
+  const { t } = useTranslation();
   const toast = useToast();
+  const routeSortOptions = useMemo(
+    () => [
+      { key: "domain" as const, label: t("gateway.sort.domain") },
+      { key: "type" as const, label: t("gateway.sort.type") },
+      { key: "container" as const, label: t("gateway.sort.container") },
+      { key: "status" as const, label: t("gateway.sort.status") },
+      { key: "target" as const, label: t("gateway.sort.target") },
+    ],
+    [t]
+  );
   const [status, setStatus] = useState<CaddyInstallStatus | null>(null);
   const [routes, setRoutes] = useState<GatewayRoute[]>([]);
   const [hostsSync, setHostsSync] = useState<HostsSyncStatus | null>(null);
@@ -152,7 +155,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
     } catch (err) {
       const msg = String(err);
       setLoadError(msg);
-      toast.error("Failed to load Gateway state", msg);
+      toast.error(t("gateway.loadError.toastTitle"), msg);
     } finally {
       setLoading(false);
     }
@@ -169,11 +172,12 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
       events.onGatewayRoutesPruned((p) => {
         setRoutes(p.routes);
         setGatewayRoutes(p.routes);
+        const domains = p.removed.map((r) => r.domain).join(", ");
         toast.info(
-          "Orphaned routes cleared",
-          `${p.removed.length} route${p.removed.length === 1 ? "" : "s"} removed: ${p.removed
-            .map((r) => r.domain)
-            .join(", ")}`
+          t("gateway.orphans.prunedTitle"),
+          p.removed.length === 1
+            ? t("gateway.orphans.prunedBodyOne", { domains })
+            : t("gateway.orphans.prunedBodyMany", { count: p.removed.length, domains })
         );
         api.checkHostsSync().then(setHostsSync).catch(() => {});
       })
@@ -281,9 +285,9 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
     const updated = routes.map((r) => (r.id === route.id ? { ...r, target } : r));
     try {
       await commitRoutes(updated);
-      toast.success("Target updated", `${route.domain} now proxies to ${target}.`);
+      toast.success(t("gateway.fixTarget.successTitle"), t("gateway.fixTarget.successBody", { domain: route.domain, target }));
     } catch (err) {
-      toast.error("Could not update the target", String(err));
+      toast.error(t("gateway.fixTarget.errorTitle"), String(err));
     }
   };
 
@@ -294,12 +298,12 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
       const next = !status.running;
       await api.toggleGateway(next);
       toast.success(
-        next ? "Gateway Started" : "Gateway Stopped",
-        next ? "Caddy reverse proxy is now listening" : "Caddy process stopped"
+        next ? t("gateway.toggle.startedTitle") : t("gateway.toggle.stoppedTitle"),
+        next ? t("gateway.toggle.startedBody") : t("gateway.toggle.stoppedBody")
       );
       await fetchData();
     } catch (err) {
-      toast.error("Gateway toggle failed", String(err));
+      toast.error(t("gateway.toggle.errorTitle"), String(err));
     } finally {
       setActionInProgress(null);
     }
@@ -309,10 +313,10 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
     try {
       setActionInProgress("trust");
       await api.trustGatewayCa();
-      toast.success("Root CA Trusted", "Caddy local root certificate was installed to system trust store.");
+      toast.success(t("gateway.trustCa.successTitle"), t("gateway.trustCa.successBody"));
       await fetchData();
     } catch (err) {
-      toast.error("Trust CA Failed", String(err));
+      toast.error(t("gateway.trustCa.errorTitle"), String(err));
     } finally {
       setActionInProgress(null);
     }
@@ -322,10 +326,10 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
     try {
       setActionInProgress("hosts");
       await api.syncHostsFile();
-      toast.success("Hosts File Updated", "/etc/hosts was synced with active virtual domains.");
+      toast.success(t("gateway.syncHosts.successTitle"), t("gateway.syncHosts.successBody"));
       await fetchData();
     } catch (err) {
-      toast.error("Sync Hosts Failed", String(err));
+      toast.error(t("gateway.syncHosts.errorTitle"), String(err));
     } finally {
       setActionInProgress(null);
     }
@@ -338,13 +342,13 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
       await api.setGatewayAutoClearOrphans(next);
       setStatus({ ...status, auto_clear_orphans: next });
       toast.info(
-        "Auto-clear updated",
+        t("gateway.autoClear.toastTitle"),
         next
-          ? "Routes of deleted containers are removed automatically (after a 90s grace period)"
-          : "Routes of deleted containers are kept"
+          ? t("gateway.autoClear.enabledBody")
+          : t("gateway.autoClear.disabledBody")
       );
     } catch (err) {
-      toast.error("Failed to update auto-clear", String(err));
+      toast.error(t("gateway.autoClear.errorTitle"), String(err));
     }
   };
 
@@ -355,14 +359,14 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
       setRoutes(res.routes);
       setGatewayRoutes(res.routes);
       toast.success(
-        "Orphaned routes cleared",
+        t("gateway.orphans.clearedTitle"),
         res.removed.length
-          ? `Removed ${res.removed.map((r) => r.domain).join(", ")}`
-          : "No route points at a deleted container"
+          ? t("gateway.orphans.clearedRemoved", { domains: res.removed.map((r) => r.domain).join(", ") })
+          : t("gateway.orphans.clearedNone")
       );
       api.checkHostsSync().then(setHostsSync).catch(() => {});
     } catch (err) {
-      toast.error("Could not clear orphaned routes", String(err));
+      toast.error(t("gateway.orphans.errorTitle"), String(err));
     } finally {
       setActionInProgress(null);
     }
@@ -375,11 +379,11 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
       await api.setGatewayAutoStart(next);
       setStatus({ ...status, auto_start: next });
       toast.info(
-        "Auto-start updated",
-        next ? "Gateway will automatically start with Hsx2Dock" : "Gateway auto-start disabled"
+        t("gateway.autoStart.toastTitle"),
+        next ? t("gateway.autoStart.enabledBody") : t("gateway.autoStart.disabledBody")
       );
     } catch (err) {
-      toast.error("Failed to update auto-start", String(err));
+      toast.error(t("gateway.autoStart.errorTitle"), String(err));
     }
   };
 
@@ -389,9 +393,9 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
     );
     try {
       await commitRoutes(updated);
-      toast.info("Route Updated", "Gateway route toggle saved.");
+      toast.info(t("gateway.route.updatedTitle"), t("gateway.route.updatedBody"));
     } catch (err) {
-      toast.error("Failed to update route", String(err));
+      toast.error(t("gateway.route.updateErrorTitle"), String(err));
     }
   };
 
@@ -399,12 +403,12 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
     const updated = routes.filter((r) => r.id !== routeId);
     try {
       await commitRoutes(updated);
-      toast.success("Route Deleted", "Virtual domain mapping removed.");
+      toast.success(t("gateway.route.deletedTitle"), t("gateway.route.deletedBody"));
       // Auto check hosts sync after deletion
       const hs = await api.checkHostsSync();
       setHostsSync(hs);
     } catch (err) {
-      toast.error("Failed to delete route", String(err));
+      toast.error(t("gateway.route.deleteErrorTitle"), String(err));
     }
   };
 
@@ -412,7 +416,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
     e.preventDefault();
     const finalDomain = getFullDomain();
     if (!finalDomain || !formTarget.trim()) {
-      toast.error("Validation error", "Domain and Target are required.");
+      toast.error(t("gateway.route.validationTitle"), t("gateway.route.validationBody"));
       return;
     }
 
@@ -448,11 +452,11 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
       await commitRoutes(updated);
       setIsModalOpen(false);
       setEditingRoute(null);
-      toast.success("Route Saved", `Mapping for ${cleanDomain} saved.`);
+      toast.success(t("gateway.route.savedTitle"), t("gateway.route.savedBody", { domain: cleanDomain }));
       const hs = await api.checkHostsSync();
       setHostsSync(hs);
     } catch (err) {
-      toast.error("Save Route Failed", String(err));
+      toast.error(t("gateway.route.saveErrorTitle"), String(err));
     }
   };
 
@@ -488,17 +492,17 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
             </div>
             <div>
               <h1 className="text-xl font-semibold tracking-tight text-zinc-100 flex items-center gap-2">
-                HTTPS Gateway & Local Proxy
+                {t("gateway.title")}
                 {status?.running && (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-none text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
                     {/* Static on purpose: an endless pulse repaints the webview every frame. */}
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                    Active
+                    {t("gateway.activeBadge")}
                   </span>
                 )}
               </h1>
               <p className="text-xs text-zinc-400 mt-0.5">
-                Caddy-powered automated SSL reverse proxy for local container services and custom virtual domains.
+                {t("gateway.subtitle")}
               </p>
             </div>
           </div>
@@ -513,7 +517,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
             className="text-xs gap-1.5 border-zinc-800 bg-zinc-900/60 hover:bg-zinc-800 text-zinc-300"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
-            Refresh
+            {t("common.app.refresh")}
           </Button>
 
           <Button
@@ -522,7 +526,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
             disabled={!status?.installed || actionInProgress === "toggle"}
             title={
               !status?.installed
-                ? "Install Caddy in Settings → Tools & Runtime before starting the gateway"
+                ? t("gateway.installTooltip")
                 : undefined
             }
             className={`text-xs gap-1.5 font-medium ${
@@ -532,7 +536,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
             }`}
           >
             <Power className="w-3.5 h-3.5" />
-            {status?.running ? "Stop Gateway" : "Start Gateway"}
+            {status?.running ? t("gateway.stopButton") : t("gateway.startButton")}
           </Button>
         </div>
       </div>
@@ -544,29 +548,31 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
           <div className="flex items-center justify-between text-xs text-zinc-400">
             <span className="flex items-center gap-1.5 font-medium text-zinc-300">
               <Server className="w-4 h-4 text-violet-400" />
-              Caddy Supervisor
+              {t("gateway.card.supervisorTitle")}
             </span>
             <span className="font-mono text-[11px] text-zinc-500">
-              {status?.installed ? `v${status.version || status.latest}` : "Not installed"}
+              {status?.installed ? `v${status.version || status.latest}` : t("gateway.card.notInstalled")}
             </span>
           </div>
 
           <div className="flex items-baseline justify-between pt-1">
             <div className="text-sm font-medium">
               {!status?.installed ? (
-                <span className="text-amber-400">Caddy not installed</span>
+                <span className="text-amber-400">{t("gateway.card.caddyNotInstalled")}</span>
               ) : status?.running ? (
-                <span className="text-emerald-400">Listening on :{status?.http_port} & :{status?.https_port}</span>
+                <span className="text-emerald-400">
+                  {t("gateway.card.listening", { http: status?.http_port, https: status?.https_port })}
+                </span>
               ) : (
-                <span className="text-zinc-500">Inactive</span>
+                <span className="text-zinc-500">{t("gateway.card.inactive")}</span>
               )}
             </div>
-            <span className="text-xs font-mono text-zinc-500">Admin: 127.0.0.1:2019</span>
+            <span className="text-xs font-mono text-zinc-500">{t("gateway.card.adminLabel")}</span>
           </div>
 
           <div className="text-[11px] text-zinc-500 flex items-center justify-between border-t border-zinc-800/60 pt-2">
             <span className="flex items-center gap-1.5">
-              <span>{status?.installed ? "Auto-start with app" : "Install in Settings → Tools & Runtime"}</span>
+              <span>{status?.installed ? t("gateway.card.autoStartLabel") : t("gateway.card.installHint")}</span>
             </span>
             <button
               type="button"
@@ -578,7 +584,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                   : "bg-zinc-800 text-zinc-400 border border-zinc-700"
               }`}
             >
-              {status?.auto_start ? "Enabled" : "Disabled"}
+              {status?.auto_start ? t("common.app.enabled") : t("common.app.disabled")}
             </button>
           </div>
         </div>
@@ -592,20 +598,20 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
               ) : (
                 <ShieldAlert className="w-4 h-4 text-amber-400" />
               )}
-              SSL Root Authority
+              {t("gateway.card.sslTitle")}
             </span>
-            <span className="text-[11px] font-mono text-zinc-500">Internal CA</span>
+            <span className="text-[11px] font-mono text-zinc-500">{t("gateway.card.internalCa")}</span>
           </div>
 
           <div className="flex items-center justify-between pt-1">
             <div className="text-xs">
               {status?.trusted ? (
                 <span className="text-emerald-400 flex items-center gap-1">
-                  <CheckCircle2 className="w-3.5 h-3.5" /> CA Trusted System-wide
+                  <CheckCircle2 className="w-3.5 h-3.5" /> {t("gateway.card.caTrusted")}
                 </span>
               ) : (
                 <span className="text-amber-400 flex items-center gap-1">
-                  <AlertTriangle className="w-3.5 h-3.5" /> Untrusted Root CA
+                  <AlertTriangle className="w-3.5 h-3.5" /> {t("gateway.card.caUntrusted")}
                 </span>
               )}
             </div>
@@ -616,12 +622,12 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
               disabled={!status?.installed || actionInProgress === "trust"}
               className="text-xs h-7 px-2.5 border-zinc-700 bg-zinc-800/60 hover:bg-zinc-700 text-zinc-200"
             >
-              Trust CA
+              {t("gateway.card.trustCaButton")}
             </Button>
           </div>
 
           <div className="text-[11px] text-zinc-500 border-t border-zinc-800/60 pt-2">
-            Auto generates valid HTTPS certificates for virtual domains.
+            {t("gateway.card.sslDesc")}
           </div>
         </div>
 
@@ -630,21 +636,21 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
           <div className="flex items-center justify-between text-xs text-zinc-400">
             <span className="flex items-center gap-1.5 font-medium text-zinc-300">
               <FileText className="w-4 h-4 text-sky-400" />
-              /etc/hosts Sync
+              {t("gateway.card.hostsTitle")}
             </span>
-            <span className="text-[11px] font-mono text-zinc-500">Local DNS</span>
+            <span className="text-[11px] font-mono text-zinc-500">{t("gateway.card.localDns")}</span>
           </div>
 
           <div className="flex items-center justify-between pt-1">
             <div className="text-xs">
               {hostsSync?.synced ? (
                 <span className="text-emerald-400 flex items-center gap-1">
-                  <CheckCircle2 className="w-3.5 h-3.5" /> Managed Domains Synced
+                  <CheckCircle2 className="w-3.5 h-3.5" /> {t("gateway.card.hostsSynced")}
                 </span>
               ) : (
                 <span className="text-amber-400 flex items-center gap-1">
                   <AlertTriangle className="w-3.5 h-3.5" />
-                  {hostsSync?.managed_domains.length ? "Sync Required" : "Up to date"}
+                  {hostsSync?.managed_domains.length ? t("gateway.card.hostsSyncRequired") : t("gateway.card.hostsUpToDate")}
                 </span>
               )}
             </div>
@@ -656,14 +662,14 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                 disabled={actionInProgress === "hosts" || (hostsSync?.synced && hostsSync.managed_domains.length === 0)}
                 className="text-xs h-7 px-2.5 border-zinc-700 bg-zinc-800/60 hover:bg-zinc-700 text-zinc-200"
               >
-                Sync Hosts
+                {t("gateway.card.syncHostsButton")}
               </Button>
               <Button
                 variant="outline"
                 size="sm"
                 onClick={() => setIsHostsManagerOpen(true)}
                 className="text-xs h-7 px-2 border-zinc-700 bg-zinc-800/60 hover:bg-zinc-700 text-zinc-300"
-                title="Open Advanced /etc/hosts File Manager"
+                title={t("gateway.card.openHostsManagerTooltip")}
               >
                 <Settings className="w-3 h-3" />
               </Button>
@@ -671,13 +677,13 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
           </div>
 
           <div className="text-[11px] text-zinc-500 border-t border-zinc-800/60 pt-2 flex items-center justify-between">
-            <span>{hostsSync?.tampered ? "Tampered externally" : "RFC 6761 .localhost: native"}</span>
+            <span>{hostsSync?.tampered ? t("gateway.card.hostsTampered") : t("gateway.card.hostsNative")}</span>
             <button
               type="button"
               onClick={() => setIsHostsManagerOpen(true)}
               className="text-sky-400 hover:underline"
             >
-              Manage hosts file &rarr;
+              {t("gateway.card.manageHostsLink")}
             </button>
           </div>
         </div>
@@ -688,29 +694,36 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
         <div className="flex items-center justify-between">
           <div>
             <h2 className="text-sm font-semibold tracking-tight text-zinc-200">
-              Active Virtual Domain Routes
+              {t("gateway.routes.title")}
             </h2>
             <p className="text-xs text-zinc-500">
-              Incoming requests to these domains will be automatically routed via HTTPS reverse proxy.
+              {t("gateway.routes.subtitle")}
             </p>
           </div>
 
           <div className="flex items-center gap-2">
           {routes.length > 1 && (
-            <SortControl value={routeSort} options={ROUTE_SORT_OPTIONS} onChange={setRouteSort} label="Sort routes" />
+            <SortControl value={routeSort} options={routeSortOptions} onChange={setRouteSort} label={t("gateway.sort.label")} />
           )}
           {isLocalEndpoint && orphanRoutes.length > 0 && (
             <button
               type="button"
               onClick={handleClearOrphans}
               disabled={actionInProgress === "orphans"}
-              title={`Remove ${orphanRoutes.length} mapped route${orphanRoutes.length === 1 ? "" : "s"} whose container was deleted: ${orphanRoutes
-                .map((r) => `${r.domain} → ${r.container_name}`)
-                .join(", ")}`}
+              title={
+                orphanRoutes.length === 1
+                  ? t("gateway.routes.clearOrphansTooltipOne", {
+                      details: orphanRoutes.map((r) => `${r.domain} → ${r.container_name}`).join(", "),
+                    })
+                  : t("gateway.routes.clearOrphansTooltipMany", {
+                      count: orphanRoutes.length,
+                      details: orphanRoutes.map((r) => `${r.domain} → ${r.container_name}`).join(", "),
+                    })
+              }
               className="flex items-center gap-1.5 h-8 px-3 rounded-none border border-rose-500/30 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20 text-xs font-medium transition disabled:opacity-50"
             >
               <Eraser className="w-3.5 h-3.5" />
-              Clear {orphanRoutes.length} orphaned
+              {t("gateway.routes.clearOrphansButton", { count: orphanRoutes.length })}
             </button>
           )}
           <button
@@ -719,10 +732,10 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
             disabled={!status || !isLocalEndpoint}
             title={
               !isLocalEndpoint
-                ? "Orphan route detection is disabled while a remote endpoint is active"
+                ? t("gateway.routes.autoClearRemoteTooltip")
                 : status?.auto_clear_orphans
-                ? "Auto-clear is ON: mapped routes whose container was deleted are removed after 90s (click to disable)"
-                : "Auto-clear is OFF: routes of deleted containers are kept (click to enable)"
+                ? t("gateway.routes.autoClearOnTooltip")
+                : t("gateway.routes.autoClearOffTooltip")
             }
             className={`flex items-center gap-2 h-8 px-3 rounded-none border text-xs font-medium transition disabled:opacity-50 ${
               status?.auto_clear_orphans
@@ -733,7 +746,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
             <span
               className={`w-2 h-2 rounded-full ${status?.auto_clear_orphans ? "bg-amber-400" : "bg-zinc-600"}`}
             />
-            Auto-clear orphans
+            {t("gateway.routes.autoClearButton")}
           </button>
           <Button
             size="sm"
@@ -754,7 +767,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
             className="text-xs gap-1.5 bg-zinc-100 hover:bg-white text-zinc-900 font-medium"
           >
             <Plus className="w-3.5 h-3.5" />
-            Add Route
+            {t("gateway.routes.addButton")}
           </Button>
           </div>
         </div>
@@ -762,18 +775,18 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
         {loading && routes.length === 0 && <SkeletonList rows={3} actions={3} />}
         {loadError && routes.length === 0 && (
           <div className="p-4 border border-rose-500/30 bg-rose-500/10 rounded-none flex items-center justify-between gap-3 text-xs text-rose-300">
-            <span className="truncate">Could not load gateway routes: {loadError}</span>
+            <span className="truncate">{t("gateway.loadError.inline", { error: loadError })}</span>
             <Button variant="outline" size="sm" onClick={fetchData} className="shrink-0">
-              Retry
+              {t("common.app.retry")}
             </Button>
           </div>
         )}
         {!loading && !loadError && routes.length === 0 ? (
           <div className="p-8 text-center rounded-none border border-dashed border-zinc-800 bg-zinc-900/20 space-y-2">
             <Globe className="w-8 h-8 text-zinc-600 mx-auto" />
-            <div className="text-sm font-medium text-zinc-300">No Virtual Domain Routes</div>
+            <div className="text-sm font-medium text-zinc-300">{t("gateway.routes.emptyTitle")}</div>
             <p className="text-xs text-zinc-500 max-w-sm mx-auto">
-              Map your container ports to custom domains like <code className="text-violet-400">myapp.localhost</code> or <code className="text-violet-400">api.local.dev</code> with zero hassle.
+              {t("gateway.routes.emptyBodyPrefix")} <code className="text-violet-400">myapp.localhost</code> {t("common.app.or")} <code className="text-violet-400">api.local.dev</code> {t("gateway.routes.emptyBodySuffix")}
             </p>
           </div>
         ) : routes.length > 0 ? (
@@ -781,12 +794,12 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
             <table className="w-full text-left text-xs">
               <thead className="bg-zinc-950/60 border-b border-zinc-800/80 text-zinc-400 font-medium">
                 <tr>
-                  <th className="py-2.5 px-4 w-12">Status</th>
-                  <th className="py-2.5 px-4">Type</th>
-                  <th className="py-2.5 px-4">Virtual Domain & Path</th>
-                  <th className="py-2.5 px-4">Upstream Target</th>
-                  <th className="py-2.5 px-4">Container / Group</th>
-                  <th className="py-2.5 px-4 text-right">Actions</th>
+                  <th className="py-2.5 px-4 w-12">{t("gateway.routes.colStatus")}</th>
+                  <th className="py-2.5 px-4">{t("gateway.routes.colType")}</th>
+                  <th className="py-2.5 px-4">{t("gateway.routes.colDomainPath")}</th>
+                  <th className="py-2.5 px-4">{t("gateway.routes.colTarget")}</th>
+                  <th className="py-2.5 px-4">{t("gateway.routes.colContainerGroup")}</th>
+                  <th className="py-2.5 px-4 text-right">{t("gateway.routes.colActions")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/60 text-zinc-300">
@@ -836,12 +849,12 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                         {isMapped ? (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-none text-[10px] font-medium bg-violet-500/10 text-violet-300 border border-violet-500/25">
                             <Box className="w-3 h-3 text-violet-400" />
-                            Mapped
+                            {t("gateway.routes.typeMapped")}
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-none text-[10px] font-medium bg-amber-500/10 text-amber-300 border border-amber-500/25">
                             <Compass className="w-3 h-3 text-amber-400" />
-                            Freeland
+                            {t("gateway.routes.typeFreeland")}
                           </span>
                         )}
                       </td>
@@ -853,7 +866,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                           {r.path && (
                             <span className="px-1.5 py-0.5 rounded-none text-[10px] font-mono bg-zinc-800 border border-zinc-700 text-sky-300">
                               {r.path}
-                              {r.strip_prefix ? " (strip)" : ""}
+                              {r.strip_prefix ? t("gateway.routes.stripSuffix") : ""}
                             </span>
                           )}
                           {r.enabled && status?.running && !isInactive && (
@@ -861,12 +874,12 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                               type="button"
                               onClick={() =>
                                 openExternalUrl(fullUrl).catch((err) =>
-                                  toast.error("Could not open URL", String(err))
+                                  toast.error(t("gateway.route.openUrlError"), String(err))
                                 )
                               }
                               className="text-zinc-500 hover:text-violet-400 transition"
-                              title={`Open ${fullUrl}`}
-                              aria-label={`Open ${fullUrl}`}
+                              title={t("gateway.routes.openUrlTooltip", { url: fullUrl })}
+                              aria-label={t("gateway.routes.openUrlTooltip", { url: fullUrl })}
                             >
                               <ExternalLink className="w-3.5 h-3.5" />
                             </button>
@@ -881,7 +894,11 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                                 className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                                   reachable ? "bg-emerald-400" : "bg-rose-500"
                                 }`}
-                                title={reachable ? "Upstream answers" : "Upstream not answering — the gateway returns 502"}
+                                title={
+                                  reachable
+                                    ? t("gateway.routes.upstreamAnswers")
+                                    : t("gateway.routes.upstreamNotAnsweringTooltip")
+                                }
                               />
                             )}
                             {r.target}
@@ -890,21 +907,21 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                             <span className="inline-flex items-center gap-1.5 font-sans text-[10px] text-amber-300">
                               <AlertTriangle className="w-3 h-3" />
                               {drift.suggestion
-                                ? `container now publishes ${drift.suggestion.split(":").pop()}`
-                                : "port no longer published by the container"}
+                                ? t("gateway.routes.driftPublishes", { port: drift.suggestion.split(":").pop() ?? "" })
+                                : t("gateway.routes.driftNoLongerPublished")}
                               {drift.suggestion && (
                                 <button
                                   type="button"
                                   onClick={() => handleFixTarget(r, drift.suggestion!)}
                                   className="px-1.5 py-0.5 rounded-none border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-200"
                                 >
-                                  Fix
+                                  {t("gateway.routes.fixButton")}
                                 </button>
                               )}
                             </span>
                           )}
                           {!drift.drifted && reachable === false && (
-                            <span className="font-sans text-[10px] text-rose-400">not answering (502)</span>
+                            <span className="font-sans text-[10px] text-rose-400">{t("gateway.routes.notAnswering502")}</span>
                           )}
                         </div>
                       </td>
@@ -926,12 +943,12 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                               </span>
                               {!isLocalEndpoint ? (
                                 <span className="text-[10px] text-zinc-500 font-medium">
-                                  (local)
+                                  {t("gateway.routes.localBadge")}
                                 </span>
                               ) : (
                                 !containerRunning && (
                                   <span className="text-[10px] text-rose-400 font-medium">
-                                    ({targetContainer ? targetContainer.state : allContainers.length > 0 ? "deleted" : "offline"})
+                                    ({targetContainer ? targetContainer.state : allContainers.length > 0 ? t("gateway.routes.deletedBadge") : t("gateway.routes.offlineBadge")})
                                   </span>
                                 )
                               )}
@@ -939,11 +956,11 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                           ) : r.note ? (
                             <span className="text-zinc-300">{r.note}</span>
                           ) : (
-                            <span className="text-zinc-500 italic">Custom Target</span>
+                            <span className="text-zinc-500 italic">{t("gateway.routes.customTarget")}</span>
                           )}
                           {r.group_name && (
                             <span className="text-[10px] text-zinc-500 font-mono">
-                              group: {r.group_name}
+                              {t("gateway.routes.groupPrefix", { group: r.group_name })}
                             </span>
                           )}
                         </div>
@@ -968,7 +985,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                               setIsModalOpen(true);
                             }}
                             className="p-1.5 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 rounded-none transition"
-                            title="Edit Route"
+                            title={t("gateway.routes.editTooltip")}
                           >
                             <Edit2 className="w-3.5 h-3.5" />
                           </button>
@@ -976,7 +993,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                             type="button"
                             onClick={() => handleDeleteRoute(r.id)}
                             className="p-1.5 text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 rounded-none transition"
-                            title="Delete Route"
+                            title={t("gateway.routes.deleteTooltip")}
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -995,12 +1012,12 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
       <div className="p-4 rounded-none border border-zinc-800/80 bg-zinc-900/30 flex items-start gap-3 text-xs text-zinc-400">
         <Info className="w-4 h-4 text-violet-400 shrink-0 mt-0.5" />
         <div className="space-y-1">
-          <div className="font-medium text-zinc-300">How Local HTTPS Routing Works</div>
+          <div className="font-medium text-zinc-300">{t("gateway.callout.title")}</div>
           <p>
-            Any domain ending with <code className="text-zinc-300 font-mono">.localhost</code> (e.g. <code className="text-violet-400 font-mono">api.localhost</code>) automatically resolves to 127.0.0.1 in all modern browsers without needing <code className="text-zinc-300 font-mono">/etc/hosts</code> modifications.
+            {t("gateway.callout.p1a")} <code className="text-zinc-300 font-mono">.localhost</code> {t("gateway.callout.p1b")} <code className="text-violet-400 font-mono">api.localhost</code>{t("gateway.callout.p1c")} <code className="text-zinc-300 font-mono">/etc/hosts</code>{t("gateway.callout.p1d")}
           </p>
           <p>
-            For custom top-level domains like <code className="text-violet-400 font-mono">myproject.local.dev</code>, click the <strong>Sync Hosts</strong> button above to automatically map them in <code className="text-zinc-300 font-mono">/etc/hosts</code>.
+            {t("gateway.callout.p2a")} <code className="text-violet-400 font-mono">myproject.local.dev</code>{t("gateway.callout.p2b")} <strong>{t("gateway.card.syncHostsButton")}</strong> {t("gateway.callout.p2c")} <code className="text-zinc-300 font-mono">/etc/hosts</code>.
           </p>
         </div>
       </div>
@@ -1009,18 +1026,18 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
       <ModalShell
         open={isModalOpen}
         onClose={() => setIsModalOpen(false)}
-        ariaLabel={editingRoute ? "Edit Virtual Domain Route" : "New Virtual Domain Route"}
+        ariaLabel={editingRoute ? t("gateway.modal.editTitle") : t("gateway.modal.newTitle")}
         className="w-full max-w-md bg-zinc-900 border border-zinc-800 rounded-none shadow-2xl"
       >
         <div className="p-4 border-b border-zinc-800 flex items-center justify-between">
           <h3 className="text-sm font-semibold text-zinc-100 flex items-center gap-2">
             <Globe className="w-4 h-4 text-violet-400" />
-            {editingRoute ? "Edit Virtual Domain Route" : "New Virtual Domain Route"}
+            {editingRoute ? t("gateway.modal.editTitle") : t("gateway.modal.newTitle")}
           </h3>
           <button
             type="button"
             onClick={() => setIsModalOpen(false)}
-            aria-label="Close"
+            aria-label={t("common.app.close")}
             className="text-zinc-500 hover:text-zinc-300 text-sm"
           >
             &times;
@@ -1040,9 +1057,9 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
             } ${editingRoute && modalMode !== "mapped" ? "opacity-30 cursor-not-allowed" : ""}`}
           >
             <Box className="w-3.5 h-3.5" />
-            Map Active Container
+            {t("gateway.modal.tabMapped")}
             {editingRoute && modalMode === "mapped" && (
-              <span className="text-[10px] text-zinc-500 font-normal">(Locked)</span>
+              <span className="text-[10px] text-zinc-500 font-normal">{t("gateway.modal.locked")}</span>
             )}
           </button>
           <button
@@ -1062,9 +1079,9 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
             } ${editingRoute && modalMode !== "freeland" ? "opacity-30 cursor-not-allowed" : ""}`}
           >
             <Compass className="w-3.5 h-3.5" />
-            Freeland / Custom Target
+            {t("gateway.modal.tabFreeland")}
             {editingRoute && modalMode === "freeland" && (
-              <span className="text-[10px] text-zinc-500 font-normal">(Locked)</span>
+              <span className="text-[10px] text-zinc-500 font-normal">{t("gateway.modal.locked")}</span>
             )}
           </button>
         </div>
@@ -1075,7 +1092,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
               {/* Active Container Port Picker */}
               <div>
                 <label className="block text-xs font-medium text-zinc-300 mb-1">
-                  Select Running Container Port
+                  {t("gateway.modal.selectPortLabel")}
                 </label>
                 {openContainerPorts.length > 0 ? (
                   <select
@@ -1115,7 +1132,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                         : ""
                     }
                   >
-                    <option value="" disabled>-- Select a container port to map --</option>
+                    <option value="" disabled>{t("gateway.modal.selectPortPlaceholder")}</option>
                     {openContainerPorts.map((item, idx) => {
                       const cName = item.container.name.replace(/^\//, "");
                       return (
@@ -1123,7 +1140,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                           key={`${item.container.id}-${item.hostPort}-${idx}`}
                           value={`${item.container.id}|${item.hostPort}`}
                         >
-                          {cName} ({item.container.compose_project ? `compose: ${item.container.compose_project}` : "isolated"}) → :{item.hostPort}
+                          {cName} ({item.container.compose_project ? t("gateway.modal.composePrefix", { project: item.container.compose_project }) : t("gateway.modal.isolated")}) → :{item.hostPort}
                         </option>
                       );
                     })}
@@ -1133,13 +1150,13 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                     <p className="text-amber-400 font-medium flex items-center gap-1.5">
                       <AlertTriangle className="w-3.5 h-3.5" />
                       {isLocalEndpoint
-                        ? "No running containers with published ports"
-                        : "Remote endpoint active"}
+                        ? t("gateway.modal.noContainersTitle")
+                        : t("gateway.modal.remoteActiveTitle")}
                     </p>
                     <p className="text-[11px] text-zinc-500">
                       {isLocalEndpoint
-                        ? <>Start a container with forwarded host ports, or switch to the <strong>Freeland</strong> tab to proxy any custom target manually.</>
-                        : <>Switch to the <strong>Freeland</strong> tab to proxy a custom host/port target, or switch back to the local engine.</>}
+                        ? <>{t("gateway.modal.noContainersHintBefore")} <strong>{t("gateway.routes.typeFreeland")}</strong> {t("gateway.modal.noContainersHintAfter")}</>
+                        : <>{t("gateway.modal.remoteActiveHintBefore")} <strong>{t("gateway.routes.typeFreeland")}</strong> {t("gateway.modal.remoteActiveHintAfter")}</>}
                     </p>
                   </div>
                 )}
@@ -1147,14 +1164,14 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
 
               <div>
                 <label className="block text-xs font-medium text-zinc-300 mb-1">
-                  Virtual Domain & Suffix
+                  {t("gateway.modal.domainLabel")}
                 </label>
                 <div className="flex items-center gap-2">
                   <div className="flex-1 relative">
                     <input
                       type="text"
                       required
-                      placeholder="e.g. app or api"
+                      placeholder={t("gateway.modal.subdomainMappedPlaceholder")}
                       value={formSubdomain}
                       onChange={(e) => setFormSubdomain(e.target.value)}
                       className="w-full px-3 py-1.5 text-xs bg-zinc-950 border border-zinc-800 rounded-none text-zinc-100 font-mono focus:outline-none focus:border-violet-500"
@@ -1184,17 +1201,17 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                           : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
                       }`}
                     >
-                      custom
+                      {t("gateway.modal.customButton")}
                     </button>
                   </div>
                 </div>
 
                 {formSuffix === "custom" && (
                   <div className="flex items-center gap-2 pt-1.5">
-                    <span className="text-[11px] text-zinc-400">Custom Suffix:</span>
+                    <span className="text-[11px] text-zinc-400">{t("gateway.modal.customSuffixLabel")}</span>
                     <input
                       type="text"
-                      placeholder=".example.com or .orb.local"
+                      placeholder={t("gateway.modal.customSuffixPlaceholder")}
                       value={formCustomSuffix}
                       onChange={(e) => setFormCustomSuffix(e.target.value)}
                       className="flex-1 h-7 px-2 rounded-none bg-zinc-950 border border-zinc-800 text-xs text-white font-mono focus:border-violet-500 focus:outline-none"
@@ -1203,19 +1220,19 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                 )}
 
                 <div className="flex items-center justify-between text-[11px] text-zinc-500 mt-1">
-                  <span>Full domain: <code className="text-violet-300 font-mono font-medium">{getFullDomain() || "—"}</code></span>
-                  <span>{formSuffix === ".localhost" ? "No /etc/hosts sync needed" : "Requires hosts sync"}</span>
+                  <span>{t("gateway.modal.fullDomain")} <code className="text-violet-300 font-mono font-medium">{getFullDomain() || "—"}</code></span>
+                  <span>{formSuffix === ".localhost" ? t("gateway.modal.noHostsNeeded") : t("gateway.modal.requiresHostsSync")}</span>
                 </div>
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-zinc-300 mb-1">
-                  Upstream Target (Host & Port)
+                  {t("gateway.modal.targetLabel")}
                 </label>
                 <input
                   type="text"
                   required
-                  placeholder="e.g. 127.0.0.1:8080"
+                  placeholder={t("gateway.modal.targetMappedPlaceholder")}
                   value={formTarget}
                   onChange={(e) => setFormTarget(e.target.value)}
                   className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-none text-zinc-100 font-mono focus:outline-none focus:border-violet-500"
@@ -1227,14 +1244,14 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
               {/* Freeland / Custom Route Mode */}
               <div>
                 <label className="block text-xs font-medium text-zinc-300 mb-1">
-                  Virtual Domain & Suffix
+                  {t("gateway.modal.domainLabel")}
                 </label>
                 <div className="flex items-center gap-2">
                   <div className="flex-1 relative">
                     <input
                       type="text"
                       required
-                      placeholder="e.g. web or dev-service"
+                      placeholder={t("gateway.modal.subdomainFreelandPlaceholder")}
                       value={formSubdomain}
                       onChange={(e) => setFormSubdomain(e.target.value)}
                       className="w-full px-3 py-1.5 text-xs bg-zinc-950 border border-zinc-800 rounded-none text-zinc-100 font-mono focus:outline-none focus:border-violet-500"
@@ -1264,17 +1281,17 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                           : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
                       }`}
                     >
-                      custom
+                      {t("gateway.modal.customButton")}
                     </button>
                   </div>
                 </div>
 
                 {formSuffix === "custom" && (
                   <div className="flex items-center gap-2 pt-1.5">
-                    <span className="text-[11px] text-zinc-400">Custom Suffix:</span>
+                    <span className="text-[11px] text-zinc-400">{t("gateway.modal.customSuffixLabel")}</span>
                     <input
                       type="text"
-                      placeholder=".example.com or .orb.local"
+                      placeholder={t("gateway.modal.customSuffixPlaceholder")}
                       value={formCustomSuffix}
                       onChange={(e) => setFormCustomSuffix(e.target.value)}
                       className="flex-1 h-7 px-2 rounded-none bg-zinc-950 border border-zinc-800 text-xs text-white font-mono focus:border-violet-500 focus:outline-none"
@@ -1283,19 +1300,19 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                 )}
 
                 <div className="flex items-center justify-between text-[11px] text-zinc-500 mt-1">
-                  <span>Full domain: <code className="text-violet-300 font-mono font-medium">{getFullDomain() || "—"}</code></span>
-                  <span>{formSuffix === ".localhost" ? "No /etc/hosts sync needed" : "Requires hosts sync"}</span>
+                  <span>{t("gateway.modal.fullDomain")} <code className="text-violet-300 font-mono font-medium">{getFullDomain() || "—"}</code></span>
+                  <span>{formSuffix === ".localhost" ? t("gateway.modal.noHostsNeeded") : t("gateway.modal.requiresHostsSync")}</span>
                 </div>
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-zinc-300 mb-1">
-                  Upstream Target (Host & Port)
+                  {t("gateway.modal.targetLabel")}
                 </label>
                 <input
                   type="text"
                   required
-                  placeholder="e.g. 127.0.0.1:3000 or 192.168.1.50:8080"
+                  placeholder={t("gateway.modal.targetFreelandPlaceholder")}
                   value={formTarget}
                   onChange={(e) => setFormTarget(e.target.value)}
                   className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-none text-zinc-100 font-mono focus:outline-none focus:border-violet-500"
@@ -1304,11 +1321,11 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
 
               <div>
                 <label className="block text-xs font-medium text-zinc-300 mb-1">
-                  Associated Label / Note (Optional)
+                  {t("gateway.modal.noteLabel")}
                 </label>
                 <input
                   type="text"
-                  placeholder="e.g. External service or dev API"
+                  placeholder={t("gateway.modal.notePlaceholder")}
                   value={formNote}
                   onChange={(e) => setFormNote(e.target.value)}
                   className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-none text-zinc-100 focus:outline-none focus:border-violet-500"
@@ -1321,11 +1338,11 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-zinc-800/60">
             <div>
               <label className="block text-xs font-medium text-zinc-300 mb-1">
-                Path Prefix (Optional)
+                {t("gateway.modal.pathPrefixLabel")}
               </label>
               <input
                 type="text"
-                placeholder="e.g. /api or /dashboard"
+                placeholder={t("gateway.modal.pathPrefixPlaceholder")}
                 value={formPath}
                 onChange={(e) => setFormPath(e.target.value)}
                 className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-none text-zinc-100 font-mono focus:outline-none focus:border-violet-500"
@@ -1339,7 +1356,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                   onChange={(e) => setFormStripPrefix(e.target.checked)}
                   className="rounded-none border-zinc-700 bg-zinc-950 text-violet-600 focus:ring-0"
                 />
-                <span>Strip path before forwarding</span>
+                <span>{t("gateway.modal.stripPathLabel")}</span>
               </label>
             </div>
           </div>
@@ -1352,14 +1369,14 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
               onClick={() => setIsModalOpen(false)}
               className="text-xs border-zinc-800 text-zinc-400 hover:text-zinc-200"
             >
-              Cancel
+              {t("common.app.cancel")}
             </Button>
             <Button
               type="submit"
               size="sm"
               className="text-xs bg-violet-600 hover:bg-violet-500 text-white font-medium"
             >
-              {editingRoute ? "Save Changes" : "Create Route"}
+              {editingRoute ? t("gateway.modal.saveChanges") : t("gateway.modal.createRoute")}
             </Button>
           </div>
         </form>

@@ -4,6 +4,7 @@
  * Tauri, so every rule here is covered by `builderTools.test.ts`.
  */
 import type { CachePruneOptions, Emulator, Vulnerability } from "../types/index.ts";
+import { t } from "../i18n/core.ts";
 
 // ---------------------------------------------------------------------------
 // Vulnerability triage
@@ -88,6 +89,15 @@ export const PRUNE_PRESETS: readonly PrunePreset[] = [
   { id: "everything", label: "Everything", hint: "All build cache, including records still referenced" },
 ];
 
+export function getPrunePresets(): PrunePreset[] {
+  return [
+    { id: "unused-24h", label: t("builder.cache.preset.unused24h.label"), hint: t("builder.cache.preset.unused24h.hint") },
+    { id: "unused-7d", label: t("builder.cache.preset.unused7d.label"), hint: t("builder.cache.preset.unused7d.hint") },
+    { id: "keep-5gb", label: t("builder.cache.preset.keep5gb.label"), hint: t("builder.cache.preset.keep5gb.hint") },
+    { id: "everything", label: t("builder.cache.preset.everything.label"), hint: t("builder.cache.preset.everything.hint") },
+  ];
+}
+
 /** Builds the prune request for a preset. `builder` "" or null = current builder. */
 export function prunePresetOptions(id: PrunePresetId, builder: string | null): CachePruneOptions {
   const base: CachePruneOptions = { builder: builder || null };
@@ -124,11 +134,11 @@ export interface CustomPruneInput {
 export function customPruneOptions(input: CustomPruneInput): { options: CachePruneOptions } | { error: string } {
   const until = input.until.trim();
   const rawSpace = input.maxUsedSpace.trim();
-  if (until && !isValidDuration(until)) return { error: `"${until}" is not a duration. Use Go style, e.g. 24h or 168h.` };
-  if (rawSpace && !isValidSpace(rawSpace)) return { error: `"${rawSpace}" is not a size. Try 5GB or 500MB.` };
+  if (until && !isValidDuration(until)) return { error: t("builder.cache.validate.badDuration", { until }) };
+  if (rawSpace && !isValidSpace(rawSpace)) return { error: t("builder.cache.validate.badSpace", { space: rawSpace }) };
   const space = rawSpace.replace(/\s+/g, "");
   if (!until && !space && !input.includeAll) {
-    return { error: "Set an age, a maximum size, or include all records." };
+    return { error: t("builder.cache.validate.empty") };
   }
   const options: CachePruneOptions = { builder: input.builder || null };
   if (until) options.until = until;
@@ -140,13 +150,13 @@ export function customPruneOptions(input: CustomPruneInput): { options: CachePru
 /** Plain-language list of what a prune request removes, for the confirm dialog. */
 export function describePrune(options: CachePruneOptions): string[] {
   const lines: string[] = [];
-  if (options.all) lines.push("All build cache, including records that are still referenced. The next builds may start cold.");
-  if (options.until) lines.push(`Records not used in the last ${options.until}.`);
+  if (options.all) lines.push(t("builder.cache.describe.all"));
+  if (options.until) lines.push(t("builder.cache.describe.until", { until: options.until }));
   if (options.max_used_space) {
-    lines.push(`Oldest unused records, until the cache fits in ${options.max_used_space}.`);
+    lines.push(t("builder.cache.describe.maxSpace", { space: options.max_used_space }));
   }
-  if (options.filters?.length) lines.push(`Records matching ${options.filters.join(", ")}.`);
-  if (lines.length === 0) lines.push("Unused build cache records, as BuildKit decides.");
+  if (options.filters?.length) lines.push(t("builder.cache.describe.filters", { filters: options.filters.join(", ") }));
+  if (lines.length === 0) lines.push(t("builder.cache.describe.default"));
   return lines;
 }
 
@@ -159,8 +169,8 @@ const BUILDER_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 /** Null when the name is usable as a builder name. */
 export function validateBuilderName(name: string): string | null {
   const n = name.trim();
-  if (!n) return "Give the builder a name.";
-  if (!BUILDER_NAME.test(n)) return "Use letters, digits, dot, dash or underscore, starting with a letter or digit.";
+  if (!n) return t("builder.instances.validate.emptyName");
+  if (!BUILDER_NAME.test(n)) return t("builder.instances.validate.badName");
   return null;
 }
 
@@ -175,9 +185,9 @@ export function isNodeRunning(status: string): boolean {
 
 /** "3/3 running", "0/2 running", or "No nodes". */
 export function nodeSummary(nodes: readonly { status: string }[]): string {
-  if (nodes.length === 0) return "No nodes";
+  if (nodes.length === 0) return t("builder.instances.noNodes");
   const running = nodes.filter((n) => isNodeRunning(n.status)).length;
-  return `${running}/${nodes.length} running`;
+  return t("builder.instances.nodesRunning", { running, total: nodes.length });
 }
 
 /** Free-form key=value lines, one option per line. Blank lines are skipped. */
@@ -189,7 +199,7 @@ export function parseDriverOptions(text: string): { opts: string[]; errors: stri
     if (!line) return;
     const eq = line.indexOf("=");
     if (eq <= 0) {
-      errors.push(`Line ${i + 1}: expected key=value, got "${line}"`);
+      errors.push(t("builder.instances.validate.driverOptLine", { line: i + 1, text: line }));
       return;
     }
     opts.push(line);
@@ -218,13 +228,13 @@ export function parsePlatforms(text: string): { platforms: string[]; invalid: st
 /** "" -> "Never", otherwise a relative time when the value parses as a date. */
 export function formatLastActivity(value: string | null, now: number = Date.now()): string {
   if (!value) return "—";
-  const t = Date.parse(value);
-  if (Number.isNaN(t)) return value;
-  const s = Math.max(0, Math.round((now - t) / 1000));
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
+  const ts = Date.parse(value);
+  if (Number.isNaN(ts)) return value;
+  const s = Math.max(0, Math.round((now - ts) / 1000));
+  if (s < 60) return t("builder.time.justNow");
+  if (s < 3600) return t("builder.time.minutesAgo", { count: Math.floor(s / 60) });
+  if (s < 86400) return t("builder.time.hoursAgo", { count: Math.floor(s / 3600) });
+  return t("builder.time.daysAgo", { count: Math.floor(s / 86400) });
 }
 
 // ---------------------------------------------------------------------------
@@ -239,7 +249,7 @@ export const BINFMT_COMMANDS = {
 } as const;
 
 export function emulatorLabel(e: Pick<Emulator, "enabled">): string {
-  return e.enabled ? "Enabled" : "Disabled";
+  return e.enabled ? t("common.app.enabled") : t("common.app.disabled");
 }
 
 /** Platforms that cannot be built here yet: none registered as native or enabled. */

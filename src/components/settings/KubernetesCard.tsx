@@ -8,6 +8,7 @@ import { BinaryUpdatePanel } from "./BinaryUpdatePanel";
 import { onBinaryInstalled } from "../../lib/binaryUpdates";
 import { KindOrphanCleanup } from "./KindOrphanCleanup";
 import type { KindInstallStatus } from "../../types";
+import { useTranslation } from "../../i18n";
 
 /**
  * kind (Kubernetes) preferences: the node count and node image pre-filled in
@@ -19,6 +20,7 @@ export const KubernetesCard: React.FC<{ visible?: boolean; refreshKey?: number }
   refreshKey,
 }) => {
   const toast = useToast();
+  const { t } = useTranslation();
   const [status, setStatus] = useState<KindInstallStatus | null>(null);
   const [nodesDraft, setNodesDraft] = useState("1");
   const [image, setImage] = useState("");
@@ -83,9 +85,9 @@ export const KubernetesCard: React.FC<{ visible?: boolean; refreshKey?: number }
         kind_auto_start: autoStart,
         kind_auto_start_delay: startDelay,
       });
-      toast.success("Kubernetes defaults saved", "Used by the Create-cluster form.");
+      toast.success(t("settings.k8s.savedToast"), t("settings.k8s.savedToastDesc"));
     } catch (e) {
-      toast.error("Could not save Kubernetes settings", String(e));
+      toast.error(t("settings.k8s.saveError"), String(e));
     } finally {
       setSaving(false);
     }
@@ -98,13 +100,13 @@ export const KubernetesCard: React.FC<{ visible?: boolean; refreshKey?: number }
           <Hexagon className="w-4 h-4 text-blue-400" />
         </div>
         <div className="min-w-0">
-          <h3 className="font-semibold text-white">Kubernetes (kind)</h3>
+          <h3 className="font-semibold text-white">{t("settings.k8s.title")}</h3>
           <p className="text-xs text-zinc-400 mt-1">
             {status?.installed
-              ? `kind v${status.version ?? status.latest} installed — ${status.path}`
+              ? t("settings.k8s.installed", { version: status.version ?? status.latest ?? "", path: status.path ?? "" })
               : status && !status.supported
-                ? "kind has no published binary for this platform."
-                : "kind binary not installed — install it below."}
+                ? t("settings.k8s.unsupported")
+                : t("settings.k8s.notInstalled")}
           </p>
         </div>
       </div>
@@ -115,14 +117,14 @@ export const KubernetesCard: React.FC<{ visible?: boolean; refreshKey?: number }
         icon={Hexagon}
         iconClass="text-blue-400"
         autoCheck={visible}
-        description={status?.path ?? "Runs local Kubernetes clusters in Docker containers."}
-        blockedReason={status && !status.supported ? "kind publishes no binary for this platform." : null}
+        description={status?.path ?? t("settings.k8s.defaultDesc")}
+        blockedReason={status && !status.supported ? t("settings.k8s.blockedUnsupported") : null}
       />
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div>
           <label className="block text-xs font-medium text-zinc-400 mb-1.5">
-            Default nodes
+            {t("settings.k8s.defaultNodes")}
           </label>
           <input
             type="text"
@@ -135,8 +137,8 @@ export const KubernetesCard: React.FC<{ visible?: boolean; refreshKey?: number }
         </div>
         <div className="sm:col-span-2">
           <label className="block text-xs font-medium text-zinc-400 mb-1.5">
-            Default node image{" "}
-            <span className="text-zinc-600 font-normal">(optional — blank = kind's own)</span>
+            {t("settings.k8s.defaultImage")}{" "}
+            <span className="text-zinc-600 font-normal">{t("settings.k8s.defaultImageHint")}</span>
           </label>
           <input
             type="text"
@@ -156,18 +158,15 @@ export const KubernetesCard: React.FC<{ visible?: boolean; refreshKey?: number }
             onChange={(e) => setAutoStart(e.target.checked)}
             className="mt-0.5 rounded border-zinc-700 bg-zinc-950"
           />
-          <span>Auto-start clusters when the engine comes up</span>
+          <span>{t("settings.k8s.autoStart")}</span>
         </label>
         <p className="text-xs text-zinc-500 leading-relaxed">
-          Only clusters with their card's Auto-start switch on are started, one after
-          another with the delay below — so the host CPU/RAM is never slammed by every
-          cluster booting at once. The master switch lives here and on the Kubernetes
-          page.
+          {t("settings.k8s.autoStartDesc")}
         </p>
         {autoStart && (
           <div className="max-w-[220px]">
             <label className="block text-xs font-medium text-zinc-400 mb-1.5">
-              Delay between starts (seconds)
+              {t("settings.k8s.delayLabel")}
             </label>
             <input
               type="text"
@@ -190,7 +189,7 @@ export const KubernetesCard: React.FC<{ visible?: boolean; refreshKey?: number }
           className="gap-2"
         >
           {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-          <span>{saving ? "Saving…" : "Save defaults"}</span>
+          <span>{saving ? t("common.app.saving") : t("settings.k8s.saveDefaults")}</span>
         </Button>
       </div>
 

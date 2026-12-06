@@ -51,6 +51,7 @@ import { parsePodContainerPorts, type ContainerPort } from "../../lib/portForwar
 import { api, disposeListener, events as apiEvents } from "../../lib/api";
 import { formatBytes, formatRelativeTime } from "../../lib/utils";
 import { stripServerFields } from "../../lib/k8sYaml";
+import { useTranslation, type TranslationKey } from "../../i18n";
 import type {
   K8sClusterSummary,
   K8sConfigInfo,
@@ -85,22 +86,22 @@ export type MonitorTab =
   | "history"
   | "alerts";
 
-const TABS: { id: MonitorTab; label: string; icon: React.ElementType }[] = [
-  { id: "overview", label: "Overview", icon: Activity },
-  { id: "nodes", label: "Nodes", icon: Server },
-  { id: "podlist", label: "Pods", icon: Package },
-  { id: "workloads", label: "Workloads", icon: Boxes },
-  { id: "services", label: "Network", icon: Folder },
-  { id: "config", label: "Config/Secrets", icon: FileText },
-  { id: "pvcs", label: "Storage", icon: Package },
-  { id: "namespaces", label: "Namespaces", icon: Hexagon },
-  { id: "events", label: "Events", icon: ScrollText },
-  { id: "addons", label: "Addons", icon: Puzzle },
-  { id: "ingress", label: "Ingress", icon: Globe },
-  { id: "helm", label: "Helm", icon: Ship },
-  { id: "forwards", label: "Port-forwards", icon: Cable },
-  { id: "history", label: "History", icon: History },
-  { id: "alerts", label: "Alerts", icon: Bell },
+const TABS: { id: MonitorTab; labelKey: TranslationKey; icon: React.ElementType }[] = [
+  { id: "overview", labelKey: "kubernetes.monitor.tab.overview", icon: Activity },
+  { id: "nodes", labelKey: "kubernetes.monitor.tab.nodes", icon: Server },
+  { id: "podlist", labelKey: "kubernetes.monitor.tab.podlist", icon: Package },
+  { id: "workloads", labelKey: "kubernetes.monitor.tab.workloads", icon: Boxes },
+  { id: "services", labelKey: "kubernetes.monitor.tab.services", icon: Folder },
+  { id: "config", labelKey: "kubernetes.monitor.tab.config", icon: FileText },
+  { id: "pvcs", labelKey: "kubernetes.monitor.tab.pvcs", icon: Package },
+  { id: "namespaces", labelKey: "kubernetes.monitor.tab.namespaces", icon: Hexagon },
+  { id: "events", labelKey: "kubernetes.monitor.tab.events", icon: ScrollText },
+  { id: "addons", labelKey: "kubernetes.monitor.tab.addons", icon: Puzzle },
+  { id: "ingress", labelKey: "kubernetes.monitor.tab.ingress", icon: Globe },
+  { id: "helm", labelKey: "kubernetes.monitor.tab.helm", icon: Ship },
+  { id: "forwards", labelKey: "kubernetes.monitor.tab.forwards", icon: Cable },
+  { id: "history", labelKey: "kubernetes.monitor.tab.history", icon: History },
+  { id: "alerts", labelKey: "kubernetes.monitor.tab.alerts", icon: Bell },
 ];
 
 /**
@@ -119,8 +120,6 @@ function servicePorts(ports: string): number[] {
 }
 
 /** "1250m" → "1.25 cores"; "90m" → "90m". */
-const fmtCpu = (m: number): string =>
-  m >= 1000 ? `${(m / 1000).toFixed(2)} cores` : `${Math.round(m)}m`;
 
 const phaseBadge: Record<string, string> = {
   Running: "bg-emerald-500/10 text-emerald-300 border-emerald-500/30",
@@ -192,7 +191,10 @@ export const ClusterMonitor: React.FC<{
   initialTab?: MonitorTab;
   onClusterChanged?: () => void;
 }> = ({ cluster, clusterStats, initialTab, onClusterChanged }) => {
+  const { t, translateStatus } = useTranslation();
   const toast = useToast();
+  const fmtCpu = (m: number): string =>
+    m >= 1000 ? t("kubernetes.monitor.cpuCores", { cores: (m / 1000).toFixed(2) }) : `${Math.round(m)}m`;
   // Ad-hoc refreshes (after an action, "Refresh now") resolve whenever kubectl
   // answers; by then the user may have switched clusters. `forCluster` drops a
   // result that belongs to a cluster no longer on screen.
@@ -618,21 +620,23 @@ export const ClusterMonitor: React.FC<{
       api.getClusterMetrics(owner).then(forCluster(setMetrics)).catch(() => {});
       if (status.top_works) {
         toast.success(
-          "metrics-server ready",
-          "Pod CPU/memory pills will fill in on the next poll."
+          t("kubernetes.monitor.overview.msReadyToast"),
+          t("kubernetes.monitor.overview.msReadyDesc")
         );
       } else if (status.installed) {
         toast.info(
-          "metrics-server installed",
-          status.message ??
-            "Usage data usually shows up within a minute — this tab re-checks automatically."
+          t("kubernetes.monitor.overview.msInstalledToast"),
+          status.message ?? t("kubernetes.monitor.overview.msInstalledDesc")
         );
       } else {
-        toast.error("Install incomplete", status.message ?? "Check the pod list in kube-system.");
+        toast.error(
+          t("kubernetes.monitor.overview.msIncompleteToast"),
+          status.message ?? t("kubernetes.monitor.overview.msIncompleteDesc")
+        );
       }
     } catch (e) {
       if (clusterRef.current === owner) {
-        toast.error("Install failed", String(e));
+        toast.error(t("kubernetes.monitor.overview.msInstallFailedToast"), String(e));
       }
     } finally {
       if (clusterRef.current === owner) {
@@ -707,15 +711,15 @@ export const ClusterMonitor: React.FC<{
         return;
       }
       const useDebug = await modal.showConfirm(
-        `No shell was found in '${name}' — its image ships no /bin/sh (distroless/scratch), so a normal exec cannot start. Open a debug container instead? A busybox ephemeral container is injected into the pod and removed when the pod is deleted.`,
-        "No shell in this image",
+        t("kubernetes.monitor.pods.noShellMsg", { name }),
+        t("kubernetes.monitor.pods.noShellTitle"),
         "info"
       );
       if (clusterRef.current !== owner) return;
       if (useDebug) setTerminalFor({ ns, name, shell: "/bin/sh", mode: "debug" });
     } catch (e) {
       if (clusterRef.current === owner) {
-        toast.error("Terminal unavailable", String(e));
+        toast.error(t("kubernetes.monitor.pods.terminalUnavailable"), String(e));
       }
     } finally {
       if (clusterRef.current === owner) {
@@ -775,15 +779,21 @@ export const ClusterMonitor: React.FC<{
     const owner = cluster;
     const ports = servicePorts(s.ports);
     if (ports.length === 0) {
-      toast.info("No ports", `${s.namespace}/${s.name} exposes no ports.`);
+      toast.info(
+        t("kubernetes.monitor.services.noPorts"),
+        t("kubernetes.monitor.services.noPortsDesc", { ns: s.namespace, name: s.name })
+      );
       return;
     }
     let port = ports[0];
     if (ports.length > 1) {
       const pick = await modal.showChoice(
-        `Forward which port of service '${s.name}'?`,
-        ports.map((p) => ({ value: String(p), label: `Port ${p}` })),
-        "Forward service",
+        t("kubernetes.monitor.services.forwardChoiceMsg", { name: s.name }),
+        ports.map((p) => ({
+          value: String(p),
+          label: t("kubernetes.monitor.services.portOption", { port: p }),
+        })),
+        t("kubernetes.monitor.services.forwardChoiceTitle"),
         "info"
       );
       if (clusterRef.current !== owner || pick === null) return;
@@ -806,7 +816,7 @@ export const ClusterMonitor: React.FC<{
       ports = parsePodContainerPorts(yaml);
     } catch (e) {
       if (clusterRef.current === owner) {
-        toast.error("Forward failed", String(e));
+        toast.error(t("kubernetes.monitor.pods.forwardFailed"), String(e));
       }
       return;
     } finally {
@@ -816,18 +826,21 @@ export const ClusterMonitor: React.FC<{
     }
     if (clusterRef.current !== owner) return;
     if (ports.length === 0) {
-      toast.info("No container ports", `${p.name} declares no containerPort.`);
+      toast.info(
+        t("kubernetes.monitor.pods.noContainerPorts"),
+        t("kubernetes.monitor.pods.noContainerPortsDesc", { name: p.name })
+      );
       return;
     }
     let chosen = ports[0];
     if (ports.length > 1) {
       const pick = await modal.showChoice(
-        `Forward which container port of pod '${p.name}'?`,
+        t("kubernetes.monitor.pods.forwardChoiceMsg", { name: p.name }),
         ports.map((cp, i) => ({
           value: String(i),
           label: `${cp.container} ${cp.port}/${cp.protocol}`,
         })),
-        "Forward pod",
+        t("kubernetes.monitor.pods.forwardChoiceTitle"),
         "info"
       );
       if (clusterRef.current !== owner || pick === null) return;
@@ -841,19 +854,19 @@ export const ClusterMonitor: React.FC<{
   const handleDeletePod = async (p: K8sPodInfo) => {
     const owner = cluster;
     const ok = await modal.showConfirm(
-      `Delete pod '${p.name}' in ${p.namespace}? Its controller will recreate it.`,
-      "Delete Pod",
+      t("kubernetes.monitor.pods.deleteConfirm", { name: p.name, ns: p.namespace }),
+      t("kubernetes.monitor.pods.deleteTitle"),
       "danger"
     );
     if (!ok || clusterRef.current !== owner) return;
     try {
       await api.deletePod(owner, p.namespace, p.name);
       if (clusterRef.current !== owner) return;
-      toast.success("Pod deleted", `${p.namespace}/${p.name}`);
+      toast.success(t("kubernetes.monitor.pods.deletedToast"), `${p.namespace}/${p.name}`);
       api.getClusterPods(owner).then(forCluster(setPods)).catch(() => {});
     } catch (e) {
       if (clusterRef.current === owner) {
-        toast.error("Delete failed", String(e));
+        toast.error(t("kubernetes.page.toast.deleteFailed"), String(e));
       }
     }
   };
@@ -867,19 +880,19 @@ export const ClusterMonitor: React.FC<{
     const owner = cluster;
     const target = ns ? `${ns}/${name}` : name;
     const ok = await modal.showConfirm(
-      `Delete ${label} '${target}'?`,
-      `Delete ${label}`,
+      t("kubernetes.monitor.resource.deleteConfirm", { label, target }),
+      t("kubernetes.monitor.resource.deleteTitle", { label }),
       "danger"
     );
     if (!ok || clusterRef.current !== owner) return;
     try {
       await api.deleteK8sResource(owner, kind, ns, name);
       if (clusterRef.current !== owner) return;
-      toast.success(`${label} deleted`, target);
+      toast.success(t("kubernetes.monitor.resource.deletedToast", { label }), target);
       slowRefresh();
     } catch (e) {
       if (clusterRef.current === owner) {
-        toast.error("Delete failed", String(e));
+        toast.error(t("kubernetes.page.toast.deleteFailed"), String(e));
       }
     }
   };
@@ -891,11 +904,14 @@ export const ClusterMonitor: React.FC<{
     try {
       await api.restartWorkload(owner, w.kind.toLowerCase(), w.namespace, w.name);
       if (clusterRef.current === owner) {
-        toast.success("Rolling restart started", `${w.kind} ${w.namespace}/${w.name}`);
+        toast.success(
+          t("kubernetes.monitor.workloads.restartStarted"),
+          `${w.kind} ${w.namespace}/${w.name}`
+        );
       }
     } catch (e) {
       if (clusterRef.current === owner) {
-        toast.error("Restart failed", String(e));
+        toast.error(t("kubernetes.monitor.workloads.restartFailed"), String(e));
       }
     } finally {
       if (clusterRef.current === owner) {
@@ -908,7 +924,10 @@ export const ClusterMonitor: React.FC<{
     if (!scaleFor) return;
     const parsed = Number(scaleValue);
     if (scaleValue.trim() === "" || !Number.isInteger(parsed) || parsed < 0) {
-      toast.error("Invalid replica count", "Enter a non-negative whole number.");
+      toast.error(
+        t("kubernetes.monitor.workloads.invalidReplicas"),
+        t("kubernetes.monitor.workloads.invalidReplicasDesc")
+      );
       return;
     }
     const owner = cluster;
@@ -924,12 +943,15 @@ export const ClusterMonitor: React.FC<{
         parsed
       );
       if (clusterRef.current !== owner) return;
-      toast.success("Scaled", `${target.name} → ${parsed} replica(s)`);
+      toast.success(
+        t("kubernetes.monitor.workloads.scaledToast"),
+        t("kubernetes.monitor.workloads.scaledDesc", { name: target.name, replicas: parsed })
+      );
       setScaleFor(null);
       api.getClusterWorkloads(owner).then(forCluster(setWorkloads)).catch(() => {});
     } catch (e) {
       if (clusterRef.current === owner) {
-        toast.error("Scale failed", String(e));
+        toast.error(t("kubernetes.monitor.workloads.scaleFailed"), String(e));
       }
     } finally {
       if (clusterRef.current === owner) {
@@ -948,11 +970,17 @@ export const ClusterMonitor: React.FC<{
     try {
       await api.setNodeSchedulable(owner, n.name, !cordon);
       if (clusterRef.current !== owner) return;
-      toast.success(cordon ? "Node cordoned" : "Node uncordoned", n.name);
+      toast.success(
+        cordon ? t("kubernetes.monitor.nodes.cordonedToast") : t("kubernetes.monitor.nodes.uncordonedToast"),
+        n.name
+      );
       api.getClusterNodes(owner).then(forCluster(setNodes)).catch(() => {});
     } catch (e) {
       if (clusterRef.current === owner) {
-        toast.error(cordon ? "Cordon failed" : "Uncordon failed", String(e));
+        toast.error(
+          cordon ? t("kubernetes.monitor.nodes.cordonFailed") : t("kubernetes.monitor.nodes.uncordonFailed"),
+          String(e)
+        );
       }
     } finally {
       if (clusterRef.current === owner) {
@@ -965,8 +993,8 @@ export const ClusterMonitor: React.FC<{
     if (nodeBusy || addingWorker) return;
     const owner = cluster;
     const ok = await modal.showConfirm(
-      `Drain '${n.name}'? Its pods are evicted, then the node is cordoned so nothing new is scheduled.`,
-      "Drain Node",
+      t("kubernetes.monitor.nodes.drainConfirm", { name: n.name }),
+      t("kubernetes.monitor.nodes.drainTitle"),
       "danger"
     );
     if (!ok || clusterRef.current !== owner) return;
@@ -974,7 +1002,7 @@ export const ClusterMonitor: React.FC<{
     try {
       const out = await api.drainNode(owner, n.name);
       if (clusterRef.current !== owner) return;
-      toast.success("Node drained", n.name);
+      toast.success(t("kubernetes.monitor.nodes.drainedToast"), n.name);
       // kubectl warns about unmanaged pods on stderr; keep that visible in the
       // dev console without turning a completed drain into an error toast.
       if (out.trim()) console.info("drain:", out.trim());
@@ -982,7 +1010,7 @@ export const ClusterMonitor: React.FC<{
       api.getClusterPods(owner).then(forCluster(setPods)).catch(() => {});
     } catch (e) {
       if (clusterRef.current === owner) {
-        toast.error("Drain failed", String(e));
+        toast.error(t("kubernetes.monitor.nodes.drainFailed"), String(e));
       }
     } finally {
       if (clusterRef.current === owner) {
@@ -1010,16 +1038,16 @@ export const ClusterMonitor: React.FC<{
     if (addingWorker || nodeBusy) return;
     const owner = cluster;
     setAddingWorker(true);
-    setWorkerLine(`Adding a worker to ${owner}…`);
+    setWorkerLine(t("kubernetes.page.log.addingWorker", { name: owner }));
     try {
       const node = await api.addClusterWorker(owner);
       if (clusterRef.current !== owner) return;
-      toast.success("Worker added", node);
+      toast.success(t("kubernetes.page.toast.workerAdded"), node);
       refreshNodes();
       onClusterChanged?.();
     } catch (e) {
       if (clusterRef.current === owner) {
-        toast.error("Add worker failed", String(e));
+        toast.error(t("kubernetes.page.toast.addWorkerFailed"), String(e));
       }
     } finally {
       if (clusterRef.current === owner) {
@@ -1033,8 +1061,8 @@ export const ClusterMonitor: React.FC<{
     if (nodeBusy || addingWorker) return;
     const owner = cluster;
     const ok = await modal.showConfirm(
-      `Remove worker '${n.name}'? Its pods are evicted and rescheduled onto the other nodes, then the node container is deleted.`,
-      "Remove Worker Node",
+      t("kubernetes.monitor.nodes.removeConfirm", { name: n.name }),
+      t("kubernetes.monitor.nodes.removeModalTitle"),
       "danger"
     );
     if (!ok || clusterRef.current !== owner) return;
@@ -1042,13 +1070,13 @@ export const ClusterMonitor: React.FC<{
     try {
       await api.removeClusterNode(owner, n.name);
       if (clusterRef.current !== owner) return;
-      toast.success("Worker removed", n.name);
+      toast.success(t("kubernetes.monitor.nodes.removedToast"), n.name);
       refreshNodes();
       api.getClusterPods(owner).then(forCluster(setPods)).catch(() => {});
       onClusterChanged?.();
     } catch (e) {
       if (clusterRef.current === owner) {
-        toast.error("Remove failed", String(e));
+        toast.error(t("kubernetes.monitor.nodes.removeFailed"), String(e));
       }
     } finally {
       if (clusterRef.current === owner) {
@@ -1060,24 +1088,27 @@ export const ClusterMonitor: React.FC<{
   const handleCreateNamespace = async () => {
     const owner = cluster;
     const input = await modal.showPrompt(
-      "Namespace name (DNS-1123 label: lowercase letters, digits and dashes)",
+      t("kubernetes.monitor.namespaces.createPrompt"),
       "",
-      "Create Namespace"
+      t("kubernetes.monitor.namespaces.createTitle")
     );
     if (input === null || clusterRef.current !== owner) return;
     const name = input.trim();
     if (!/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(name) || name.length > 63) {
-      toast.error("Invalid name", "Use lowercase letters, digits and dashes.");
+      toast.error(
+        t("kubernetes.monitor.namespaces.invalidName"),
+        t("kubernetes.monitor.namespaces.invalidNameDesc")
+      );
       return;
     }
     try {
       await api.createNamespace(owner, name);
       if (clusterRef.current !== owner) return;
-      toast.success("Namespace created", name);
+      toast.success(t("kubernetes.monitor.namespaces.createdToast"), name);
       api.getClusterNamespaces(owner).then(forCluster(setNamespaceList)).catch(() => {});
     } catch (e) {
       if (clusterRef.current === owner) {
-        toast.error("Create failed", String(e));
+        toast.error(t("kubernetes.page.toast.createFailed"), String(e));
       }
     }
   };
@@ -1087,20 +1118,20 @@ export const ClusterMonitor: React.FC<{
     // Deleting a namespace cascades to everything inside it, so this prompt
     // spells that out instead of reusing the generic resource wording.
     const ok = await modal.showConfirm(
-      `Delete namespace '${n.name}'? Every resource inside it is deleted.`,
-      "Delete Namespace",
+      t("kubernetes.monitor.namespaces.deleteConfirm", { name: n.name }),
+      t("kubernetes.monitor.namespaces.deleteModalTitle"),
       "danger"
     );
     if (!ok || clusterRef.current !== owner) return;
     try {
       await api.deleteK8sResource(owner, "namespace", null, n.name);
       if (clusterRef.current !== owner) return;
-      toast.success("Namespace deleted", n.name);
+      toast.success(t("kubernetes.monitor.namespaces.deletedToast"), n.name);
       if (nsFilter === n.name) setNsFilter("all");
       slowRefresh();
     } catch (e) {
       if (clusterRef.current === owner) {
-        toast.error("Delete failed", String(e));
+        toast.error(t("kubernetes.page.toast.deleteFailed"), String(e));
       }
     }
   };
@@ -1180,7 +1211,7 @@ export const ClusterMonitor: React.FC<{
       {/* Header: title + live chip + refresh info */}
       <div className="flex items-center gap-3 px-5 py-3 border-b border-zinc-800/80">
         <Hexagon className="h-4 w-4 text-indigo-400" />
-        <span className="text-sm font-semibold text-white">Monitoring</span>
+        <span className="text-sm font-semibold text-white">{t("kubernetes.monitor.headerTitle")}</span>
         <span className="text-xs text-zinc-500 font-mono">{cluster}</span>
         <div className="ml-auto flex items-center gap-3 text-[11px] text-zinc-500">
           {summary && (
@@ -1190,61 +1221,62 @@ export const ClusterMonitor: React.FC<{
                   summary.ready ? "bg-emerald-400" : "bg-rose-400"
                 }`}
               />
-              {summary.ready ? "healthy" : "degraded"} · {summary.gitVersion || "?"}
+              {summary.ready ? t("kubernetes.monitor.statusHealthy") : t("kubernetes.monitor.statusDegraded")} ·{" "}
+              {summary.gitVersion || "?"}
             </span>
           )}
           <div className="flex items-center gap-1.5">
             <Button
               variant="outline"
               size="sm"
-              title="Apply a YAML manifest to this cluster"
+              title={t("kubernetes.monitor.applyYamlTitle")}
               className="h-7 gap-1.5 rounded-none px-2.5 text-[11px]"
               onClick={() => setApplyFor({ tab: "yaml" })}
             >
               <FileCode2 className="h-3.5 w-3.5" />
-              Apply YAML
+              {t("kubernetes.monitor.applyYaml")}
             </Button>
             <Button
               variant="outline"
               size="sm"
-              title="Generate a Deployment and Service and apply them"
+              title={t("kubernetes.monitor.quickDeployTitle")}
               className="h-7 gap-1.5 rounded-none px-2.5 text-[11px]"
               onClick={() => setApplyFor({ tab: "quick" })}
             >
               <Plus className="h-3.5 w-3.5" />
-              Quick deploy
+              {t("kubernetes.monitor.quickDeploy")}
             </Button>
             <Button
               variant="outline"
               size="sm"
-              title="Open a shell in the control-plane node with kubectl ready"
+              title={t("kubernetes.monitor.kubeShellTitle")}
               className="h-7 gap-1.5 rounded-none px-2.5 text-[11px]"
               onClick={() => setKubeShellOpen(true)}
             >
               <Terminal className="h-3.5 w-3.5" />
-              kubectl shell
+              {t("kubernetes.monitor.kubeShell")}
             </Button>
           </div>
-          <span>auto-refresh 12s</span>
+          <span>{t("kubernetes.monitor.autoRefresh")}</span>
         </div>
       </div>
 
       {monitorError && (
         <div className="mx-5 mt-3 rounded-none border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
-          Cannot reach the cluster API: {monitorError}
+          {t("kubernetes.monitor.apiError", { error: monitorError })}
         </div>
       )}
 
       {summary?.errors && summary.errors.length > 0 && (
         <div className="mx-5 mt-3 rounded-none border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
-          <span className="font-semibold">Partial data:</span>{" "}
+          <span className="font-semibold">{t("kubernetes.monitor.partialData")}</span>{" "}
           {summary.errors.join(" · ")}
         </div>
       )}
 
       {/* Tabs */}
       <div className="flex items-center gap-1 px-4 pt-2 border-b border-zinc-800/60 overflow-x-auto">
-        {TABS.map(({ id, label, icon: Icon }) => (
+        {TABS.map(({ id, labelKey, icon: Icon }) => (
           <button
             key={id}
             onClick={() => setTab(id)}
@@ -1255,7 +1287,7 @@ export const ClusterMonitor: React.FC<{
             }`}
           >
             <Icon className="h-3.5 w-3.5" />
-            {label}
+            {t(labelKey)}
             {id === "events" && warnings.length > 0 && (
               <span className="ml-0.5 rounded-none bg-rose-500/20 px-1.5 text-[10px] text-rose-300">
                 {events.filter((e) => e.type === "Warning").length}
@@ -1272,14 +1304,14 @@ export const ClusterMonitor: React.FC<{
           <select
             value={nsFilter}
             onChange={(e) => setNsFilter(e.target.value)}
-            title="Filter by namespace"
-            aria-label="Filter by namespace"
+            title={t("kubernetes.monitor.nsFilterAria")}
+            aria-label={t("kubernetes.monitor.nsFilterAria")}
             className="ml-auto mb-1 h-7 max-w-52 rounded-none bg-zinc-950 border border-zinc-800 px-2 text-[11px] text-zinc-200 focus:outline-none focus:border-indigo-500"
           >
-            <option value="all">All namespaces ({pods.length} pods)</option>
+            <option value="all">{t("kubernetes.monitor.nsAll", { count: pods.length })}</option>
             {namespaces.map((ns) => (
               <option key={ns} value={ns}>
-                {ns} ({pods.filter((p) => p.namespace === ns).length})
+                {t("kubernetes.monitor.nsItem", { ns, count: pods.filter((p) => p.namespace === ns).length })}
               </option>
             ))}
           </select>
@@ -1292,28 +1324,28 @@ export const ClusterMonitor: React.FC<{
           <div className="space-y-4">
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
               <StatTile
-                label="API Server"
+                label={t("kubernetes.monitor.overview.apiServer")}
                 icon={CheckCircle2}
                 tone={summary?.ready ? "emerald" : "rose"}
-                value={summary?.ready ? "Ready" : "Not ready"}
+                value={summary?.ready ? t("common.status.ready") : t("common.status.notReady")}
                 sub={summary?.readyMessage ?? summary?.platform ?? undefined}
               />
               <StatTile
-                label="Nodes"
+                label={t("kubernetes.monitor.overview.nodes")}
                 icon={Server}
                 value={
                   liveReadyNodes ??
                   (summary ? `${summary.readyNodes}/${summary.nodeCount}` : "—")
                 }
-                sub="ready / total"
+                sub={t("kubernetes.monitor.overview.readyTotal")}
               />
               <StatTile
-                label="Namespaces"
+                label={t("kubernetes.monitor.overview.namespaces")}
                 icon={Boxes}
                 value={namespaces.length || summary?.namespaceCount || "—"}
               />
               <StatTile
-                label="Pods"
+                label={t("kubernetes.monitor.overview.pods")}
                 icon={Package}
                 value={
                   pods.length ||
@@ -1321,7 +1353,7 @@ export const ClusterMonitor: React.FC<{
                     ? summary.podRunning + summary.podPending + summary.podFailed
                     : "—")
                 }
-                sub="active (excluding completed)"
+                sub={t("kubernetes.monitor.overview.activePods")}
               />
             </div>
 
@@ -1329,7 +1361,7 @@ export const ClusterMonitor: React.FC<{
             <div className="rounded-none border border-zinc-800/80 bg-zinc-900/60 p-4">
               <div className="flex items-center justify-between mb-3">
                 <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                  Pod phases
+                  {t("kubernetes.monitor.overview.podPhases")}
                 </span>
                 {noMetrics && msStatus && (
                   <div className="flex flex-wrap items-center justify-end gap-2">
@@ -1344,14 +1376,14 @@ export const ClusterMonitor: React.FC<{
                         <AlertTriangle className="h-3 w-3" />
                       )}
                       {msStatus.installed
-                        ? `metrics-server installed — ${
-                            msStatus.top_works
-                              ? "warming up"
+                        ? t("kubernetes.monitor.overview.msInstalledPrefix", {
+                            state: msStatus.top_works
+                              ? t("kubernetes.monitor.overview.msWarming")
                               : msStatus.ready
-                                ? "waiting for usage data"
-                                : "not ready yet"
-                          }`
-                        : "metrics-server not installed"}
+                                ? t("kubernetes.monitor.overview.msWaiting")
+                                : t("kubernetes.monitor.overview.msNotReady"),
+                          })
+                        : t("kubernetes.monitor.overview.msNotInstalled")}
                     </span>
                     <button
                       onClick={installMetricsServer}
@@ -1367,10 +1399,10 @@ export const ClusterMonitor: React.FC<{
                         <Download className="h-3 w-3" />
                       )}
                       {installingMs
-                        ? "Repairing…"
+                        ? t("kubernetes.monitor.overview.msRepairing")
                         : msStatus.installed
-                          ? "Repair & restart"
-                          : "Install metrics-server"}
+                          ? t("kubernetes.monitor.overview.msRepair")
+                          : t("kubernetes.monitor.overview.msInstall")}
                     </button>
                   </div>
                 )}
@@ -1386,7 +1418,7 @@ export const ClusterMonitor: React.FC<{
                 ).map(([label, count, tone]) => (
                   <div key={label} className="rounded-none bg-zinc-950/60 border border-zinc-800/60 px-3 py-2">
                     <div className="text-[10px] uppercase tracking-wider text-zinc-500">
-                      {label}
+                      {translateStatus(label)}
                     </div>
                     <div className={`text-lg font-semibold tabular-nums ${tone}`}>
                       {count ?? "—"}
@@ -1401,7 +1433,7 @@ export const ClusterMonitor: React.FC<{
               {(
                 [
                   {
-                    label: "Cluster CPU",
+                    label: t("kubernetes.monitor.overview.clusterCpu"),
                     used: totalCpuUsed,
                     cap: totalCpuCap,
                     pct: cpuPct,
@@ -1409,11 +1441,13 @@ export const ClusterMonitor: React.FC<{
                     icon: Activity,
                     capSuffix: "",
                     fallbackText:
-                      hostCpuPct != null ? `${hostCpuPct.toFixed(1)}% of host` : null,
+                      hostCpuPct != null
+                        ? t("kubernetes.monitor.overview.ofHost", { pct: hostCpuPct.toFixed(1) })
+                        : null,
                     fallbackPct: hostCpuPct,
                   },
                   {
-                    label: "Cluster memory",
+                    label: t("kubernetes.monitor.overview.clusterMem"),
                     used: totalMemUsed,
                     // Report memory against the host's RAM, matching the CPU
                     // tile; node capacity is only a fallback.
@@ -1424,12 +1458,12 @@ export const ClusterMonitor: React.FC<{
                         : memPct,
                     fmt: formatBytes,
                     icon: Server,
-                    capSuffix: hostMemTotalBytes != null ? " of host" : "",
+                    capSuffix: hostMemTotalBytes != null ? t("kubernetes.monitor.overview.ofHostSuffix") : "",
                     fallbackText:
                       fallbackMemBytes != null
                         ? `${formatBytes(fallbackMemBytes)} / ${
                             hostMemTotalBytes != null
-                              ? `${formatBytes(hostMemTotalBytes)} of host`
+                              ? `${formatBytes(hostMemTotalBytes)}${t("kubernetes.monitor.overview.ofHostSuffix")}`
                               : totalMemCap > 0
                                 ? formatBytes(totalMemCap)
                                 : "?"
@@ -1470,7 +1504,7 @@ export const ClusterMonitor: React.FC<{
                     <span className="font-mono text-zinc-300">
                       {live
                         ? `${fmt(used)} / ${fmt(cap)}${capSuffix}`
-                        : fallbackText ?? "n/a"}
+                        : fallbackText ?? t("kubernetes.monitor.overview.na")}
                     </span>
                   </div>
                   <div className="mt-2">
@@ -1487,9 +1521,8 @@ export const ClusterMonitor: React.FC<{
                       <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500">
                         <span>
                           {msStatus?.installed
-                            ? msStatus.message ??
-                              "metrics-server installed — usage data appears within a minute."
-                            : msStatus?.message ?? "metrics-server not installed."}
+                            ? msStatus.message ?? t("kubernetes.monitor.overview.msInstalledFallback")
+                            : msStatus?.message ?? t("kubernetes.monitor.overview.msNotInstalledFallback")}
                         </span>
                         {msStatus?.pods.length ? (
                           <span className="font-mono text-zinc-400">
@@ -1512,7 +1545,7 @@ export const ClusterMonitor: React.FC<{
                             {installingMs && (
                               <Loader2 className="h-3.5 w-3.5 animate-spin" />
                             )}
-                            Install metrics-server
+                            {t("kubernetes.monitor.overview.msInstall")}
                           </Button>
                         )}
                       </div>
@@ -1527,11 +1560,11 @@ export const ClusterMonitor: React.FC<{
             {/* Recent warnings */}
             <div className="rounded-none border border-zinc-800/80 bg-zinc-900/60 p-4">
               <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                Recent warnings
+                {t("kubernetes.monitor.overview.recentWarnings")}
               </span>
               {warnings.length === 0 ? (
                 <p className="mt-2 flex items-center gap-1.5 text-xs text-emerald-400">
-                  <CheckCircle2 className="h-3.5 w-3.5" /> No warning events — all quiet.
+                  <CheckCircle2 className="h-3.5 w-3.5" /> {t("kubernetes.monitor.overview.noWarnings")}
                 </p>
               ) : (
                 <ul className="mt-2 space-y-1.5">
@@ -1558,35 +1591,35 @@ export const ClusterMonitor: React.FC<{
           <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <span className="min-w-0 truncate font-mono text-[11px] text-zinc-500">
-              {addingWorker ? workerLine : "Workers can be added or removed; control planes stay."}
+              {addingWorker ? workerLine : t("kubernetes.monitor.nodes.hint")}
             </span>
             <Button
               variant="outline"
               size="sm"
               className="gap-1.5 rounded-none"
-              title="Add a worker node to this cluster (takes about a minute)"
+              title={t("kubernetes.monitor.nodes.addWorkerTitle")}
               disabled={addingWorker || nodeBusy !== null || !!monitorError}
               isLoading={addingWorker}
               onClick={() => void handleAddWorker()}
             >
               <Plus className="h-3.5 w-3.5" />
-              Add worker
+              {t("kubernetes.monitor.nodes.addWorker")}
             </Button>
           </div>
           <div className="overflow-x-auto rounded-none border border-zinc-800/80 select-text">
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
-                  <th className="px-3 py-2">Node</th>
-                  <th className="px-3 py-2">Status</th>
-                  <th className="px-3 py-2">Roles</th>
-                  <th className="px-3 py-2 min-w-36">CPU</th>
-                  <th className="px-3 py-2 min-w-36">Memory</th>
-                  <th className="px-3 py-2">Kubelet</th>
-                  <th className="px-3 py-2">Runtime</th>
-                  <th className="px-3 py-2">IP</th>
-                  <th className="px-3 py-2">Age</th>
-                  <th className="px-3 py-2 text-right">Actions</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colNode")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colStatus")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colRoles")}</th>
+                  <th className="px-3 py-2 min-w-36">{t("kubernetes.monitor.nodes.colCpu")}</th>
+                  <th className="px-3 py-2 min-w-36">{t("kubernetes.monitor.nodes.colMemory")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colKubelet")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colRuntime")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colIp")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colAge")}</th>
+                  <th className="px-3 py-2 text-right">{t("kubernetes.monitor.nodes.colActions")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -1606,11 +1639,15 @@ export const ClusterMonitor: React.FC<{
                               : "border-rose-500/30 bg-rose-500/10 text-rose-300"
                           }`}
                         >
-                          {n.status}
+                          {n.status === "Ready"
+                            ? t("common.status.ready")
+                            : n.status === "NotReady"
+                              ? t("common.status.notReady")
+                              : n.status}
                         </span>
                       </td>
                       <td className="px-3 py-2 text-zinc-400">
-                        {n.roles.length ? n.roles.join(", ") : "worker"}
+                        {n.roles.length ? n.roles.join(", ") : t("kubernetes.monitor.nodes.workerRole")}
                       </td>
                       <td className="px-3 py-2">
                         {m ? (
@@ -1622,7 +1659,7 @@ export const ClusterMonitor: React.FC<{
                           </div>
                         ) : (
                           <span className="font-mono text-[10px] text-zinc-600">
-                            cap {fmtCpu(n.cpuCapacityM)}
+                            {t("kubernetes.monitor.nodes.cap", { val: fmtCpu(n.cpuCapacityM) })}
                           </span>
                         )}
                       </td>
@@ -1636,7 +1673,7 @@ export const ClusterMonitor: React.FC<{
                           </div>
                         ) : (
                           <span className="font-mono text-[10px] text-zinc-600">
-                            cap {formatBytes(n.memCapacityBytes)}
+                            {t("kubernetes.monitor.nodes.cap", { val: formatBytes(n.memCapacityBytes) })}
                           </span>
                         )}
                       </td>
@@ -1652,13 +1689,13 @@ export const ClusterMonitor: React.FC<{
                         <div className="flex items-center justify-end gap-1">
                           {n.unschedulable && (
                             <span className="rounded-none border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300">
-                              Cordoned
+                              {t("kubernetes.monitor.nodes.cordoned")}
                             </span>
                           )}
                           <Button
                             variant="ghost"
                             size="icon"
-                            title={n.unschedulable ? "Uncordon node" : "Cordon node"}
+                            title={n.unschedulable ? t("kubernetes.monitor.nodes.uncordon") : t("kubernetes.monitor.nodes.cordon")}
                             disabled={nodeBusy !== null || addingWorker}
                             onClick={() => void handleToggleCordon(n)}
                             className="rounded-none"
@@ -1672,7 +1709,7 @@ export const ClusterMonitor: React.FC<{
                           <Button
                             variant="ghost"
                             size="icon"
-                            title="Drain node"
+                            title={t("kubernetes.monitor.nodes.drain")}
                             disabled={nodeBusy !== null || addingWorker}
                             onClick={() => void handleDrain(n)}
                             className="rounded-none"
@@ -1683,7 +1720,7 @@ export const ClusterMonitor: React.FC<{
                             <Button
                               variant="ghost"
                               size="icon"
-                              title="Remove worker node (its pods are evicted first)"
+                              title={t("kubernetes.monitor.nodes.removeTitle")}
                               disabled={nodeBusy !== null || addingWorker}
                               onClick={() => void handleRemoveNode(n)}
                               className="rounded-none hover:text-rose-400"
@@ -1699,7 +1736,7 @@ export const ClusterMonitor: React.FC<{
                 {nodes.length === 0 && (
                   <tr>
                     <td colSpan={10} className="px-3 py-8 text-center text-zinc-500">
-                      {monitorError ? "Cluster unreachable" : "Loading nodes…"}
+                      {monitorError ? t("kubernetes.monitor.unreachable") : t("kubernetes.monitor.nodes.loading")}
                     </td>
                   </tr>
                 )}
@@ -1718,12 +1755,12 @@ export const ClusterMonitor: React.FC<{
                 <input
                   value={podSearch}
                   onChange={(e) => setPodSearch(e.target.value)}
-                  placeholder="Search pods, images, nodes…"
+                  placeholder={t("kubernetes.monitor.pods.searchPlaceholder")}
                   className="h-8 w-64 rounded-none bg-zinc-950 border border-zinc-800 pl-8 pr-3 text-xs text-white placeholder-zinc-600 focus:outline-none focus:border-indigo-500"
                 />
               </div>
               <span className="ml-auto text-[11px] text-zinc-500">
-                {filteredPods.length} pods
+                {t("kubernetes.monitor.pods.count", { count: filteredPods.length })}
               </span>
             </div>
 
@@ -1731,16 +1768,16 @@ export const ClusterMonitor: React.FC<{
               <table className="w-full text-xs">
                 <thead>
                   <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
-                    <th className="px-3 py-2">Namespace</th>
-                    <th className="px-3 py-2">Pod</th>
-                    <th className="px-3 py-2">Phase</th>
-                    <th className="px-3 py-2">Ready</th>
-                    <th className="px-3 py-2">Restarts</th>
-                    <th className="px-3 py-2">Node</th>
-                    <th className="px-3 py-2 min-w-28">CPU</th>
-                    <th className="px-3 py-2 min-w-28">Memory</th>
-                    <th className="px-3 py-2">Age</th>
-                    <th className="px-3 py-2 text-right">Actions</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.pods.colNamespace")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.pods.colPod")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.pods.colPhase")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.pods.colReady")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.pods.colRestarts")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.pods.colNode")}</th>
+                    <th className="px-3 py-2 min-w-28">{t("kubernetes.monitor.nodes.colCpu")}</th>
+                    <th className="px-3 py-2 min-w-28">{t("kubernetes.monitor.nodes.colMemory")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colAge")}</th>
+                    <th className="px-3 py-2 text-right">{t("kubernetes.monitor.nodes.colActions")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1764,7 +1801,7 @@ export const ClusterMonitor: React.FC<{
                               phaseBadge[p.phase] ?? "border-zinc-700 text-zinc-400"
                             }`}
                           >
-                            {p.phase}
+                            {translateStatus(p.phase)}
                             {p.reason && p.phase !== "Running" ? ` (${p.reason})` : ""}
                           </span>
                         </td>
@@ -1793,8 +1830,8 @@ export const ClusterMonitor: React.FC<{
                             <Button
                               variant="ghost"
                               size="icon"
-                              title="View logs"
-                              aria-label="View pod logs"
+                              title={t("kubernetes.monitor.pods.viewLogs")}
+                              aria-label={t("kubernetes.monitor.pods.viewLogsAria")}
                               onClick={() => setLogsFor({ ns: p.namespace, name: p.name })}
                               className="h-6 w-6 text-zinc-400 hover:text-white"
                             >
@@ -1803,8 +1840,8 @@ export const ClusterMonitor: React.FC<{
                             <Button
                               variant="ghost"
                               size="icon"
-                              title="Open an interactive shell in this pod"
-                              aria-label="Open pod terminal"
+                              title={t("kubernetes.monitor.pods.openShell")}
+                              aria-label={t("kubernetes.monitor.pods.openShellAria")}
                               disabled={p.phase !== "Running" || terminalBusy !== null}
                               onClick={() => openPodTerminal(p.namespace, p.name)}
                               className="h-6 w-6 text-zinc-400 hover:text-emerald-300 disabled:opacity-40"
@@ -1818,8 +1855,8 @@ export const ClusterMonitor: React.FC<{
                             <Button
                               variant="ghost"
                               size="icon"
-                              title="Forward a container port of this pod to localhost"
-                              aria-label="Forward pod port"
+                              title={t("kubernetes.monitor.pods.forwardPort")}
+                              aria-label={t("kubernetes.monitor.pods.forwardPortAria")}
                               disabled={podForwardBusy !== null}
                               onClick={() => void forwardPod(p)}
                               className="h-6 w-6 text-zinc-400 hover:text-emerald-300 disabled:opacity-40"
@@ -1833,8 +1870,8 @@ export const ClusterMonitor: React.FC<{
                             <Button
                               variant="ghost"
                               size="icon"
-                              title="View pod YAML"
-                              aria-label="View pod YAML"
+                              title={t("kubernetes.monitor.pods.viewYaml")}
+                              aria-label={t("kubernetes.monitor.pods.viewYaml")}
                               onClick={() =>
                                 openResourceView("pod", p.namespace, p.name)
                               }
@@ -1845,8 +1882,8 @@ export const ClusterMonitor: React.FC<{
                             <Button
                               variant="ghost"
                               size="icon"
-                              title="View pod events"
-                              aria-label="View pod events"
+                              title={t("kubernetes.monitor.pods.viewEvents")}
+                              aria-label={t("kubernetes.monitor.pods.viewEvents")}
                               onClick={() =>
                                 openResourceView("pod", p.namespace, p.name, "events")
                               }
@@ -1857,8 +1894,8 @@ export const ClusterMonitor: React.FC<{
                             <Button
                               variant="ghost"
                               size="icon"
-                              title="Delete pod"
-                              aria-label="Delete pod"
+                              title={t("kubernetes.monitor.pods.deletePod")}
+                              aria-label={t("kubernetes.monitor.pods.deletePod")}
                               onClick={() => handleDeletePod(p)}
                               className="h-6 w-6 text-zinc-400 hover:text-rose-400"
                             >
@@ -1872,7 +1909,7 @@ export const ClusterMonitor: React.FC<{
                   {filteredPods.length === 0 && (
                     <tr>
                       <td colSpan={10} className="px-3 py-8 text-center text-zinc-500">
-                        {monitorError ? "Cluster unreachable" : "No pods match."}
+                        {monitorError ? t("kubernetes.monitor.unreachable") : t("kubernetes.monitor.pods.noMatch")}
                       </td>
                     </tr>
                   )}
@@ -1888,13 +1925,13 @@ export const ClusterMonitor: React.FC<{
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
-                  <th className="px-3 py-2">Kind</th>
-                  <th className="px-3 py-2">Namespace</th>
-                  <th className="px-3 py-2">Name</th>
-                  <th className="px-3 py-2">Ready / Desired</th>
-                  <th className="px-3 py-2">Available</th>
-                  <th className="px-3 py-2 min-w-32">Health</th>
-                  <th className="px-3 py-2 text-right">Actions</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.workloads.colKind")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.pods.colNamespace")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.workloads.colName")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.workloads.colReadyDesired")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.workloads.colAvailable")}</th>
+                  <th className="px-3 py-2 min-w-32">{t("kubernetes.monitor.workloads.colHealth")}</th>
+                  <th className="px-3 py-2 text-right">{t("kubernetes.monitor.nodes.colActions")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -1915,7 +1952,9 @@ export const ClusterMonitor: React.FC<{
                       <td className="px-3 py-2 font-mono text-zinc-400">{w.available}</td>
                       <td className="px-3 py-2">
                         {w.desired === 0 ? (
-                          <span className="text-[10px] text-zinc-500">scaled to zero</span>
+                          <span className="text-[10px] text-zinc-500">
+                            {t("kubernetes.monitor.workloads.scaledToZero")}
+                          </span>
                         ) : (
                           <UsageBar pct={(w.ready / w.desired) * 100} danger={!healthy} />
                         )}
@@ -1926,7 +1965,7 @@ export const ClusterMonitor: React.FC<{
                             <Button
                               variant="ghost"
                               size="icon"
-                              title="Scale"
+                              title={t("kubernetes.monitor.workloads.scale")}
                               disabled={workloadOps.has(workloadKey(w.kind, w.namespace, w.name))}
                               onClick={() => {
                                 setScaleValue(String(w.desired));
@@ -1945,7 +1984,7 @@ export const ClusterMonitor: React.FC<{
                           <Button
                             variant="ghost"
                             size="icon"
-                            title="Rolling restart"
+                            title={t("kubernetes.monitor.workloads.rollingRestart")}
                             disabled={workloadOps.has(workloadKey(w.kind, w.namespace, w.name))}
                             onClick={() => handleRestart(w)}
                             className="h-6 w-6 text-zinc-400 hover:text-white"
@@ -1955,8 +1994,8 @@ export const ClusterMonitor: React.FC<{
                           <Button
                             variant="ghost"
                             size="icon"
-                            title="Stream workload logs"
-                            aria-label="Stream workload logs"
+                            title={t("kubernetes.monitor.workloads.streamLogs")}
+                            aria-label={t("kubernetes.monitor.workloads.streamLogs")}
                             onClick={() =>
                               openWorkloadLogs(w.kind.toLowerCase(), w.namespace, w.name)
                             }
@@ -1968,12 +2007,16 @@ export const ClusterMonitor: React.FC<{
                             <Button
                               variant="ghost"
                               size="icon"
-                              title="Logs (all pods)"
-                              aria-label="Logs for all pods of workload"
+                              title={t("kubernetes.monitor.workloads.allPodsLogs")}
+                              aria-label={t("kubernetes.monitor.workloads.allPodsLogsAria")}
                               onClick={() =>
                                 setSelectorLogsFor({
                                   ns: w.namespace,
-                                  title: `${w.kind}/${w.namespace}/${w.name} · all pods`,
+                                  title: t("kubernetes.monitor.workloads.allPodsLogsTitle", {
+                                    kind: w.kind,
+                                    ns: w.namespace,
+                                    name: w.name,
+                                  }),
                                   workloadKind: wk,
                                   workloadName: w.name,
                                 })
@@ -1986,8 +2029,8 @@ export const ClusterMonitor: React.FC<{
                           <Button
                             variant="ghost"
                             size="icon"
-                            title="View YAML"
-                            aria-label="View workload YAML"
+                            title={t("kubernetes.monitor.workloads.viewYaml")}
+                            aria-label={t("kubernetes.monitor.workloads.viewYamlAria")}
                             onClick={() =>
                               openResourceView(w.kind.toLowerCase(), w.namespace, w.name)
                             }
@@ -1998,8 +2041,8 @@ export const ClusterMonitor: React.FC<{
                           <Button
                             variant="ghost"
                             size="icon"
-                            title="View events"
-                            aria-label="View workload events"
+                            title={t("kubernetes.monitor.workloads.viewEvents")}
+                            aria-label={t("kubernetes.monitor.workloads.viewEventsAria")}
                             onClick={() =>
                               openResourceView(
                                 w.kind.toLowerCase(),
@@ -2015,7 +2058,7 @@ export const ClusterMonitor: React.FC<{
                           <Button
                             variant="ghost"
                             size="icon"
-                            title="Delete workload"
+                            title={t("kubernetes.monitor.workloads.deleteWorkload")}
                             onClick={() =>
                               handleDeleteResource(wk, w.namespace, w.name, w.kind)
                             }
@@ -2031,7 +2074,7 @@ export const ClusterMonitor: React.FC<{
                 {filteredWorkloads.length === 0 && (
                   <tr>
                     <td colSpan={7} className="px-3 py-8 text-center text-zinc-500">
-                      {monitorError ? "Cluster unreachable" : "No workloads yet."}
+                      {monitorError ? t("kubernetes.monitor.unreachable") : t("kubernetes.monitor.workloads.empty")}
                     </td>
                   </tr>
                 )}
@@ -2046,13 +2089,13 @@ export const ClusterMonitor: React.FC<{
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
-                  <th className="px-3 py-2">Type</th>
-                  <th className="px-3 py-2">Reason</th>
-                  <th className="px-3 py-2">Object</th>
-                  <th className="px-3 py-2">Namespace</th>
-                  <th className="px-3 py-2">Message</th>
-                  <th className="px-3 py-2">Count</th>
-                  <th className="px-3 py-2">Last seen</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.events.colType")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.events.colReason")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.events.colObject")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.pods.colNamespace")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.events.colMessage")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.events.colCount")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.events.colLastSeen")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -2069,7 +2112,11 @@ export const ClusterMonitor: React.FC<{
                             : "border-zinc-700 text-zinc-400"
                         }`}
                       >
-                        {e.type}
+                        {e.type === "Warning"
+                          ? t("kubernetes.monitor.events.typeWarning")
+                          : e.type === "Normal"
+                            ? t("kubernetes.monitor.events.typeNormal")
+                            : e.type}
                       </span>
                     </td>
                     <td className="px-3 py-2 font-mono text-zinc-300">{e.reason}</td>
@@ -2087,7 +2134,7 @@ export const ClusterMonitor: React.FC<{
                 {filteredEvents.length === 0 && (
                   <tr>
                     <td colSpan={7} className="px-3 py-8 text-center text-zinc-500">
-                      {monitorError ? "Cluster unreachable" : "No events."}
+                      {monitorError ? t("kubernetes.monitor.unreachable") : t("kubernetes.monitor.events.empty")}
                     </td>
                   </tr>
                 )}
@@ -2132,13 +2179,13 @@ export const ClusterMonitor: React.FC<{
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
-                  <th className="px-3 py-2">Namespace</th>
-                  <th className="px-3 py-2">Name</th>
-                  <th className="px-3 py-2">Type</th>
-                  <th className="px-3 py-2">Cluster IP</th>
-                  <th className="px-3 py-2">Ports</th>
-                  <th className="px-3 py-2">Age</th>
-                  <th className="px-3 py-2 text-right">Actions</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.pods.colNamespace")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.workloads.colName")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.services.colType")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.services.colClusterIp")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.services.colPorts")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colAge")}</th>
+                  <th className="px-3 py-2 text-right">{t("kubernetes.monitor.nodes.colActions")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -2161,16 +2208,16 @@ export const ClusterMonitor: React.FC<{
                         size="icon"
                         title={
                           s.selector
-                            ? `Logs of all pods behind this service (${s.selector})`
-                            : "This service has no pod selector"
+                            ? t("kubernetes.monitor.services.podLogsTitle", { selector: s.selector })
+                            : t("kubernetes.monitor.services.noSelectorTitle")
                         }
-                        aria-label="View logs of the service's pods"
+                        aria-label={t("kubernetes.monitor.services.podLogsAria")}
                         disabled={!s.selector}
                         onClick={() =>
                           setSelectorLogsFor({
                             ns: s.namespace,
                             selector: s.selector,
-                            title: `Service ${s.name}`,
+                            title: t("kubernetes.monitor.services.modalTitle", { name: s.name }),
                           })
                         }
                         className="h-6 w-6 text-zinc-400 hover:text-emerald-300 disabled:opacity-30"
@@ -2180,8 +2227,8 @@ export const ClusterMonitor: React.FC<{
                       <Button
                         variant="ghost"
                         size="icon"
-                        title="Forward a port of this service to localhost"
-                        aria-label="Forward service port"
+                        title={t("kubernetes.monitor.services.forwardTitle")}
+                        aria-label={t("kubernetes.monitor.services.forwardAria")}
                         disabled={servicePorts(s.ports).length === 0}
                         onClick={() => void forwardService(s)}
                         className="h-6 w-6 text-zinc-400 hover:text-emerald-300 disabled:opacity-30"
@@ -2191,8 +2238,8 @@ export const ClusterMonitor: React.FC<{
                       <Button
                         variant="ghost"
                         size="icon"
-                        title="View YAML"
-                        aria-label="View service YAML"
+                        title={t("kubernetes.monitor.workloads.viewYaml")}
+                        aria-label={t("kubernetes.monitor.services.viewYamlAria")}
                         onClick={() => openResourceView("service", s.namespace, s.name)}
                         className="h-6 w-6 text-zinc-400 hover:text-sky-300"
                       >
@@ -2201,8 +2248,8 @@ export const ClusterMonitor: React.FC<{
                       <Button
                         variant="ghost"
                         size="icon"
-                        title="View events"
-                        aria-label="View service events"
+                        title={t("kubernetes.monitor.workloads.viewEvents")}
+                        aria-label={t("kubernetes.monitor.services.viewEventsAria")}
                         onClick={() =>
                           openResourceView("service", s.namespace, s.name, "events")
                         }
@@ -2213,7 +2260,7 @@ export const ClusterMonitor: React.FC<{
                       <Button
                         variant="ghost"
                         size="icon"
-                        title="Delete service"
+                        title={t("kubernetes.monitor.services.deleteTitle")}
                         onClick={() => handleDeleteResource("service", s.namespace, s.name, "Service")}
                         className="h-6 w-6 text-zinc-400 hover:text-rose-400"
                       >
@@ -2225,7 +2272,7 @@ export const ClusterMonitor: React.FC<{
                 {filteredServices.length === 0 && (
                   <tr>
                     <td colSpan={7} className="px-3 py-8 text-center text-zinc-500">
-                      {monitorError ? "Cluster unreachable" : "No services."}
+                      {monitorError ? t("kubernetes.monitor.unreachable") : t("kubernetes.monitor.services.empty")}
                     </td>
                   </tr>
                 )}
@@ -2236,21 +2283,21 @@ export const ClusterMonitor: React.FC<{
           <div>
             <div className="mb-2 flex items-center gap-2 px-1">
               <Folder className="h-3.5 w-3.5 text-zinc-500" />
-              <h3 className="text-xs font-semibold text-zinc-300">Ingresses</h3>
+              <h3 className="text-xs font-semibold text-zinc-300">{t("kubernetes.monitor.ingresses.heading")}</h3>
               <span className="text-[11px] text-zinc-500">{filteredIngresses.length}</span>
             </div>
             <div className="overflow-x-auto rounded-none border border-zinc-800/80 select-text">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
-                    <th className="px-3 py-2">Namespace</th>
-                    <th className="px-3 py-2">Name</th>
-                    <th className="px-3 py-2">Class</th>
-                    <th className="px-3 py-2">Hosts</th>
-                    <th className="px-3 py-2">Address</th>
-                    <th className="px-3 py-2">TLS</th>
-                    <th className="px-3 py-2">Age</th>
-                    <th className="px-3 py-2 text-right">Actions</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.pods.colNamespace")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.workloads.colName")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.ingresses.colClass")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.ingresses.colHosts")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.ingresses.colAddress")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.ingresses.colTls")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colAge")}</th>
+                    <th className="px-3 py-2 text-right">{t("kubernetes.monitor.nodes.colActions")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -2288,8 +2335,8 @@ export const ClusterMonitor: React.FC<{
                           <Button
                             variant="ghost"
                             size="icon"
-                            title="View YAML"
-                            aria-label="View ingress YAML"
+                            title={t("kubernetes.monitor.workloads.viewYaml")}
+                            aria-label={t("kubernetes.monitor.ingresses.viewYamlAria")}
                             onClick={() => openResourceView("ingress", i.namespace, i.name)}
                             className="h-6 w-6 text-zinc-400 hover:text-sky-300"
                           >
@@ -2298,8 +2345,8 @@ export const ClusterMonitor: React.FC<{
                           <Button
                             variant="ghost"
                             size="icon"
-                            title="Delete ingress"
-                            aria-label="Delete ingress"
+                            title={t("kubernetes.monitor.ingresses.deleteTitle")}
+                            aria-label={t("kubernetes.monitor.ingresses.deleteTitle")}
                             onClick={() =>
                               handleDeleteResource("ingress", i.namespace, i.name, "Ingress")
                             }
@@ -2314,7 +2361,7 @@ export const ClusterMonitor: React.FC<{
                   {filteredIngresses.length === 0 && (
                     <tr>
                       <td colSpan={8} className="px-3 py-8 text-center text-zinc-500">
-                        {monitorError ? "Cluster unreachable" : "No ingresses."}
+                        {monitorError ? t("kubernetes.monitor.unreachable") : t("kubernetes.monitor.ingresses.empty")}
                       </td>
                     </tr>
                   )}
@@ -2324,7 +2371,9 @@ export const ClusterMonitor: React.FC<{
           </div>
 
           <div>
-            <h3 className="mb-2 px-1 text-xs font-semibold text-zinc-300">Links</h3>
+            <h3 className="mb-2 px-1 text-xs font-semibold text-zinc-300">
+              {t("kubernetes.monitor.services.linksHeading")}
+            </h3>
             <ServiceLinksPanel cluster={cluster} refreshKey={childRefreshKey} />
           </div>
           </div>
@@ -2334,12 +2383,12 @@ export const ClusterMonitor: React.FC<{
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
-                  <th className="px-3 py-2">Namespace</th>
-                  <th className="px-3 py-2">Name</th>
-                  <th className="px-3 py-2">Kind</th>
-                  <th className="px-3 py-2">Keys</th>
-                  <th className="px-3 py-2">Age</th>
-                  <th className="px-3 py-2 text-right">Actions</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.pods.colNamespace")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.workloads.colName")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.workloads.colKind")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.config.colKeys")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colAge")}</th>
+                  <th className="px-3 py-2 text-right">{t("kubernetes.monitor.nodes.colActions")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -2374,8 +2423,8 @@ export const ClusterMonitor: React.FC<{
                       <Button
                         variant="ghost"
                         size="icon"
-                        title="View YAML"
-                        aria-label="View resource YAML"
+                        title={t("kubernetes.monitor.workloads.viewYaml")}
+                        aria-label={t("kubernetes.monitor.config.viewYamlAria")}
                         onClick={() =>
                           openResourceView(
                             c.resourceKind === "Secret" ? "secret" : "configmap",
@@ -2390,8 +2439,8 @@ export const ClusterMonitor: React.FC<{
                       <Button
                         variant="ghost"
                         size="icon"
-                        title="View events"
-                        aria-label="View resource events"
+                        title={t("kubernetes.monitor.workloads.viewEvents")}
+                        aria-label={t("kubernetes.monitor.config.viewEventsAria")}
                         onClick={() =>
                           openResourceView(
                             c.resourceKind === "Secret" ? "secret" : "configmap",
@@ -2407,7 +2456,7 @@ export const ClusterMonitor: React.FC<{
                       <Button
                         variant="ghost"
                         size="icon"
-                        title={`Delete ${c.resourceKind.toLowerCase()}`}
+                        title={t("kubernetes.monitor.config.deleteTitle", { kind: c.resourceKind })}
                         onClick={() =>
                           handleDeleteResource(
                             c.resourceKind === "Secret" ? "secret" : "configmap",
@@ -2426,7 +2475,7 @@ export const ClusterMonitor: React.FC<{
                 {filteredConfigs.length === 0 && (
                   <tr>
                     <td colSpan={6} className="px-3 py-8 text-center text-zinc-500">
-                      {monitorError ? "Cluster unreachable" : "No config maps or secrets."}
+                      {monitorError ? t("kubernetes.monitor.unreachable") : t("kubernetes.monitor.config.empty")}
                     </td>
                   </tr>
                 )}
@@ -2442,14 +2491,14 @@ export const ClusterMonitor: React.FC<{
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
-                  <th className="px-3 py-2">Namespace</th>
-                  <th className="px-3 py-2">Name</th>
-                  <th className="px-3 py-2">Status</th>
-                  <th className="px-3 py-2">Capacity</th>
-                  <th className="px-3 py-2">Access</th>
-                  <th className="px-3 py-2">Class</th>
-                  <th className="px-3 py-2">Age</th>
-                  <th className="px-3 py-2 text-right">Actions</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.pods.colNamespace")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.workloads.colName")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colStatus")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.pvcs.colCapacity")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.pvcs.colAccess")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.pvcs.colClass")}</th>
+                  <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colAge")}</th>
+                  <th className="px-3 py-2 text-right">{t("kubernetes.monitor.nodes.colActions")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -2483,8 +2532,8 @@ export const ClusterMonitor: React.FC<{
                       <Button
                         variant="ghost"
                         size="icon"
-                        title="View YAML"
-                        aria-label="View PVC YAML"
+                        title={t("kubernetes.monitor.workloads.viewYaml")}
+                        aria-label={t("kubernetes.monitor.pvcs.viewYamlAria")}
                         onClick={() =>
                           openResourceView("persistentvolumeclaim", p.namespace, p.name)
                         }
@@ -2495,7 +2544,7 @@ export const ClusterMonitor: React.FC<{
                       <Button
                         variant="ghost"
                         size="icon"
-                        title="Delete PVC"
+                        title={t("kubernetes.monitor.pvcs.deleteTitle")}
                         onClick={() =>
                           handleDeleteResource(
                             "persistentvolumeclaim",
@@ -2514,7 +2563,7 @@ export const ClusterMonitor: React.FC<{
                 {filteredPvcs.length === 0 && (
                   <tr>
                     <td colSpan={8} className="px-3 py-8 text-center text-zinc-500">
-                      {monitorError ? "Cluster unreachable" : "No persistent volume claims."}
+                      {monitorError ? t("kubernetes.monitor.unreachable") : t("kubernetes.monitor.pvcs.empty")}
                     </td>
                   </tr>
                 )}
@@ -2525,23 +2574,23 @@ export const ClusterMonitor: React.FC<{
           <div>
             <div className="mb-2 flex items-center gap-2 px-1">
               <Package className="h-3.5 w-3.5 text-zinc-500" />
-              <h3 className="text-xs font-semibold text-zinc-300">Persistent Volumes</h3>
+              <h3 className="text-xs font-semibold text-zinc-300">{t("kubernetes.monitor.pvs.heading")}</h3>
               <span className="text-[11px] text-zinc-500">{pvs.length}</span>
-              <span className="text-[10px] text-zinc-600">cluster-scoped</span>
+              <span className="text-[10px] text-zinc-600">{t("kubernetes.monitor.pvs.clusterScoped")}</span>
             </div>
             <div className="overflow-x-auto rounded-none border border-zinc-800/80 select-text">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
-                    <th className="px-3 py-2">Name</th>
-                    <th className="px-3 py-2">Capacity</th>
-                    <th className="px-3 py-2">Access</th>
-                    <th className="px-3 py-2">Reclaim</th>
-                    <th className="px-3 py-2">Status</th>
-                    <th className="px-3 py-2">Class</th>
-                    <th className="px-3 py-2">Claim</th>
-                    <th className="px-3 py-2">Age</th>
-                    <th className="px-3 py-2 text-right">Actions</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.workloads.colName")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.pvcs.colCapacity")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.pvcs.colAccess")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.pvs.colReclaim")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colStatus")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.pvcs.colClass")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.pvs.colClaim")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colAge")}</th>
+                    <th className="px-3 py-2 text-right">{t("kubernetes.monitor.nodes.colActions")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -2577,8 +2626,8 @@ export const ClusterMonitor: React.FC<{
                           <Button
                             variant="ghost"
                             size="icon"
-                            title="View YAML"
-                            aria-label="View persistent volume YAML"
+                            title={t("kubernetes.monitor.workloads.viewYaml")}
+                            aria-label={t("kubernetes.monitor.pvs.viewYamlAria")}
                             onClick={() => openResourceView("persistentvolume", null, v.name)}
                             className="h-6 w-6 text-zinc-400 hover:text-sky-300"
                           >
@@ -2587,8 +2636,8 @@ export const ClusterMonitor: React.FC<{
                           <Button
                             variant="ghost"
                             size="icon"
-                            title="Delete persistent volume"
-                            aria-label="Delete persistent volume"
+                            title={t("kubernetes.monitor.pvs.deleteTitle")}
+                            aria-label={t("kubernetes.monitor.pvs.deleteAria")}
                             onClick={() =>
                               handleDeleteResource("persistentvolume", null, v.name, "PersistentVolume")
                             }
@@ -2603,7 +2652,7 @@ export const ClusterMonitor: React.FC<{
                   {pvs.length === 0 && (
                     <tr>
                       <td colSpan={9} className="px-3 py-8 text-center text-zinc-500">
-                        {monitorError ? "Cluster unreachable" : "No persistent volumes."}
+                        {monitorError ? t("kubernetes.monitor.unreachable") : t("kubernetes.monitor.pvs.empty")}
                       </td>
                     </tr>
                   )}
@@ -2619,7 +2668,7 @@ export const ClusterMonitor: React.FC<{
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[11px] text-zinc-500">
-                {namespaceList.length} namespaces
+                {t("kubernetes.monitor.namespaces.count", { count: namespaceList.length })}
               </span>
               <Button
                 variant="outline"
@@ -2628,17 +2677,17 @@ export const ClusterMonitor: React.FC<{
                 className="ml-auto gap-1.5"
               >
                 <Plus className="h-3.5 w-3.5" />
-                Create namespace
+                {t("kubernetes.monitor.namespaces.create")}
               </Button>
             </div>
             <div className="overflow-x-auto rounded-none border border-zinc-800/80 select-text">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
-                    <th className="px-3 py-2">Name</th>
-                    <th className="px-3 py-2">Status</th>
-                    <th className="px-3 py-2">Age</th>
-                    <th className="px-3 py-2 text-right">Actions</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.workloads.colName")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colStatus")}</th>
+                    <th className="px-3 py-2">{t("kubernetes.monitor.nodes.colAge")}</th>
+                    <th className="px-3 py-2 text-right">{t("kubernetes.monitor.nodes.colActions")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -2660,7 +2709,7 @@ export const ClusterMonitor: React.FC<{
                                 : "border-amber-500/30 bg-amber-500/10 text-amber-300"
                             }`}
                           >
-                            {n.status}
+                            {translateStatus(n.status)}
                           </span>
                         </td>
                         <td className="px-3 py-2 text-zinc-500">
@@ -2669,13 +2718,15 @@ export const ClusterMonitor: React.FC<{
                         <td className="px-3 py-2">
                           <div className="flex items-center justify-end gap-1">
                             {system && (
-                              <span className="mr-1 text-[10px] text-zinc-600">system</span>
+                              <span className="mr-1 text-[10px] text-zinc-600">
+                                {t("kubernetes.monitor.namespaces.systemBadge")}
+                              </span>
                             )}
                             <Button
                               variant="ghost"
                               size="icon"
-                              title="View YAML"
-                              aria-label="View namespace YAML"
+                              title={t("kubernetes.monitor.workloads.viewYaml")}
+                              aria-label={t("kubernetes.monitor.namespaces.viewYamlAria")}
                               onClick={() => openResourceView("namespace", null, n.name)}
                               className="h-6 w-6 text-zinc-400 hover:text-sky-300"
                             >
@@ -2684,8 +2735,12 @@ export const ClusterMonitor: React.FC<{
                             <Button
                               variant="ghost"
                               size="icon"
-                              title={system ? "System namespaces cannot be deleted here" : "Delete namespace"}
-                              aria-label="Delete namespace"
+                              title={
+                                system
+                                  ? t("kubernetes.monitor.namespaces.systemProtectedTitle")
+                                  : t("kubernetes.monitor.namespaces.deleteTitle")
+                              }
+                              aria-label={t("kubernetes.monitor.namespaces.deleteTitle")}
                               disabled={system}
                               onClick={() => void handleDeleteNamespace(n)}
                               className="h-6 w-6 text-zinc-400 hover:text-rose-400 disabled:opacity-30"
@@ -2700,7 +2755,7 @@ export const ClusterMonitor: React.FC<{
                   {namespaceList.length === 0 && (
                     <tr>
                       <td colSpan={4} className="px-3 py-8 text-center text-zinc-500">
-                        {monitorError ? "Cluster unreachable" : "No namespaces."}
+                        {monitorError ? t("kubernetes.monitor.unreachable") : t("kubernetes.monitor.namespaces.empty")}
                       </td>
                     </tr>
                   )}
@@ -2717,8 +2772,12 @@ export const ClusterMonitor: React.FC<{
         onClose={() => setLogsFor(null)}
         ariaLabel={
           logsFor
-            ? `${logsFor.workloadKind ? `${logsFor.workloadKind}/` : ""}${logsFor.ns}/${logsFor.name} logs`
-            : "Pod logs"
+            ? t("kubernetes.monitor.logsModal.aria", {
+                prefix: logsFor.workloadKind ? `${logsFor.workloadKind}/` : "",
+                ns: logsFor.ns,
+                name: logsFor.name,
+              })
+            : t("kubernetes.monitor.logsModal.defaultAria")
         }
         className="flex w-[80vw] h-[90vh] flex-col rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
       >
@@ -2730,12 +2789,12 @@ export const ClusterMonitor: React.FC<{
                 {logsFor.workloadKind ? `${logsFor.workloadKind}/` : ""}
                 {logsFor.ns}/{logsFor.name}
               </span>
-              <span className="text-[11px] text-zinc-500">logs (last 300 lines)</span>
+              <span className="text-[11px] text-zinc-500">{t("kubernetes.monitor.logsModal.subtitle")}</span>
               <div className="ml-auto flex items-center gap-1">
                 <Button
                   variant="ghost"
                   size="icon"
-                  title="Reload logs"
+                  title={t("kubernetes.monitor.logsModal.reload")}
                   onClick={() =>
                     loadLogs(logsFor.ns, logsFor.name, 300, logsFor.workloadKind)
                   }
@@ -2746,7 +2805,7 @@ export const ClusterMonitor: React.FC<{
                 <Button
                   variant="ghost"
                   size="icon"
-                  title="Copy logs"
+                  title={t("kubernetes.monitor.logsModal.copy")}
                   onClick={() => navigator.clipboard.writeText(logsText).catch(() => {})}
                   className="h-7 w-7 rounded-none text-zinc-400 hover:text-white"
                 >
@@ -2755,7 +2814,7 @@ export const ClusterMonitor: React.FC<{
                 <Button
                   variant="ghost"
                   size="icon"
-                  title="Close"
+                  title={t("common.app.close")}
                   onClick={() => setLogsFor(null)}
                   className="h-7 w-7 rounded-none text-zinc-400 hover:text-white"
                 >
@@ -2765,12 +2824,12 @@ export const ClusterMonitor: React.FC<{
             </div>
             <div className="flex-1 overflow-auto bg-zinc-950/60 px-4 py-3 select-text">
               {logsLoading ? (
-                <p className="text-xs text-zinc-500">Loading logs…</p>
+                <p className="text-xs text-zinc-500">{t("kubernetes.monitor.logsModal.loading")}</p>
               ) : logsError ? (
                 <p className="text-xs text-rose-400">{logsError}</p>
               ) : (
                 <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-zinc-300 select-text">
-                  {logsText || "(empty)"}
+                  {logsText || t("kubernetes.monitor.logsModal.empty")}
                 </pre>
               )}
             </div>
@@ -2782,7 +2841,11 @@ export const ClusterMonitor: React.FC<{
       <ModalShell
         open={yamlFor !== null}
         onClose={() => setYamlFor(null)}
-        ariaLabel={yamlFor ? `${yamlFor.kind} ${yamlFor.name} YAML` : "Resource YAML"}
+        ariaLabel={
+          yamlFor
+            ? t("kubernetes.monitor.yamlModal.aria", { kind: yamlFor.kind, name: yamlFor.name })
+            : t("kubernetes.monitor.yamlModal.defaultAria")
+        }
         className="w-[80vw] h-[90vh] flex flex-col rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
       >
         {yamlFor && (
@@ -2793,38 +2856,41 @@ export const ClusterMonitor: React.FC<{
                   {yamlFor.kind} · {yamlFor.name}
                 </p>
                 <p className="text-[11px] text-zinc-500">
-                  {yamlFor.ns ? `namespace ${yamlFor.ns}` : "cluster-scoped"}
+                  {yamlFor.ns ? `namespace ${yamlFor.ns}` : t("kubernetes.monitor.pvs.clusterScoped")}
                 </p>
               </div>
               <div className="flex items-center gap-1">
                 <Button
                   variant="outline"
                   size="sm"
-                  title="Edit this manifest and apply it"
+                  title={t("kubernetes.monitor.yamlModal.editTitle")}
                   disabled={!yamlText || yamlLoading}
                   onClick={() =>
                     setApplyFor({
                       tab: "yaml",
                       yaml: stripServerFields(yamlText),
-                      title: `Edit ${yamlFor.kind}/${yamlFor.name}`,
+                      title: t("kubernetes.monitor.yamlModal.editWindowTitle", {
+                        kind: yamlFor.kind,
+                        name: yamlFor.name,
+                      }),
                     })
                   }
                   className="mr-1 h-7 rounded-none px-2.5 text-[11px]"
                 >
-                  Edit
+                  {t("common.app.edit")}
                 </Button>
                 <Button
                   variant="ghost"
                   size="icon"
-                  title="Copy YAML"
-                  aria-label="Copy YAML"
+                  title={t("kubernetes.monitor.yamlModal.copy")}
+                  aria-label={t("kubernetes.monitor.yamlModal.copy")}
                   disabled={!yamlText}
                   onClick={async () => {
                     try {
                       await navigator.clipboard.writeText(yamlText);
-                      toast.success("YAML copied");
+                      toast.success(t("kubernetes.monitor.yamlModal.copied"));
                     } catch (e) {
-                      toast.error("Copy failed", String(e));
+                      toast.error(t("kubernetes.page.copyFailed"), String(e));
                     }
                   }}
                   className="h-7 w-7 rounded-none text-zinc-400"
@@ -2834,8 +2900,8 @@ export const ClusterMonitor: React.FC<{
                 <Button
                   variant="ghost"
                   size="icon"
-                  title="Close"
-                  aria-label="Close YAML viewer"
+                  title={t("common.app.close")}
+                  aria-label={t("kubernetes.monitor.yamlModal.closeAria")}
                   onClick={() => setYamlFor(null)}
                   className="h-7 w-7 rounded-none text-zinc-400"
                 >
@@ -2846,7 +2912,7 @@ export const ClusterMonitor: React.FC<{
             <div className="flex-1 min-h-0 overflow-auto px-4 py-3 select-text">
               {yamlLoading ? (
                 <div className="flex items-center gap-2 text-xs text-zinc-500">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading manifest…
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> {t("kubernetes.monitor.yamlModal.loading")}
                 </div>
               ) : yamlError ? (
                 <p className="text-xs text-rose-400">{yamlError}</p>
@@ -2864,7 +2930,11 @@ export const ClusterMonitor: React.FC<{
       <ModalShell
         open={eventsFor !== null}
         onClose={() => setEventsFor(null)}
-        ariaLabel={eventsFor ? `Events ${eventsFor.kind} ${eventsFor.name}` : "Resource events"}
+        ariaLabel={
+          eventsFor
+            ? t("kubernetes.monitor.eventsModal.aria", { kind: eventsFor.kind, name: eventsFor.name })
+            : t("kubernetes.monitor.eventsModal.defaultAria")
+        }
         className="w-[80vw] h-[90vh] flex flex-col rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
       >
         {eventsFor && (
@@ -2872,18 +2942,18 @@ export const ClusterMonitor: React.FC<{
             <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800">
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-white truncate">
-                  Events · {eventsFor.kind} {eventsFor.name}
+                  {t("kubernetes.monitor.eventsModal.heading", { kind: eventsFor.kind, name: eventsFor.name })}
                 </p>
                 <p className="text-[11px] text-zinc-500">
-                  {eventsFor.ns ? `namespace ${eventsFor.ns}` : "cluster-scoped"}
+                  {eventsFor.ns ? `namespace ${eventsFor.ns}` : t("kubernetes.monitor.pvs.clusterScoped")}
                 </p>
               </div>
               <div className="flex items-center gap-1">
                 <Button
                   variant="ghost"
                   size="icon"
-                  title="Copy events"
-                  aria-label="Copy events"
+                  title={t("kubernetes.monitor.eventsModal.copy")}
+                  aria-label={t("kubernetes.monitor.eventsModal.copy")}
                   disabled={eventsList.length === 0}
                   onClick={async () => {
                     const text = eventsList
@@ -2894,9 +2964,12 @@ export const ClusterMonitor: React.FC<{
                       .join("\n");
                     try {
                       await navigator.clipboard.writeText(text);
-                      toast.success("Events copied", `${eventsList.length} event(s) copied.`);
+                      toast.success(
+                        t("kubernetes.monitor.eventsModal.copiedToast"),
+                        t("kubernetes.monitor.eventsModal.copiedDesc", { count: eventsList.length })
+                      );
                     } catch (err) {
-                      toast.error("Copy failed", String(err));
+                      toast.error(t("kubernetes.page.copyFailed"), String(err));
                     }
                   }}
                   className="h-7 w-7 rounded-none text-zinc-400"
@@ -2906,8 +2979,8 @@ export const ClusterMonitor: React.FC<{
                 <Button
                   variant="ghost"
                   size="icon"
-                  title="Close"
-                  aria-label="Close events viewer"
+                  title={t("common.app.close")}
+                  aria-label={t("kubernetes.monitor.eventsModal.closeAria")}
                   onClick={() => setEventsFor(null)}
                   className="h-7 w-7 rounded-none text-zinc-400"
                 >
@@ -2918,24 +2991,24 @@ export const ClusterMonitor: React.FC<{
             <div className="flex-1 min-h-0 overflow-auto select-text">
               {eventsLoading ? (
                 <div className="flex items-center gap-2 px-4 py-3 text-xs text-zinc-500">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading events…
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> {t("kubernetes.monitor.eventsModal.loading")}
                 </div>
               ) : eventsError ? (
                 <p className="px-4 py-3 text-xs text-rose-400">{eventsError}</p>
               ) : eventsList.length === 0 ? (
                 <p className="px-4 py-6 text-center text-xs text-zinc-500">
-                  No events recorded for this resource.
+                  {t("kubernetes.monitor.eventsModal.empty")}
                 </p>
               ) : (
                 <table className="w-full text-xs">
                   <thead>
                     <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
-                      <th className="px-3 py-2 font-medium">Type</th>
-                      <th className="px-3 py-2 font-medium">Reason</th>
-                      <th className="px-3 py-2 font-medium">Object</th>
-                      <th className="px-3 py-2 font-medium">Message</th>
-                      <th className="px-3 py-2 font-medium">Count</th>
-                      <th className="px-3 py-2 font-medium">Last seen</th>
+                      <th className="px-3 py-2 font-medium">{t("kubernetes.monitor.events.colType")}</th>
+                      <th className="px-3 py-2 font-medium">{t("kubernetes.monitor.events.colReason")}</th>
+                      <th className="px-3 py-2 font-medium">{t("kubernetes.monitor.events.colObject")}</th>
+                      <th className="px-3 py-2 font-medium">{t("kubernetes.monitor.events.colMessage")}</th>
+                      <th className="px-3 py-2 font-medium">{t("kubernetes.monitor.events.colCount")}</th>
+                      <th className="px-3 py-2 font-medium">{t("kubernetes.monitor.events.colLastSeen")}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-800/60">
@@ -2949,7 +3022,11 @@ export const ClusterMonitor: React.FC<{
                                 : "bg-zinc-800 text-zinc-400 border-zinc-700"
                             }`}
                           >
-                            {ev.type}
+                            {ev.type === "Warning"
+                              ? t("kubernetes.monitor.events.typeWarning")
+                              : ev.type === "Normal"
+                                ? t("kubernetes.monitor.events.typeNormal")
+                                : ev.type}
                           </span>
                         </td>
                         <td className="px-3 py-2 font-mono text-zinc-300">{ev.reason}</td>
@@ -3010,7 +3087,11 @@ export const ClusterMonitor: React.FC<{
       <ModalShell
         open={terminalFor !== null}
         onClose={() => setTerminalFor(null)}
-        ariaLabel={terminalFor ? `Terminal ${terminalFor.name}` : "Pod terminal"}
+        ariaLabel={
+          terminalFor
+            ? t("kubernetes.monitor.terminalModal.aria", { name: terminalFor.name })
+            : t("kubernetes.monitor.terminalModal.defaultAria")
+        }
         className="w-[80vw] h-[90vh] flex flex-col rounded-none border border-zinc-800 bg-zinc-950 shadow-2xl"
       >
         {terminalFor && (
@@ -3018,20 +3099,20 @@ export const ClusterMonitor: React.FC<{
             <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800">
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-white truncate">
-                  Terminal · {terminalFor.name}
+                  {t("kubernetes.monitor.terminalModal.heading", { name: terminalFor.name })}
                 </p>
                 <p className="text-[11px] text-zinc-500">
                   {cluster} · namespace {terminalFor.ns} ·{" "}
                   {terminalFor.mode === "debug"
-                    ? "busybox debug container"
+                    ? t("kubernetes.monitor.terminalModal.debugContainer")
                     : terminalFor.shell}
                 </p>
               </div>
               <Button
                 variant="ghost"
                 size="icon"
-                title="Close terminal"
-                aria-label="Close terminal"
+                title={t("kubernetes.monitor.terminalModal.close")}
+                aria-label={t("kubernetes.monitor.terminalModal.close")}
                 onClick={() => setTerminalFor(null)}
                 className="h-7 w-7 rounded-none text-zinc-400"
               >
@@ -3083,7 +3164,11 @@ export const ClusterMonitor: React.FC<{
           !!scaleFor &&
           workloadOps.has(workloadKey(scaleFor.kind, scaleFor.ns, scaleFor.name))
         }
-        ariaLabel={scaleFor ? `Scale ${scaleFor.kind} ${scaleFor.name}` : "Scale workload"}
+        ariaLabel={
+          scaleFor
+            ? t("kubernetes.monitor.scaleModal.aria", { kind: scaleFor.kind, name: scaleFor.name })
+            : t("kubernetes.monitor.scaleModal.defaultAria")
+        }
         className="w-full max-w-sm rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
       >
         {scaleFor && (
@@ -3095,15 +3180,15 @@ export const ClusterMonitor: React.FC<{
           >
             <div className="border-b border-zinc-800 px-4 py-3">
               <span className="text-sm font-semibold text-white">
-                Scale {scaleFor.kind}: {scaleFor.name}
+                {t("kubernetes.monitor.scaleModal.title", { kind: scaleFor.kind, name: scaleFor.name })}
               </span>
               <p className="text-[11px] text-zinc-500 mt-0.5">
-                {scaleFor.ns} · currently {scaleFor.current} replica(s)
+                {t("kubernetes.monitor.scaleModal.subtitle", { ns: scaleFor.ns, count: scaleFor.current })}
               </p>
             </div>
             <div className="px-4 py-4">
               <label htmlFor="scale-replicas-input" className="block text-xs text-zinc-400 mb-1">
-                Replicas
+                {t("kubernetes.monitor.scaleModal.replicas")}
               </label>
               <input
                 id="scale-replicas-input"
@@ -3124,7 +3209,7 @@ export const ClusterMonitor: React.FC<{
                 disabled={workloadOps.has(workloadKey(scaleFor.kind, scaleFor.ns, scaleFor.name))}
                 onClick={() => setScaleFor(null)}
               >
-                Cancel
+                {t("common.app.cancel")}
               </Button>
               <Button
                 type="submit"
@@ -3138,7 +3223,7 @@ export const ClusterMonitor: React.FC<{
                   workloadOps.has(workloadKey(scaleFor.kind, scaleFor.ns, scaleFor.name))
                 }
               >
-                Scale
+                {t("kubernetes.monitor.scaleModal.submit")}
               </Button>
             </div>
           </form>
@@ -3167,7 +3252,7 @@ export const ClusterMonitor: React.FC<{
           onClick={refreshNow}
         >
           <RefreshCw className="h-3.5 w-3.5" />
-          Refresh now
+          {t("kubernetes.monitor.refreshNow")}
         </Button>
       </div>
     </section>

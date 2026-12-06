@@ -4,6 +4,7 @@ import { useToast } from "../ui/Toast";
 import { api } from "../../lib/api";
 import { IconAction } from "./composeUi";
 import { YamlEditor } from "./YamlEditor";
+import { useTranslation } from "../../i18n";
 
 /**
  * Read-only `compose config` output: what the project really runs, with the
@@ -11,6 +12,7 @@ import { YamlEditor } from "./YamlEditor";
  */
 export const MergedTab: React.FC<{ filePath: string }> = ({ filePath }) => {
   const toast = useToast();
+  const { t } = useTranslation();
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -34,9 +36,9 @@ export const MergedTab: React.FC<{ filePath: string }> = ({ filePath }) => {
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(text ?? "");
-      toast.success("Merged config copied");
+      toast.success(t("compose.merged.copiedToast"));
     } catch (e) {
-      toast.error("Copy failed", String(e));
+      toast.error(t("compose.merged.copyFailedToast"), String(e));
     }
   };
 
@@ -44,12 +46,12 @@ export const MergedTab: React.FC<{ filePath: string }> = ({ filePath }) => {
     <div className="flex h-full min-h-0 flex-col gap-3">
       <div className="flex items-center gap-2">
         <p className="min-w-0 flex-1 text-[11px] text-zinc-500">
-          What compose actually runs: override file and .env applied.
+          {t("compose.merged.subtitle")}
         </p>
-        <IconAction title="Copy merged config" onClick={() => void copy()} disabled={!text}>
+        <IconAction title={t("compose.merged.copyTitle")} onClick={() => void copy()} disabled={!text}>
           <Copy className="h-4 w-4" />
         </IconAction>
-        <IconAction title="Reload merged config" onClick={() => void load()} disabled={loading}>
+        <IconAction title={t("compose.merged.reloadTitle")} onClick={() => void load()} disabled={loading}>
           {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
         </IconAction>
       </div>
@@ -63,7 +65,7 @@ export const MergedTab: React.FC<{ filePath: string }> = ({ filePath }) => {
 
       {text !== null && (
         <div className="relative min-h-0 flex-1 border border-zinc-800 bg-zinc-950">
-          <YamlEditor value={text} readOnly ariaLabel="Merged compose config" />
+          <YamlEditor value={text} readOnly ariaLabel={t("compose.merged.ariaLabel")} />
         </div>
       )}
     </div>

@@ -42,6 +42,9 @@ pub struct AppConfig {
     /// UI Theme preference: "system" | "dark" | "light"
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// UI Language preference: "en" | "vi"
+    #[serde(default = "default_language")]
+    pub language: String,
     /// Closing the window hides it to the tray instead of quitting. The app
     /// (and the engine it supervises) keeps running in the background; only
     /// the tray's Quit exits. On by default: a desktop Docker manager is
@@ -388,6 +391,10 @@ fn default_theme() -> String {
     "system".to_string()
 }
 
+fn default_language() -> String {
+    "en".to_string()
+}
+
 fn default_cli_mode() -> String {
     "auto".to_string()
 }
@@ -418,6 +425,7 @@ impl Default for AppConfig {
             cli_bridge_prev_context: String::new(),
             data_root: String::new(),
             theme: default_theme(),
+            language: default_language(),
             close_to_tray: true,
             auto_start_on_boot: false,
             start_minimized: false,
@@ -778,6 +786,7 @@ mod tests {
             cli_bridge_prev_context: "desktop-linux".to_string(),
             data_root: "/mnt/storage/docker".to_string(),
             theme: "dark".to_string(),
+            language: "en".to_string(),
             close_to_tray: true,
             auto_start_on_boot: false,
             start_minimized: false,

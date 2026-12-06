@@ -1,6 +1,7 @@
 import { installBinary } from "../lib/binaryUpdates";
 import { useModal } from "../components/ui/ModalContext";
 import { useToast } from "../components/ui/Toast";
+import { useTranslation } from "../i18n";
 import React, { useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -106,7 +107,7 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
   // fetch effects mounted while the engine is not Running.
   if (daemonState !== "Running") {
     return (
-      <EngineGate state={daemonState} resource="Kubernetes clusters">
+      <EngineGate state={daemonState} resource="kubernetes">
         {null}
       </EngineGate>
     );
@@ -127,6 +128,7 @@ const KubernetesView: React.FC<{
 }> = ({ refreshKey, openCluster, onOpenClusterConsumed }) => {
   const modal = useModal();
   const toast = useToast();
+  const { t } = useTranslation();
   const [status, setStatus] = useState<KindInstallStatus | null>(null);
   // Seeded from the dashboard cache so the cards paint at once; the first
   // pass below revalidates them.
@@ -299,11 +301,11 @@ const KubernetesView: React.FC<{
       setPrefsSaving(true);
       await api.setClusterPrefs(prefsEdit.name, trimmed);
       setPrefsByName((p) => ({ ...p, [prefsEdit.name]: trimmed }));
-      toast.success("Cluster prefs saved", prefsEdit.name);
+      toast.success(t("kubernetes.page.toast.prefsSaved"), prefsEdit.name);
       setPrefsEdit(null);
       await loadAll();
     } catch (e) {
-      toast.error("Could not save prefs", String(e));
+      toast.error(t("kubernetes.page.toast.prefsSaveFailed"), String(e));
     } finally {
       setPrefsSaving(false);
     }
@@ -319,13 +321,17 @@ const KubernetesView: React.FC<{
       setEngineAutoStart(next);
       const marked = Object.values(prefsByName).filter((p) => p.autoStart).length;
       toast.success(
-        next ? "Auto-start enabled" : "Auto-start disabled",
         next
-          ? `${marked} cluster${marked === 1 ? "" : "s"} marked auto-start will start with the engine.`
-          : "Clusters will wait for an explicit Start."
+          ? t("kubernetes.page.toast.autoStartEnabled")
+          : t("kubernetes.page.toast.autoStartDisabled"),
+        next
+          ? marked === 1
+            ? t("kubernetes.page.toast.autoStartEnabledOne")
+            : t("kubernetes.page.toast.autoStartEnabledMany", { count: marked })
+          : t("kubernetes.page.toast.autoStartDisabledDesc")
       );
     } catch (e) {
-      toast.error("Could not update auto-start", String(e));
+      toast.error(t("kubernetes.page.toast.autoStartUpdateFailed"), String(e));
     } finally {
       setAutoStartBusy(false);
     }
@@ -339,15 +345,17 @@ const KubernetesView: React.FC<{
       await api.setClusterPrefs(c.name, next);
       setPrefsByName((p) => ({ ...p, [c.name]: next }));
       toast.success(
-        next.autoStart ? "Auto-start on" : "Auto-start off",
+        next.autoStart
+          ? t("kubernetes.page.toast.clusterAutoStartOn")
+          : t("kubernetes.page.toast.clusterAutoStartOff"),
         next.autoStart
           ? engineAutoStart
-            ? `${c.name} will start with the engine.`
-            : `${c.name} is marked — turn on the master Auto-start switch too.`
-          : `${c.name} will wait for an explicit Start.`
+            ? t("kubernetes.page.toast.clusterAutoStartWillStart", { name: c.name })
+            : t("kubernetes.page.toast.clusterAutoStartNeedMaster", { name: c.name })
+          : t("kubernetes.page.toast.clusterAutoStartWait", { name: c.name })
       );
     } catch (e) {
-      toast.error("Could not update auto-start", String(e));
+      toast.error(t("kubernetes.page.toast.autoStartUpdateFailed"), String(e));
     }
   };
 
@@ -566,7 +574,7 @@ const KubernetesView: React.FC<{
         setInstalling(false);
         setInstallPct(null);
         setInstallDetail(null);
-        toast.error("kind install failed", payload.error);
+        toast.error(t("kubernetes.page.toast.kindInstallFailed"), payload.error);
         return;
       }
       if (payload.fraction != null) {
@@ -578,7 +586,10 @@ const KubernetesView: React.FC<{
       if (payload.done) {
         setInstalling(false);
         setInstallPct(100);
-        toast.success("kind installed", "The isolated kind binary is ready.");
+        toast.success(
+          t("kubernetes.page.toast.kindInstalled"),
+          t("kubernetes.page.toast.kindInstalledDesc")
+        );
         api.kindStatus().then(setStatus).catch(() => {});
       }
     }));
@@ -608,7 +619,7 @@ const KubernetesView: React.FC<{
       setInstalling(false);
       setInstallPct(null);
       setInstallDetail(null);
-      toast.error("kind install failed", String(e));
+      toast.error(t("kubernetes.page.toast.kindInstallFailed"), String(e));
     }
   };
 
@@ -618,14 +629,17 @@ const KubernetesView: React.FC<{
     try {
       setCreating(true);
       setBusyOp("create");
-      setLogLines([{ action: "create", name, line: `Creating cluster ${name}…` }]);
+      setLogLines([{ action: "create", name, line: t("kubernetes.page.log.creating", { name }) }]);
       await api.createKindClusterAdvanced(name, spec, config);
       setLogLines((prev) => prev.filter((l) => l.name !== name));
       setCreateOpen(false);
-      toast.success("Cluster ready", `kind cluster '${name}' is up.`);
+      toast.success(
+        t("kubernetes.page.toast.clusterReady"),
+        t("kubernetes.page.toast.clusterReadyDesc", { name })
+      );
       await loadAll();
     } catch (err) {
-      toast.error("Create failed", String(err));
+      toast.error(t("kubernetes.page.toast.createFailed"), String(err));
     } finally {
       setCreating(false);
       setBusyOp(null);
@@ -637,12 +651,12 @@ const KubernetesView: React.FC<{
     if (busyOp) return;
     try {
       setBusyOp("node");
-      setLogLines([{ action: "node", name, line: `Adding a worker to ${name}…` }]);
+      setLogLines([{ action: "node", name, line: t("kubernetes.page.log.addingWorker", { name }) }]);
       const node = await api.addClusterWorker(name);
-      toast.success("Worker added", node);
+      toast.success(t("kubernetes.page.toast.workerAdded"), node);
       await loadAll();
     } catch (err) {
-      toast.error("Add worker failed", String(err));
+      toast.error(t("kubernetes.page.toast.addWorkerFailed"), String(err));
     } finally {
       setBusyOp(null);
     }
@@ -650,14 +664,14 @@ const KubernetesView: React.FC<{
 
   const handleDelete = async (name: string) => {
     const confirmed = await modal.showConfirm(
-      `Delete kind cluster '${name}' and all of its node containers?`,
-      "Delete Cluster",
+      t("kubernetes.page.confirm.deleteMessage", { name }),
+      t("kubernetes.page.confirm.deleteTitle"),
       "danger"
     );
     if (!confirmed || busyOp) return;
     try {
       setBusyOp("delete");
-      setLogLines([{ action: "delete", name, line: `Deleting cluster ${name}…` }]);
+      setLogLines([{ action: "delete", name, line: t("kubernetes.page.log.deleting", { name }) }]);
       await api.deleteKindCluster(name);
       setLogLines((prev) => prev.filter((l) => l.name !== name));
       // A new cluster with the same name must not inherit these.
@@ -667,10 +681,13 @@ const KubernetesView: React.FC<{
       };
       setAlertsByCluster(without);
       setPrefsByName(without);
-      toast.success("Cluster deleted", `kind cluster '${name}' removed.`);
+      toast.success(
+        t("kubernetes.page.toast.clusterDeleted"),
+        t("kubernetes.page.toast.clusterDeletedDesc", { name })
+      );
       await loadAll();
     } catch (err) {
-      toast.error("Delete failed", String(err));
+      toast.error(t("kubernetes.page.toast.deleteFailed"), String(err));
     } finally {
       setBusyOp(null);
     }
@@ -684,15 +701,15 @@ const KubernetesView: React.FC<{
       try {
         await navigator.clipboard.writeText(path);
         toast.success(
-          "Kubeconfig path copied",
-          `Use: KUBECONFIG=${path} kubectl get nodes`
+          t("kubernetes.page.toast.kubeconfigCopied"),
+          t("kubernetes.page.toast.kubeconfigUseHint", { path })
         );
       } catch {
-        toast.info("Kubeconfig ready", path);
+        toast.info(t("kubernetes.page.toast.kubeconfigReady"), path);
       }
       await loadAll();
     } catch (err) {
-      toast.error("Kubeconfig failed", String(err));
+      toast.error(t("kubernetes.page.toast.kubeconfigFailed"), String(err));
     } finally {
       setBusyOp(null);
     }
@@ -707,19 +724,27 @@ const KubernetesView: React.FC<{
         {
           action: c.running ? "stop" : "start",
           name: c.name,
-          line: `${c.running ? "Stopping" : "Starting"} cluster ${c.name}…`,
+          line: c.running
+            ? t("kubernetes.page.log.stopping", { name: c.name })
+            : t("kubernetes.page.log.starting", { name: c.name }),
         },
       ]);
       if (c.running) {
         await api.stopKindCluster(c.name);
-        toast.success("Cluster stopped", `'${c.name}' nodes are stopped — data is kept.`);
+        toast.success(
+          t("kubernetes.page.toast.clusterStopped"),
+          t("kubernetes.page.toast.clusterStoppedDesc", { name: c.name })
+        );
       } else {
         await api.startKindCluster(c.name);
-        toast.success("Cluster started", `'${c.name}' is running again.`);
+        toast.success(
+          t("kubernetes.page.toast.clusterStarted"),
+          t("kubernetes.page.toast.clusterStartedDesc", { name: c.name })
+        );
       }
       await loadAll();
     } catch (err) {
-      toast.error("Cluster action failed", String(err));
+      toast.error(t("kubernetes.page.toast.clusterActionFailed"), String(err));
     } finally {
       setBusyOp(null);
       setPowerFor(null);
@@ -840,12 +865,28 @@ const KubernetesView: React.FC<{
       const okCount = names.length - errors.length;
       if (errors.length === 0) {
         toast.success(
-          `Bulk ${action} finished`,
-          `${okCount} cluster${okCount === 1 ? "" : "s"} ${action === "start" ? "started" : "stopped"}.`
+          action === "start"
+            ? t("kubernetes.page.toast.bulkStartFinished")
+            : t("kubernetes.page.toast.bulkStopFinished"),
+          action === "start"
+            ? okCount === 1
+              ? t("kubernetes.page.toast.bulkStartedOne")
+              : t("kubernetes.page.toast.bulkStartedMany", { count: okCount })
+            : okCount === 1
+              ? t("kubernetes.page.toast.bulkStoppedOne")
+              : t("kubernetes.page.toast.bulkStoppedMany", { count: okCount })
         );
       } else {
         toast.error(
-          `${errors.length} of ${names.length} could not be ${action === "start" ? "started" : "stopped"}`,
+          action === "start"
+            ? t("kubernetes.page.toast.bulkStartFailed", {
+                failed: errors.length,
+                total: names.length,
+              })
+            : t("kubernetes.page.toast.bulkStopFailed", {
+                failed: errors.length,
+                total: names.length,
+              }),
           errors
             .slice(0, 3)
             .map((r) => `${r.item}: ${String(r.error)}`)
@@ -866,9 +907,11 @@ const KubernetesView: React.FC<{
     const backup = `${path}.hsx2dock.bak`;
     const confirmed = await modal.showConfirm(
       mode === "add"
-        ? `This edits your kubeconfig (${path}): the kind-${c.name} context is merged in and becomes the current context. A backup is kept at ${backup}.`
-        : `This edits your kubeconfig (${path}): the kind-${c.name} entries are removed. A backup is kept at ${backup}.`,
-      mode === "add" ? "Add to ~/.kube/config" : "Remove from ~/.kube/config",
+        ? t("kubernetes.page.confirm.hostKubeconfigAdd", { path, name: c.name, backup })
+        : t("kubernetes.page.confirm.hostKubeconfigRemove", { path, name: c.name, backup }),
+      mode === "add"
+        ? t("kubernetes.page.confirm.hostKubeconfigAddTitle")
+        : t("kubernetes.page.confirm.hostKubeconfigRemoveTitle"),
       mode === "add" ? "warning" : "danger"
     );
     if (!confirmed) return;
@@ -878,11 +921,18 @@ const KubernetesView: React.FC<{
         mode === "add"
           ? await api.exportKubeconfigToHost(c.name)
           : await api.removeKubeconfigFromHost(c.name);
-      toast.success(mode === "add" ? "Added to kubeconfig" : "Removed from kubeconfig", msg);
+      toast.success(
+        mode === "add"
+          ? t("kubernetes.page.toast.hostKubeconfigAdded")
+          : t("kubernetes.page.toast.hostKubeconfigRemoved"),
+        msg
+      );
       refreshAccess(c.name);
     } catch (err) {
       toast.error(
-        mode === "add" ? "Could not add to kubeconfig" : "Could not remove from kubeconfig",
+        mode === "add"
+          ? t("kubernetes.page.toast.hostKubeconfigAddFailed")
+          : t("kubernetes.page.toast.hostKubeconfigRemoveFailed"),
         String(err)
       );
     } finally {
@@ -893,9 +943,9 @@ const KubernetesView: React.FC<{
   const openHostTerminal = async (name: string) => {
     try {
       const msg = await api.openClusterTerminal(name);
-      toast.info("Host terminal opened", msg);
+      toast.info(t("kubernetes.page.toast.terminalOpened"), msg);
     } catch (err) {
-      toast.error("Could not open terminal", String(err));
+      toast.error(t("kubernetes.page.toast.terminalFailed"), String(err));
     }
   };
 
@@ -903,9 +953,9 @@ const KubernetesView: React.FC<{
     const ctx = `kind-${name}`;
     try {
       await navigator.clipboard.writeText(ctx);
-      toast.success("Context copied", ctx);
+      toast.success(t("kubernetes.page.toast.contextCopied"), ctx);
     } catch (e) {
-      toast.error("Copy failed", String(e));
+      toast.error(t("kubernetes.page.copyFailed"), String(e));
     }
   };
 
@@ -931,10 +981,11 @@ const KubernetesView: React.FC<{
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold tracking-tight text-white">Kubernetes</h2>
+          <h2 className="text-2xl font-bold tracking-tight text-white">
+            {t("kubernetes.page.title")}
+          </h2>
           <p className="text-sm text-zinc-400 mt-1">
-            kind clusters — Kubernetes IN Docker, isolated in-app binary, always
-            running on this app's bundled engine
+            {t("kubernetes.page.subtitle")}
           </p>
         </div>
 
@@ -943,8 +994,8 @@ const KubernetesView: React.FC<{
             checked={engineAutoStart}
             onChange={toggleEngineAutoStart}
             disabled={autoStartBusy || !prefsLoaded}
-            label="Auto-start"
-            title="Start clusters marked auto-start when the Docker engine comes up (staggered by the delay in Settings)"
+            label={t("kubernetes.page.autoStart")}
+            title={t("kubernetes.page.autoStartTitle")}
           />
 
           {status?.installed && (
@@ -953,7 +1004,9 @@ const KubernetesView: React.FC<{
               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-none bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs font-medium"
             >
               <Hexagon className="w-3.5 h-3.5" />
-              kind v{status.version ?? status.latest}
+              {t("kubernetes.page.kindVersionBadge", {
+                version: status.version ?? status.latest,
+              })}
             </span>
           )}
 
@@ -961,7 +1014,7 @@ const KubernetesView: React.FC<{
             variant="ghost"
             size="icon"
             onClick={loadAll}
-            title="Refresh"
+            title={t("common.app.refresh")}
             className="rounded-none text-zinc-400 hover:text-white hover:bg-zinc-800"
           >
             <RefreshCw className={loading ? "w-4 h-4 animate-spin" : "w-4 h-4"} />
@@ -971,11 +1024,11 @@ const KubernetesView: React.FC<{
             variant="outline"
             size="sm"
             onClick={() => setRegistryOpen(true)}
-            title="Shared local registry on localhost:5001 for pushing images into clusters"
+            title={t("kubernetes.page.registryTitle")}
             className="gap-2 rounded-none"
           >
             <Package className="w-4 h-4" />
-            <span>Registry</span>
+            <span>{t("kubernetes.page.registryButton")}</span>
           </Button>
 
           {status?.installed && (
@@ -987,7 +1040,7 @@ const KubernetesView: React.FC<{
               className="gap-2 rounded-none"
             >
               <Plus className="w-4 h-4" />
-              <span>Create Cluster</span>
+              <span>{t("kubernetes.page.createCluster")}</span>
             </Button>
           )}
         </div>
@@ -1008,18 +1061,18 @@ const KubernetesView: React.FC<{
             <div className="flex-1">
               <h3 className="text-sm font-semibold text-white">
                 {status.supported
-                  ? "kind binary is not installed yet"
-                  : `kind has no published binary for this platform`}
+                  ? t("kubernetes.page.kindNotInstalledTitle")
+                  : t("kubernetes.page.kindUnsupportedTitle")}
               </h3>
               <p className="text-xs text-zinc-400 mt-1">
                 {status.supported
-                  ? `Installs pinned v${status.latest} into this app's own data directory, checksum-verified before first run — your system PATH and ~/.kube are never touched.`
-                  : "Clusters need the kind binary; supported platforms are Linux (amd64/arm64), macOS (amd64/arm64) and Windows (amd64)."}
+                  ? t("kubernetes.page.kindNotInstalledDesc", { version: status.latest })
+                  : t("kubernetes.page.kindUnsupportedDesc")}
               </p>
               {installing && (
                 <div className="mt-3 max-w-md">
                   <div className="flex justify-between text-[11px] text-zinc-500 mb-1 font-mono">
-                    <span>{installDetail ?? "Starting…"}</span>
+                    <span>{installDetail ?? t("kubernetes.page.installStarting")}</span>
                     <span>{installPct !== null ? `${installPct}%` : "…"}</span>
                   </div>
                   <div className="h-1.5 rounded-none bg-zinc-800 overflow-hidden">
@@ -1044,7 +1097,11 @@ const KubernetesView: React.FC<{
                 ) : (
                   <Download className="w-4 h-4" />
                 )}
-                <span>{installing ? "Installing…" : `Install kind v${status.latest}`}</span>
+                <span>
+                  {installing
+                    ? t("kubernetes.page.installing")
+                    : t("kubernetes.page.installKindBtn", { version: status.latest })}
+                </span>
               </Button>
             )}
           </div>
@@ -1061,8 +1118,9 @@ const KubernetesView: React.FC<{
             <div className="rounded-none border border-zinc-800 bg-zinc-950 overflow-hidden">
               <div className="flex items-center justify-between px-3.5 py-2 border-b border-zinc-800/80 bg-zinc-900/50">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                  kind output —{" "}
-                  {orphanLogLines[0]?.name ?? "cluster"}
+                  {t("kubernetes.page.kindOutputHeader", {
+                    name: orphanLogLines[0]?.name ?? t("kubernetes.page.kindOutputDefaultCluster"),
+                  })}
                 </span>
                 <div className="flex items-center gap-3">
                   <button
@@ -1072,16 +1130,20 @@ const KubernetesView: React.FC<{
                       try {
                         await navigator.clipboard.writeText(text);
                         toast.success(
-                          "Kind output copied",
-                          `${orphanLogLines.length} line${orphanLogLines.length === 1 ? "" : "s"} on the clipboard.`
+                          t("kubernetes.page.kindOutputCopied"),
+                          orphanLogLines.length === 1
+                            ? t("kubernetes.page.kindOutputLinesOne")
+                            : t("kubernetes.page.kindOutputLinesMany", {
+                                count: orphanLogLines.length,
+                              })
                         );
                       } catch (e) {
-                        toast.error("Copy failed", String(e));
+                        toast.error(t("kubernetes.page.copyFailed"), String(e));
                       }
                     }}
                     className="text-[11px] text-zinc-500 hover:text-zinc-300"
                   >
-                    Copy
+                    {t("common.app.copy")}
                   </button>
                   <button
                     onClick={() =>
@@ -1091,7 +1153,7 @@ const KubernetesView: React.FC<{
                     }
                     className="text-[11px] text-zinc-500 hover:text-zinc-300"
                   >
-                    Clear
+                    {t("common.app.clear")}
                   </button>
                 </div>
               </div>
@@ -1196,11 +1258,11 @@ const KubernetesView: React.FC<{
           {!loading && clusters.length === 0 && (
             <div className="py-16 text-center text-zinc-400">
               <Hexagon className="w-10 h-10 mx-auto text-zinc-400 mb-3" />
-              <p className="font-medium text-white">No kind clusters yet</p>
+              <p className="font-medium text-white">{t("kubernetes.page.emptyTitle")}</p>
               <p className="text-xs text-zinc-500 mt-1">
                 {status?.installed
-                  ? "Create your first local Kubernetes cluster — nodes run as containers in this app's engine."
-                  : "Install the kind binary above to get started."}
+                  ? t("kubernetes.page.emptyDescInstalled")
+                  : t("kubernetes.page.emptyDescNotInstalled")}
               </p>
               {status?.installed && (
                 <Button
@@ -1211,7 +1273,7 @@ const KubernetesView: React.FC<{
                   className="mt-4 gap-2"
                 >
                   <Rocket className="w-4 h-4" />
-                  <span>Create your first cluster</span>
+                  <span>{t("kubernetes.page.createFirstCluster")}</span>
                 </Button>
               )}
             </div>
@@ -1220,15 +1282,15 @@ const KubernetesView: React.FC<{
           {/* Empty state: filters hide everything */}
           {clusters.length > 0 && visible.length === 0 && (
             <div className="py-12 text-center text-zinc-400">
-              <p className="font-medium text-white">No clusters match</p>
+              <p className="font-medium text-white">{t("kubernetes.page.noMatchTitle")}</p>
               <p className="text-xs text-zinc-500 mt-1">
                 {filtersActive
-                  ? "Try a different search, or clear the filters."
-                  : "Nothing to show."}
+                  ? t("kubernetes.page.noMatchFiltered")
+                  : t("kubernetes.page.noMatchEmpty")}
               </p>
               {filtersActive && (
                 <Button variant="outline" size="sm" onClick={clearFilters} className="mt-4">
-                  Clear filters
+                  {t("kubernetes.page.clearFilters")}
                 </Button>
               )}
             </div>
@@ -1250,24 +1312,25 @@ const KubernetesView: React.FC<{
                 onOpenClusterConsumed?.();
               }}
               className="gap-1.5 rounded-none"
-              title="Back to the cluster list"
+              title={t("kubernetes.page.backToListTitle")}
             >
               <ArrowLeft className="w-4 h-4" />
-              <span>Back to list</span>
+              <span>{t("kubernetes.page.backToList")}</span>
             </Button>
             <span className="text-white font-medium">{detailFor}</span>
           </div>
           {loading && !listLoadedOnce ? (
             <div className="flex items-center gap-2 rounded-none border border-zinc-800 bg-zinc-900/50 px-4 py-6 text-sm text-zinc-400">
               <Loader2 className="w-4 h-4 animate-spin" />
-              <span>Loading cluster details…</span>
+              <span>{t("kubernetes.page.loadingDetails")}</span>
             </div>
           ) : (
             <div className="space-y-3 rounded-none border border-zinc-800 bg-zinc-900/50 px-5 py-6">
-              <p className="text-sm font-medium text-white">Cluster not found</p>
+              <p className="text-sm font-medium text-white">{t("kubernetes.page.notFoundTitle")}</p>
               <p className="text-xs text-zinc-400">
-                Cluster <span className="font-mono text-zinc-200">{detailFor}</span> does not exist
-                or has been deleted.
+                {t("kubernetes.page.notFoundDescPrefix")}{" "}
+                <span className="font-mono text-zinc-200">{detailFor}</span>{" "}
+                {t("kubernetes.page.notFoundDescSuffix")}
               </p>
               <div className="flex flex-wrap items-center gap-2">
                 <Button
@@ -1281,7 +1344,7 @@ const KubernetesView: React.FC<{
                   }}
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
-                  Back to list
+                  {t("kubernetes.page.backToList")}
                 </Button>
                 <Button
                   variant="outline"
@@ -1290,7 +1353,7 @@ const KubernetesView: React.FC<{
                   onClick={() => void loadAll()}
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
-                  Refresh
+                  {t("common.app.refresh")}
                 </Button>
               </div>
             </div>
@@ -1310,10 +1373,10 @@ const KubernetesView: React.FC<{
                 onOpenClusterConsumed?.();
               }}
               className="gap-1.5 rounded-none"
-              title="Back to the cluster list"
+              title={t("kubernetes.page.backToListTitle")}
             >
               <ArrowLeft className="w-4 h-4" />
-              <span>Back to list</span>
+              <span>{t("kubernetes.page.backToList")}</span>
             </Button>
             <StatusBadge
               status={detailCluster.running ? "Running" : "Stopped"}
@@ -1329,7 +1392,7 @@ const KubernetesView: React.FC<{
                 disabled={!!busyOp}
                 onClick={() => setSnapshotsFor(detailCluster.name)}
               >
-                Snapshots…
+                {t("kubernetes.page.snapshotsBtn")}
               </Button>
               {!detailCluster.running && (
                 <Button
@@ -1340,7 +1403,7 @@ const KubernetesView: React.FC<{
                   isLoading={powerFor === detailCluster.name}
                   onClick={() => void handleTogglePower(detailCluster)}
                 >
-                  Start cluster
+                  {t("kubernetes.page.startCluster")}
                 </Button>
               )}
             </div>
@@ -1351,11 +1414,12 @@ const KubernetesView: React.FC<{
               <div className="flex flex-col gap-3 rounded-none border border-zinc-800 bg-zinc-900/60 px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <p className="text-sm font-medium text-white">
-                    Cluster <span className="font-mono">{detailCluster.name}</span> is stopped
+                    {t("kubernetes.page.stoppedTitlePrefix")}{" "}
+                    <span className="font-mono">{detailCluster.name}</span>{" "}
+                    {t("kubernetes.page.stoppedTitleSuffix")}
                   </p>
                   <p className="mt-1 text-xs text-zinc-400">
-                    Start the cluster to inspect live nodes, pods, workloads, and logs. Recorded
-                    history, alerts, and snapshots remain available below.
+                    {t("kubernetes.page.stoppedDesc")}
                   </p>
                 </div>
                 <Button
@@ -1366,23 +1430,25 @@ const KubernetesView: React.FC<{
                   isLoading={powerFor === detailCluster.name}
                   onClick={() => void handleTogglePower(detailCluster)}
                 >
-                  Start cluster
+                  {t("kubernetes.page.startCluster")}
                 </Button>
               </div>
 
               <div className="flex items-center gap-1 border-b border-zinc-800">
-                {(["history", "alerts"] as const).map((t) => (
+                {(["history", "alerts"] as const).map((tabKey) => (
                   <button
-                    key={t}
+                    key={tabKey}
                     type="button"
-                    onClick={() => setOfflineTab(t)}
+                    onClick={() => setOfflineTab(tabKey)}
                     className={`px-3 py-2 text-xs font-medium rounded-none transition-colors ${
-                      offlineTab === t
+                      offlineTab === tabKey
                         ? "border-b-2 border-indigo-400 bg-zinc-800/40 text-white"
                         : "text-zinc-400 hover:text-zinc-200"
                     }`}
                   >
-                    {t === "history" ? "History" : "Alerts"}
+                    {tabKey === "history"
+                      ? t("kubernetes.page.offlineTab.history")
+                      : t("kubernetes.page.offlineTab.alerts")}
                   </button>
                 ))}
               </div>
@@ -1396,9 +1462,10 @@ const KubernetesView: React.FC<{
             <div className="space-y-4">
               <div className="flex flex-col gap-3 rounded-none border border-amber-500/20 bg-amber-500/5 px-4 py-3 text-sm text-amber-300 sm:flex-row sm:items-center sm:justify-between">
                 <div>
-                  The API server for <span className="font-mono">{detailCluster.name}</span> is not
-                  ready yet. Monitoring opens automatically as soon as <code>/readyz</code> passes
-                  — refreshing every ~9s.
+                  {t("kubernetes.page.apiNotReadyBefore")}{" "}
+                  <span className="font-mono">{detailCluster.name}</span>{" "}
+                  {t("kubernetes.page.apiNotReadyMiddle")} <code>/readyz</code>{" "}
+                  {t("kubernetes.page.apiNotReadyAfter")}
                 </div>
                 <Button
                   variant="outline"
@@ -1417,23 +1484,25 @@ const KubernetesView: React.FC<{
                   }}
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
-                  Check now
+                  {t("kubernetes.page.checkNow")}
                 </Button>
               </div>
 
               <div className="flex items-center gap-1 border-b border-zinc-800">
-                {(["history", "alerts"] as const).map((t) => (
+                {(["history", "alerts"] as const).map((tabKey) => (
                   <button
-                    key={t}
+                    key={tabKey}
                     type="button"
-                    onClick={() => setOfflineTab(t)}
+                    onClick={() => setOfflineTab(tabKey)}
                     className={`px-3 py-2 text-xs font-medium rounded-none transition-colors ${
-                      offlineTab === t
+                      offlineTab === tabKey
                         ? "border-b-2 border-indigo-400 bg-zinc-800/40 text-white"
                         : "text-zinc-400 hover:text-zinc-200"
                     }`}
                   >
-                    {t === "history" ? "History" : "Alerts"}
+                    {tabKey === "history"
+                      ? t("kubernetes.page.offlineTab.history")
+                      : t("kubernetes.page.offlineTab.alerts")}
                   </button>
                 ))}
               </div>

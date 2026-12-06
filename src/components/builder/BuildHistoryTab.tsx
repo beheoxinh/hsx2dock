@@ -8,8 +8,9 @@ import { forgetRuns, useBuilderSelector } from "../../lib/builderStore";
 import { runDelta } from "../../lib/builderDelta";
 import { formatMs, isActiveStatus, runElapsedMs } from "../../lib/builderSteps";
 import { formatBytes } from "../../lib/utils";
+import { useTranslation } from "../../i18n";
 import type { BuildProject, BuildRun } from "../../types";
-import { DeltaText, RUN_STATUS_LABEL, RunStatusBadge, formatWhen, shortImageId } from "./builderUi";
+import { DeltaText, RunStatusBadge, formatWhen, runStatusLabel, shortImageId } from "./builderUi";
 
 const HISTORY_LIMIT = 200;
 
@@ -23,6 +24,7 @@ export const BuildHistoryTab: React.FC<{ project: BuildProject; onOpenRun: (runI
 }) => {
   const modal = useModal();
   const toast = useToast();
+  const { t } = useTranslation();
   const runs = useBuilderSelector((s) => s.runs);
   const [fetched, setFetched] = useState<BuildRun[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -52,8 +54,8 @@ export const BuildHistoryTab: React.FC<{ project: BuildProject; onOpenRun: (runI
 
   const removeRun = async (run: BuildRun) => {
     const ok = await modal.showConfirm(
-      `Delete this build of ${project.name} from history? Its log is deleted too.`,
-      "Delete build",
+      t("builder.history.deleteBody", { name: project.name }),
+      t("builder.history.deleteTitle"),
       "warning"
     );
     if (!ok) return;
@@ -62,7 +64,7 @@ export const BuildHistoryTab: React.FC<{ project: BuildProject; onOpenRun: (runI
       forgetRuns([run.id]);
       await load();
     } catch (e) {
-      toast.error("Could not delete the build", String(e));
+      toast.error(t("builder.history.deleteFailed"), String(e));
     }
   };
 
@@ -70,18 +72,23 @@ export const BuildHistoryTab: React.FC<{ project: BuildProject; onOpenRun: (runI
     const finished = rows.filter((r) => !isActiveStatus(r.status));
     if (finished.length === 0) return;
     const ok = await modal.showConfirm(
-      `Remove ${finished.length} finished build${finished.length === 1 ? "" : "s"} of ${project.name} from history? Their logs go too. This cannot be undone.`,
-      "Clear build history",
+      finished.length === 1
+        ? t("builder.history.clearBodyOne", { name: project.name })
+        : t("builder.history.clearBodyMany", { count: finished.length, name: project.name }),
+      t("builder.history.clearTitle"),
       "warning"
     );
     if (!ok) return;
     try {
       const removed = await api.builderClearHistory(project.id);
       forgetRuns(finished.map((r) => r.id));
-      toast.success("History cleared", `${removed} build${removed === 1 ? "" : "s"} removed`);
+      toast.success(
+        t("builder.history.cleared"),
+        removed === 1 ? t("builder.history.clearedOne") : t("builder.history.clearedMany", { count: removed })
+      );
       await load();
     } catch (e) {
-      toast.error("Could not clear the history", String(e));
+      toast.error(t("builder.history.clearFailed"), String(e));
     }
   };
 
@@ -89,28 +96,28 @@ export const BuildHistoryTab: React.FC<{ project: BuildProject; onOpenRun: (runI
     <div className="space-y-3">
       <div className="flex items-center justify-between">
         <p className="text-xs text-zinc-400">
-          {rows.length} build{rows.length === 1 ? "" : "s"}
-          {rows.length >= HISTORY_LIMIT ? ` (newest ${HISTORY_LIMIT})` : ""}
+          {rows.length === 1 ? t("builder.history.countOne") : t("builder.history.countMany", { count: rows.length })}
+          {rows.length >= HISTORY_LIMIT ? t("builder.history.newestLimit", { limit: HISTORY_LIMIT }) : ""}
         </p>
         <Button size="sm" variant="outline" className="rounded-none gap-1.5" onClick={() => void clearHistory()} disabled={rows.length === 0}>
-          <Trash2 className="h-3.5 w-3.5 text-rose-400" /> Clear history
+          <Trash2 className="h-3.5 w-3.5 text-rose-400" /> {t("builder.history.clearButton")}
         </Button>
       </div>
       {error && <p className="border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{error}</p>}
       {rows.length === 0 && fetched !== null && !error ? (
-        <p className="border border-dashed border-zinc-800 py-10 text-center text-sm text-zinc-500">No builds yet.</p>
+        <p className="border border-dashed border-zinc-800 py-10 text-center text-sm text-zinc-500">{t("builder.history.empty")}</p>
       ) : (
         <div className="overflow-x-auto border border-zinc-800">
           <table className="w-full min-w-[760px] text-left text-xs">
             <thead className="bg-zinc-900/80 text-[10px] uppercase tracking-wider text-zinc-500">
               <tr>
-                <th className="px-3 py-2 font-medium">Status</th>
-                <th className="px-3 py-2 font-medium">Started</th>
-                <th className="px-3 py-2 font-medium">Duration</th>
-                <th className="px-3 py-2 font-medium">Image</th>
-                <th className="px-3 py-2 font-medium">Cached</th>
-                <th className="px-3 py-2 font-medium">Tags</th>
-                <th className="px-3 py-2 font-medium" aria-label="Actions" />
+                <th className="px-3 py-2 font-medium">{t("builder.history.col.status")}</th>
+                <th className="px-3 py-2 font-medium">{t("builder.history.col.started")}</th>
+                <th className="px-3 py-2 font-medium">{t("builder.history.col.duration")}</th>
+                <th className="px-3 py-2 font-medium">{t("builder.history.col.image")}</th>
+                <th className="px-3 py-2 font-medium">{t("builder.history.col.cached")}</th>
+                <th className="px-3 py-2 font-medium">{t("builder.history.col.tags")}</th>
+                <th className="px-3 py-2 font-medium" aria-label={t("builder.history.col.actionsAria")} />
               </tr>
             </thead>
             <tbody>
@@ -126,7 +133,7 @@ export const BuildHistoryTab: React.FC<{ project: BuildProject; onOpenRun: (runI
                     <td className="px-3 py-2">
                       <div className="flex items-center gap-2">
                         <RunStatusBadge status={r.status} />
-                        <span className="text-[11px]">{RUN_STATUS_LABEL[r.status]}</span>
+                        <span className="text-[11px]">{runStatusLabel(r.status)}</span>
                       </div>
                       {r.error && <p className="mt-0.5 max-w-[220px] truncate text-[10px] text-rose-300" title={r.error}>{r.error}</p>}
                     </td>
@@ -145,10 +152,10 @@ export const BuildHistoryTab: React.FC<{ project: BuildProject; onOpenRun: (runI
                     </td>
                     <td className="px-3 py-2">
                       <div className="flex max-w-[240px] flex-col gap-0.5">
-                        {r.tags.slice(0, 2).map((t) => (
-                          <span key={t} className="truncate font-mono text-[10px] text-zinc-400" title={t}>{t}</span>
+                        {r.tags.slice(0, 2).map((tag) => (
+                          <span key={tag} className="truncate font-mono text-[10px] text-zinc-400" title={tag}>{tag}</span>
                         ))}
-                        {r.tags.length > 2 && <span className="text-[10px] text-zinc-600">+{r.tags.length - 2} more</span>}
+                        {r.tags.length > 2 && <span className="text-[10px] text-zinc-600">{t("builder.history.moreTags", { count: r.tags.length - 2 })}</span>}
                       </div>
                     </td>
                     <td className="px-3 py-2 text-right">
@@ -156,7 +163,7 @@ export const BuildHistoryTab: React.FC<{ project: BuildProject; onOpenRun: (runI
                         variant="ghost"
                         size="icon"
                         className="h-7 w-7 rounded-none"
-                        title={active ? "A running build cannot be deleted" : "Delete this build"}
+                        title={active ? t("builder.history.cannotDeleteActive") : t("builder.history.deleteThisBuild")}
                         disabled={active}
                         onClick={(e) => {
                           e.stopPropagation();

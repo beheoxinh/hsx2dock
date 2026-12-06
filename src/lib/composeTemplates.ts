@@ -8,6 +8,8 @@
  * their ports differ; the dialog shows the ports so the user can change them.
  */
 
+import { t } from "../i18n/core.ts";
+
 export interface ComposeTemplate {
   id: string;
   title: string;
@@ -244,4 +246,54 @@ export function slugProjectName(raw: string): string {
 /** Default folder for a new project: `~/compose/<name>`. */
 export function defaultProjectDir(name: string): string {
   return `~/compose/${slugProjectName(name)}`;
+}
+
+/** Returns built-in templates with localized titles, descriptions and hints. */
+export function getComposeTemplates(): ComposeTemplate[] {
+  return COMPOSE_TEMPLATES.map((tpl) => {
+    switch (tpl.id) {
+      case "nginx-static":
+        return {
+          ...tpl,
+          title: t("compose.templates.nginx-static.title"),
+          description: t("compose.templates.nginx-static.desc"),
+          hint: t("compose.templates.nginx-static.hint"),
+        };
+      case "web-postgres":
+        return {
+          ...tpl,
+          title: t("compose.templates.web-postgres.title"),
+          description: t("compose.templates.web-postgres.desc"),
+          hint: t("compose.templates.web-postgres.hint"),
+        };
+      case "wordpress-mariadb":
+        return {
+          ...tpl,
+          title: t("compose.templates.wordpress-mariadb.title"),
+          description: t("compose.templates.wordpress-mariadb.desc"),
+        };
+      case "postgres-pgadmin":
+        return {
+          ...tpl,
+          title: t("compose.templates.postgres-pgadmin.title"),
+          description: t("compose.templates.postgres-pgadmin.desc"),
+          hint: t("compose.templates.postgres-pgadmin.hint"),
+        };
+      case "redis":
+        return {
+          ...tpl,
+          title: t("compose.templates.redis.title"),
+          description: t("compose.templates.redis.desc"),
+        };
+      case "node-watch":
+        return {
+          ...tpl,
+          title: t("compose.templates.node-watch.title"),
+          description: t("compose.templates.node-watch.desc"),
+          hint: t("compose.templates.node-watch.hint"),
+        };
+      default:
+        return tpl;
+    }
+  });
 }

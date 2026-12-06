@@ -5,6 +5,7 @@ import { ModalShell } from "../ui/ModalShell";
 import { api } from "../../lib/api";
 import { formatBytes, formatRelativeTime } from "../../lib/utils";
 import type { ImageHistoryEntry } from "../../types";
+import { useTranslation } from "../../i18n";
 
 interface ImageHistoryModalProps {
   /** Image ref (tag or id) to inspect; null closes the modal. */
@@ -13,9 +14,9 @@ interface ImageHistoryModalProps {
 }
 
 /** "Step 3/5 : RUN apt-get update && rm -rf /var/lib/apt/lists/*" → trimmed. */
-const layerLabel = (entry: ImageHistoryEntry): string => {
+const layerLabel = (entry: ImageHistoryEntry, emptyLabel: string): string => {
   const raw = entry.created_by.trim();
-  if (!raw) return "<no command>";
+  if (!raw) return emptyLabel;
   // strip the BuildKit "/bin/sh -c" prefix docker prepends
   const cleaned = raw.replace(/^\/bin\/(ba)?sh -c\s*#\(nop\)\s*/i, "").replace(/^\/bin\/(ba)?sh -c\s*/i, "");
   return cleaned || raw;
@@ -29,6 +30,7 @@ export const ImageHistoryModal: React.FC<ImageHistoryModalProps> = ({
   image,
   onClose,
 }) => {
+  const { t } = useTranslation();
   const [entries, setEntries] = useState<ImageHistoryEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -59,15 +61,15 @@ export const ImageHistoryModal: React.FC<ImageHistoryModalProps> = ({
     <ModalShell
       open={Boolean(image)}
       onClose={onClose}
-      ariaLabel="Layer history"
+      ariaLabel={t("images.history.title")}
       className="w-full max-w-2xl max-h-[80vh] bg-zinc-950 border border-zinc-800 rounded-none shadow-2xl p-6 flex flex-col"
     >
       <div className="flex items-center justify-between mb-4">
         <h3 className="font-semibold text-lg text-white flex items-center gap-2">
           <FileText className="w-4 h-4 text-purple-400" />
-          Layer history
+          {t("images.history.title")}
         </h3>
-        <Button variant="ghost" size="icon" onClick={onClose} title="Close">
+        <Button variant="ghost" size="icon" onClick={onClose} title={t("common.app.close")}>
           <X className="w-5 h-5" />
         </Button>
       </div>
@@ -78,22 +80,22 @@ export const ImageHistoryModal: React.FC<ImageHistoryModalProps> = ({
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-10 text-xs text-zinc-500">
             <Loader2 className="w-4 h-4 animate-spin" />
-            Loading history…
+            {t("images.history.loading")}
           </div>
         ) : error ? (
           <div className="py-10 text-center">
-            <p className="text-sm text-rose-400">Could not load history</p>
+            <p className="text-sm text-rose-400">{t("images.history.error")}</p>
             <p className="text-xs text-zinc-500 mt-1 font-mono break-all px-6">{error}</p>
           </div>
         ) : entries.length === 0 ? (
-          <div className="py-10 text-center text-xs text-zinc-500">No layers reported.</div>
+          <div className="py-10 text-center text-xs text-zinc-500">{t("images.history.empty")}</div>
         ) : (
           <table className="w-full text-sm">
             <thead>
               <tr className="text-left text-[11px] uppercase tracking-wide text-zinc-500 border-b border-zinc-800">
-                <th className="py-2 px-2 font-medium">Layer</th>
-                <th className="py-2 px-2 font-medium w-24">Size</th>
-                <th className="py-2 px-2 font-medium w-32">Created</th>
+                <th className="py-2 px-2 font-medium">{t("images.history.colLayer")}</th>
+                <th className="py-2 px-2 font-medium w-24">{t("images.history.colSize")}</th>
+                <th className="py-2 px-2 font-medium w-32">{t("images.history.colCreated")}</th>
               </tr>
             </thead>
             <tbody>
@@ -101,6 +103,7 @@ export const ImageHistoryModal: React.FC<ImageHistoryModalProps> = ({
                 const layerTags = (e.tags ?? []).filter(
                   (t) => t && !t.startsWith("<none>") && !t.endsWith(":<none>")
                 );
+                const labelText = layerLabel(e, t("images.history.noCommand"));
                 return (
                   <tr
                     key={`${e.id}-${i}`}
@@ -109,9 +112,9 @@ export const ImageHistoryModal: React.FC<ImageHistoryModalProps> = ({
                     <td className="py-2.5 px-2">
                       <span
                         className="font-mono text-xs text-zinc-200 break-all line-clamp-2"
-                        title={layerLabel(e)}
+                        title={labelText}
                       >
-                        {layerLabel(e)}
+                        {labelText}
                       </span>
                       {(layerTags.length > 0 || e.comment) && (
                         <div className="flex flex-wrap items-center gap-1.5 mt-1">

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "../../i18n";
 
 export interface ChartSeries {
   name: string;
@@ -29,9 +30,11 @@ export const AreaChart: React.FC<AreaChartProps> = ({
   series,
   formatValue,
   yMax,
-  emptyHint = "No samples yet",
+  emptyHint,
   timeHint,
 }) => {
+  const { t } = useTranslation();
+  const resolvedEmptyHint = emptyHint ?? t("dashboard.charts.noSamplesYet");
   const wrapRef = useRef<HTMLDivElement>(null);
   const [box, setBox] = useState({ w: 480, h: 150 });
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -200,7 +203,7 @@ export const AreaChart: React.FC<AreaChartProps> = ({
 
         {!hasData && (
           <div className="absolute inset-0 flex items-center justify-center text-center text-[11px] text-zinc-600">
-            {emptyHint}
+            {resolvedEmptyHint}
           </div>
         )}
 
@@ -208,8 +211,8 @@ export const AreaChart: React.FC<AreaChartProps> = ({
           <div className="pointer-events-none absolute right-1 top-1 z-10 rounded-none border border-zinc-700/70 bg-zinc-950/95 px-2.5 py-1.5 text-xs shadow-xl">
             <div className="mb-1 text-[10px] uppercase tracking-wider text-zinc-500">
               {pointCount - 1 - hoverIdx === 0
-                ? "now"
-                : `-${pointCount - 1 - hoverIdx} samples`}
+                ? t("dashboard.charts.now")
+                : t("dashboard.charts.samplesAgo", { count: pointCount - 1 - hoverIdx })}
             </div>
             {hoverValues.map((v) => (
               <div key={v.name} className="flex items-center gap-2">

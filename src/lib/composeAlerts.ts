@@ -1,4 +1,5 @@
 import type { ComposeAlert } from "../types";
+import { t } from "../i18n/core.ts";
 
 /** Keeps the page's alert list bounded; older alerts fall off the end. */
 export const MAX_ALERTS = 100;
@@ -37,3 +38,17 @@ export const ALERT_KIND_LABEL: Record<ComposeAlert["kind"], string> = {
   crashed: "Crashed",
   "restart-loop": "Restart loop",
 };
+
+/** Localized label for an alert kind, resolved at call time. */
+export function alertKindLabel(kind: ComposeAlert["kind"]): string {
+  switch (kind) {
+    case "unhealthy":
+      return t("compose.alerts.kind.unhealthy");
+    case "crashed":
+      return t("compose.alerts.kind.crashed");
+    case "restart-loop":
+      return t("compose.alerts.kind.restartLoop");
+    default:
+      return kind;
+  }
+}

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Loader2, X } from "lucide-react";
 import { Button } from "../ui/Button";
 import { ModalShell } from "../ui/ModalShell";
+import { useTranslation } from "../../i18n";
 import {
   CLUSTER_COLOR_PALETTE,
   MAX_TAGS,
@@ -40,6 +41,7 @@ export const ClusterPrefsDialog: React.FC<ClusterPrefsDialogProps> = ({
   onSave,
   onClose,
 }) => {
+  const { t } = useTranslation();
   const [tagText, setTagText] = useState("");
   const [cpuDraft, setCpuDraft] = useState(() => String(draft.nodeCpuM / 1000));
   const [memDraft, setMemDraft] = useState(() => String(draft.nodeMemoryMb));
@@ -85,24 +87,24 @@ export const ClusterPrefsDialog: React.FC<ClusterPrefsDialogProps> = ({
       open
       onClose={onClose}
       busy={saving}
-      ariaLabel={`Cluster settings: ${draft.name}`}
+      ariaLabel={t("kubernetes.prefs.title", { name: draft.name })}
       className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
     >
       <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-800">
         <div>
           <span id="cluster-prefs-title" className="text-sm font-semibold text-white">
-            Cluster settings: {draft.name}
+            {t("kubernetes.prefs.title", { name: draft.name })}
           </span>
           <p className="text-[11px] text-zinc-500 mt-0.5">
-            Appearance, auto-start and per-node caps keep clusters from starving the host.
+            {t("kubernetes.prefs.subtitle")}
           </p>
         </div>
         <button
           type="button"
           onClick={onClose}
           disabled={saving}
-          aria-label="Close settings"
-          title="Close"
+          aria-label={t("kubernetes.prefs.closeAria")}
+          title={t("common.app.close")}
           className="text-zinc-400 hover:text-white outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded-none disabled:opacity-50"
         >
           <X className="w-4 h-4" />
@@ -111,13 +113,13 @@ export const ClusterPrefsDialog: React.FC<ClusterPrefsDialogProps> = ({
 
       <div className="px-5 py-4 space-y-5">
         <fieldset>
-          <legend className="block text-xs font-medium text-zinc-400 mb-2">Colour</legend>
+          <legend className="block text-xs font-medium text-zinc-400 mb-2">{t("kubernetes.prefs.colour")}</legend>
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              aria-label="No colour"
+              aria-label={t("kubernetes.prefs.noColourAria")}
               aria-pressed={color === ""}
-              title="Default accent"
+              title={t("kubernetes.prefs.defaultAccentTitle")}
               onClick={() => onChange({ ...draft, color: "" })}
               className={`w-6 h-6 rounded-none border bg-zinc-950 flex items-center justify-center text-zinc-500 outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                 color === "" ? "border-white ring-2 ring-white/30" : "border-zinc-700"
@@ -129,7 +131,7 @@ export const ClusterPrefsDialog: React.FC<ClusterPrefsDialogProps> = ({
               <button
                 key={hex}
                 type="button"
-                aria-label={`Colour ${hex}`}
+                aria-label={t("kubernetes.prefs.colourAria", { hex })}
                 aria-pressed={color === hex}
                 title={hex}
                 onClick={() => onChange({ ...draft, color: hex })}
@@ -144,25 +146,25 @@ export const ClusterPrefsDialog: React.FC<ClusterPrefsDialogProps> = ({
 
         <div>
           <label htmlFor="cluster-tag-input" className="block text-xs font-medium text-zinc-400 mb-2">
-            Tags{" "}
+            {t("kubernetes.prefs.tags")}{" "}
             <span className="text-zinc-600 font-normal">
-              (Enter or comma to add, Backspace removes the last)
+              {t("kubernetes.prefs.tagsKeyHint")}
             </span>
           </label>
           <div className="flex flex-wrap items-center gap-1.5 min-h-9 px-2 py-1.5 rounded-none bg-zinc-950 border border-zinc-800 focus-within:border-blue-500">
-            {draft.tags.map((t) => (
+            {draft.tags.map((tag) => (
               <span
-                key={t}
+                key={tag}
                 className="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-none bg-zinc-800 border border-zinc-700/60 text-[11px] text-zinc-200"
               >
-                {t}
+                {tag}
                 <button
                   type="button"
-                  aria-label={`Remove tag ${t}`}
-                  title={`Remove ${t}`}
+                  aria-label={t("kubernetes.prefs.removeTagAria", { tag })}
+                  title={t("kubernetes.prefs.removeTagTitle", { tag })}
                   disabled={saving}
                   onClick={() =>
-                    onChange({ ...draft, tags: draft.tags.filter((x) => x !== t) })
+                    onChange({ ...draft, tags: draft.tags.filter((x) => x !== tag) })
                   }
                   className="p-0.5 rounded-none text-zinc-500 hover:text-white outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                 >
@@ -182,25 +184,25 @@ export const ClusterPrefsDialog: React.FC<ClusterPrefsDialogProps> = ({
                 if (tagText.trim() && !tagsFull) addTag(tagText);
               }}
               disabled={saving || tagsFull}
-              placeholder={tagsFull ? `Up to ${MAX_TAGS} tags` : "add tag"}
+              placeholder={tagsFull ? t("kubernetes.prefs.tagsFullPlaceholder", { max: MAX_TAGS }) : t("kubernetes.prefs.addTagPlaceholder")}
               className="flex-1 min-w-[6rem] h-7 bg-transparent text-sm text-white placeholder-zinc-600 focus:outline-none disabled:opacity-60"
             />
             <datalist id="cluster-tag-suggestions">
-              {suggestions.map((t) => (
-                <option key={t} value={t} />
+              {suggestions.map((tag) => (
+                <option key={tag} value={tag} />
               ))}
             </datalist>
           </div>
           <p className="text-[11px] text-zinc-600 mt-1">
-            Up to {MAX_TAGS} tags, {MAX_TAG_LENGTH} characters each.
+            {t("kubernetes.prefs.tagsLimitHint", { max: MAX_TAGS, len: MAX_TAG_LENGTH })}
           </p>
         </div>
 
         <label className="flex items-center justify-between gap-3 text-sm text-zinc-200">
           <span>
-            Auto-start with engine
+            {t("kubernetes.prefs.autoStart")}
             <span className="block text-[11px] text-zinc-500">
-              Honoured when the master Auto-start switch on the page is on.
+              {t("kubernetes.prefs.autoStartHint")}
             </span>
           </span>
           <input
@@ -215,7 +217,7 @@ export const ClusterPrefsDialog: React.FC<ClusterPrefsDialogProps> = ({
         <div className="grid grid-cols-2 gap-3">
           <div>
             <label htmlFor="cluster-cpu-cap" className="block text-xs text-zinc-400 mb-1">
-              CPU per node (cores, 0 = unlimited)
+              {t("kubernetes.prefs.cpuCap")}
             </label>
             <input
               id="cluster-cpu-cap"
@@ -247,7 +249,7 @@ export const ClusterPrefsDialog: React.FC<ClusterPrefsDialogProps> = ({
           </div>
           <div>
             <label htmlFor="cluster-mem-cap" className="block text-xs text-zinc-400 mb-1">
-              Memory per node (MB, 0 = unlimited)
+              {t("kubernetes.prefs.memCap")}
             </label>
             <input
               id="cluster-mem-cap"
@@ -278,18 +280,17 @@ export const ClusterPrefsDialog: React.FC<ClusterPrefsDialogProps> = ({
           </div>
         </div>
         <p className="text-[11px] text-zinc-600">
-          Caps apply immediately (running nodes update via docker update) and re-apply on every
-          start. The auto-start master switch and stagger delay live in Settings → Kubernetes.
+          {t("kubernetes.prefs.capsFootHint")}
         </p>
       </div>
 
       <div className="flex justify-end gap-2 px-5 py-4 border-t border-zinc-800">
         <Button variant="ghost" size="sm" className="rounded-none" onClick={onClose} disabled={saving}>
-          Cancel
+          {t("common.app.cancel")}
         </Button>
         <Button variant="primary" size="sm" onClick={onSave} disabled={saving} className="gap-2 rounded-none">
           {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-          Save
+          {t("common.app.save")}
         </Button>
       </div>
     </ModalShell>

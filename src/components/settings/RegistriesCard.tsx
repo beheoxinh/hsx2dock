@@ -19,15 +19,16 @@ import { useToast } from "../ui/Toast";
 import { useModal } from "../ui/ModalContext";
 import { api } from "../../lib/api";
 import type { RegistryInput, RegistryStatus, RegistryTestResult } from "../../types";
+import { useTranslation, type TranslationKey } from "../../i18n";
 
 /** One-click presets for the registries people actually use. */
-const PRESETS: { label: string; host: string; hint?: string }[] = [
+const PRESETS: { labelKey?: TranslationKey; label?: string; host: string; hintKey?: TranslationKey }[] = [
   { label: "Docker Hub", host: "docker.io" },
   { label: "GitHub ghcr", host: "ghcr.io" },
   { label: "GitLab.com", host: "registry.gitlab.com" },
-  { label: "GitLab self-hosted", host: "registry.example.com", hint: "your GitLab's registry host" },
+  { labelKey: "settings.registries.preset.gitlabSelfHosted", host: "registry.example.com", hintKey: "settings.registries.preset.gitlabHint" },
   { label: "Quay", host: "quay.io" },
-  { label: "Harbor", host: "harbor.example.com", hint: "your Harbor host[:port]" },
+  { label: "Harbor", host: "harbor.example.com", hintKey: "settings.registries.preset.harborHint" },
 ];
 
 interface DraftState {
@@ -71,6 +72,7 @@ const EMPTY_DRAFT: DraftState = {
 export const RegistriesCard: React.FC = () => {
   const toast = useToast();
   const modal = useModal();
+  const { t } = useTranslation();
   const [registries, setRegistries] = useState<RegistryStatus[]>([]);
   const [loading, setLoading] = useState(true);
   const [draft, setDraft] = useState<DraftState | null>(null);
@@ -84,7 +86,7 @@ export const RegistriesCard: React.FC = () => {
     try {
       setRegistries(await api.listRegistries());
     } catch (e) {
-      toast.error("Could not list registry logins", String(e));
+      toast.error(t("settings.registries.listError"), String(e));
     } finally {
       setLoading(false);
     }
@@ -140,11 +142,11 @@ export const RegistriesCard: React.FC = () => {
   });
 
   const validateDraft = (): string | null => {
-    if (!draft) return "No draft";
-    if (!draft.host.trim()) return "Registry host is required";
-    if (!draft.username.trim()) return "Username is required";
+    if (!draft) return t("settings.registries.validation.noDraft");
+    if (!draft.host.trim()) return t("settings.registries.validation.hostRequired");
+    if (!draft.username.trim()) return t("settings.registries.validation.usernameRequired");
     if (!draft.password.trim() && !draft.id)
-      return "Password or access token is required";
+      return t("settings.registries.validation.passwordRequired");
     return null;
   };
 
@@ -161,13 +163,13 @@ export const RegistriesCard: React.FC = () => {
       const res = await api.testRegistryAuth(payload(draft));
       setTested(res);
       if (res.ok) {
-        toast.success("Login verified", res.message);
+        toast.success(t("settings.registries.testVerified"), res.message);
       } else {
-        toast.error("Registry refused the login", res.message);
+        toast.error(t("settings.registries.testRefused"), res.message);
       }
     } catch (e) {
       setTested({ ok: false, message: String(e), latency_ms: 0 });
-      toast.error("Could not test the login", String(e));
+      toast.error(t("settings.registries.testFailed"), String(e));
     } finally {
       setTesting(false);
     }
@@ -182,7 +184,7 @@ export const RegistriesCard: React.FC = () => {
       const isLocal = !endpoint || endpoint.kind === "local";
       if (isLocal && engineState === "Running") {
         setRestartNotice(reason);
-        toast.info("Engine restart needed", reason);
+        toast.info(t("settings.registries.restartNeeded"), reason);
       }
     } catch {
       /* non-fatal */
@@ -197,7 +199,7 @@ export const RegistriesCard: React.FC = () => {
       return;
     }
     if (!canSave) {
-      toast.error("Test the login first", "A login is only saved after it verifies.");
+      toast.error(t("settings.registries.testFirstTitle"), t("settings.registries.testFirstDesc"));
       return;
     }
     try {
@@ -208,38 +210,36 @@ export const RegistriesCard: React.FC = () => {
             normalizeHost(draft.host) !== normalizeHost(draft.origHost ?? ""))
         : draft.insecure || draft.allowHttp;
       await api.saveRegistryAuth(payload(draft));
-      toast.success("Registry login saved", draft.host.trim());
+      toast.success(t("settings.registries.savedToast"), draft.host.trim());
       setDraft(null);
       setTested(null);
       await load();
       if (insecureChanged) {
-        await maybeNotifyEngineRestart(
-          "Restart the local engine in Settings → Engine for --insecure-registry changes to take effect."
-        );
+        await maybeNotifyEngineRestart(t("settings.registries.restartInsecureAdd"));
       }
     } catch (e) {
-      toast.error("Could not save the login", String(e));
+      toast.error(t("settings.registries.saveError"), String(e));
     }
   };
 
   const handleRemove = async (reg: RegistryStatus) => {
     const ok = await modal.showConfirm(
-      `Remove the saved login for "${reg.host}" (user ${reg.username})?\n\nImages from this registry will fall back to anonymous pulls.`,
-      "Remove Registry Login",
+      t("settings.registries.removeConfirmBody", { host: reg.host, username: reg.username }),
+      t("settings.registries.removeConfirmTitle"),
       "danger"
     );
     if (!ok) return;
     try {
       await api.removeRegistryAuth(reg.id);
-      toast.success("Login removed", reg.host);
+      toast.success(t("settings.registries.removedToast"), reg.host);
       await load();
       if (reg.insecure || reg.allow_http) {
         await maybeNotifyEngineRestart(
-          `Restart the local engine to stop trusting ${reg.host} as an insecure registry.`
+          t("settings.registries.restartInsecureRemove", { host: reg.host })
         );
       }
     } catch (e) {
-      toast.error("Could not remove the login", String(e));
+      toast.error(t("settings.registries.removeError"), String(e));
     }
   };
 
@@ -248,10 +248,13 @@ export const RegistriesCard: React.FC = () => {
     setBusyId(reg.id);
     try {
       await api.setDefaultRegistry(reg.id);
-      toast.success("Default registry set", `New pushes go to ${reg.host}`);
+      toast.success(
+        t("settings.registries.defaultSetToast"),
+        t("settings.registries.defaultSetDesc", { host: reg.host })
+      );
       await load();
     } catch (e) {
-      toast.error("Could not set the default registry", String(e));
+      toast.error(t("settings.registries.defaultError"), String(e));
     } finally {
       setBusyId(null);
     }
@@ -268,7 +271,7 @@ export const RegistriesCard: React.FC = () => {
           <button
             type="button"
             onClick={() => setRestartNotice(null)}
-            aria-label="Dismiss notice"
+            aria-label={t("settings.registries.dismissNoticeAria")}
             className="text-amber-300 hover:text-white shrink-0"
           >
             <X className="w-3.5 h-3.5" />
@@ -279,44 +282,45 @@ export const RegistriesCard: React.FC = () => {
         <div>
           <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
             <KeyRound className="w-4 h-4 text-amber-400" />
-            Registry Logins
+            {t("settings.registries.title")}
           </h3>
           <p className="text-xs text-zinc-500 mt-1">
-            Sign in to Docker Hub, GitHub, GitLab, Harbor, or any custom registry.
-            Saved logins are used automatically when pulling or pushing images
-            from that host. Star a login to make it the default push target.
+            {t("settings.registries.subtitle")}
           </p>
         </div>
         <Button variant="secondary" size="sm" onClick={() => openNew()} className="shrink-0 whitespace-nowrap">
           <Plus className="w-4 h-4" />
-          Add login
+          {t("settings.registries.addButton")}
         </Button>
       </div>
 
       {/* Preset quick-add chips */}
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-[11px] text-zinc-600">Quick add:</span>
-        {PRESETS.map((p) => (
-          <button
-            key={p.label}
-            type="button"
-            onClick={() => openNew(p.host, p.label)}
-            title={p.hint}
-            className="rounded-none border border-zinc-800 bg-zinc-900/50 px-2 py-0.5 text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 transition-colors"
-          >
-            {p.label}
-          </button>
-        ))}
+        <span className="text-[11px] text-zinc-600">{t("settings.registries.quickAdd")}</span>
+        {PRESETS.map((p) => {
+          const label = p.labelKey ? t(p.labelKey) : (p.label ?? p.host);
+          return (
+            <button
+              key={p.host + label}
+              type="button"
+              onClick={() => openNew(p.host, label)}
+              title={p.hintKey ? t(p.hintKey) : undefined}
+              className="rounded-none border border-zinc-800 bg-zinc-900/50 px-2 py-0.5 text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 transition-colors"
+            >
+              {label}
+            </button>
+          );
+        })}
       </div>
 
       {loading ? (
         <div className="flex items-center gap-2 py-3 text-xs text-zinc-500">
           <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          Loading registry logins…
+          {t("settings.registries.loading")}
         </div>
       ) : registries.length === 0 && !draft ? (
         <p className="text-xs text-zinc-600 py-2">
-          No registry logins saved yet. Public images still pull anonymously.
+          {t("settings.registries.empty")}
         </p>
       ) : (
         <div className="space-y-2">
@@ -335,19 +339,19 @@ export const RegistriesCard: React.FC = () => {
                     {reg.is_default && (
                       <span className="flex shrink-0 items-center gap-1 rounded-none border border-emerald-500/30 bg-emerald-500/5 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-emerald-400">
                         <Star className="h-3 w-3" />
-                        default
+                        {t("settings.registries.badgeDefault")}
                       </span>
                     )}
                     {reg.insecure && (
                       <span className="flex shrink-0 items-center gap-1 rounded-none border border-amber-500/30 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-amber-400">
                         <ShieldAlert className="h-3 w-3" />
-                        insecure TLS
+                        {t("settings.registries.badgeInsecure")}
                       </span>
                     )}
                     {reg.allow_http && (
                       <span className="flex shrink-0 items-center gap-1 rounded-none border border-rose-500/30 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-rose-400">
                         <ShieldAlert className="h-3 w-3" />
-                        plain HTTP
+                        {t("settings.registries.badgeHttp")}
                       </span>
                     )}
                   </div>
@@ -365,8 +369,8 @@ export const RegistriesCard: React.FC = () => {
                   disabled={reg.is_default || busyId === reg.id}
                   title={
                     reg.is_default
-                      ? "New pushes already default to this registry"
-                      : "Make this the default push target"
+                      ? t("settings.registries.alreadyDefaultTitle")
+                      : t("settings.registries.makeDefaultTitle")
                   }
                   className={
                     reg.is_default
@@ -385,7 +389,7 @@ export const RegistriesCard: React.FC = () => {
                   variant="ghost"
                   size="icon"
                   onClick={() => openEdit(reg)}
-                  title="Edit"
+                  title={t("common.app.edit")}
                   className="text-zinc-500 hover:text-zinc-100"
                 >
                   <Pencil className="w-3.5 h-3.5" />
@@ -394,7 +398,7 @@ export const RegistriesCard: React.FC = () => {
                   variant="ghost"
                   size="icon"
                   onClick={() => handleRemove(reg)}
-                  title="Remove"
+                  title={t("common.app.remove")}
                   className="text-zinc-500 hover:text-rose-400"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -409,7 +413,7 @@ export const RegistriesCard: React.FC = () => {
         <div className="space-y-3 rounded-none border border-zinc-800 bg-zinc-900/30 p-3">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-400">Display name</label>
+              <label className="text-xs font-medium text-zinc-400">{t("settings.registries.form.nameLabel")}</label>
               <input
                 type="text"
                 autoFocus
@@ -420,7 +424,7 @@ export const RegistriesCard: React.FC = () => {
               />
             </div>
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-400">Registry host</label>
+              <label className="text-xs font-medium text-zinc-400">{t("settings.registries.form.hostLabel")}</label>
               <input
                 type="text"
                 list="registry-host-presets"
@@ -439,15 +443,16 @@ export const RegistriesCard: React.FC = () => {
                 <option value="registry.example.com" />
               </datalist>
               <p className="text-[11px] text-zinc-600">
-                Bare host (and port if needed) — no https:// prefix. Personal
-                Harbor often lives at <span className="font-mono">harbor.host:8443</span>.
+                {t("settings.registries.form.hostHintBefore")}
+                <span className="font-mono">harbor.host:8443</span>
+                {t("settings.registries.form.hostHintAfter")}
               </p>
             </div>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-400">Username</label>
+              <label className="text-xs font-medium text-zinc-400">{t("settings.registries.form.usernameLabel")}</label>
               <input
                 type="text"
                 value={draft.username}
@@ -455,13 +460,13 @@ export const RegistriesCard: React.FC = () => {
                   setDraft({ ...draft, username: e.target.value });
                   setTested(null);
                 }}
-                placeholder="your-user or robot$ci"
+                placeholder={t("settings.registries.form.usernamePlaceholder")}
                 className="h-9 w-full rounded-none border border-zinc-800 bg-zinc-900/60 px-2.5 text-sm text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
               />
             </div>
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-zinc-400">
-                Password / access token
+                {t("settings.registries.form.passwordLabel")}
               </label>
               <input
                 type="password"
@@ -470,12 +475,15 @@ export const RegistriesCard: React.FC = () => {
                   setDraft({ ...draft, password: e.target.value });
                   setTested(null);
                 }}
-                placeholder={draft.id ? "•••••••• (unchanged if blank)" : "token or password"}
+                placeholder={
+                  draft.id
+                    ? t("settings.registries.form.passwordPlaceholderEdit")
+                    : t("settings.registries.form.passwordPlaceholderNew")
+                }
                 className="h-9 w-full rounded-none border border-zinc-800 bg-zinc-900/60 px-2.5 text-sm text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
               />
               <p className="text-[11px] text-zinc-600">
-                ghcr/GitLab need a token (write:packages / read_registry scope);
-                Harbor uses an account or robot password.
+                {t("settings.registries.form.passwordHint")}
               </p>
             </div>
           </div>
@@ -491,9 +499,9 @@ export const RegistriesCard: React.FC = () => {
               className="mt-0.5 rounded-none border-zinc-700 bg-zinc-900"
             />
             <span>
-              Allow self-signed certificates
+              {t("settings.registries.form.insecureLabel")}
               <span className="block text-zinc-600">
-                Personal Harbor behind a LAN cert (plain HTTP for localhost). Applied as an insecure registry on the next engine restart.
+                {t("settings.registries.form.insecureDesc")}
               </span>
             </span>
           </label>
@@ -509,10 +517,9 @@ export const RegistriesCard: React.FC = () => {
               className="mt-0.5 rounded-none border-zinc-700 bg-zinc-900"
             />
             <span>
-              This registry only speaks plain HTTP
+              {t("settings.registries.form.allowHttpLabel")}
               <span className="block text-zinc-600">
-                The password travels unencrypted. The engine trusts this host as an
-                insecure registry from its next restart.
+                {t("settings.registries.form.allowHttpDesc")}
               </span>
             </span>
           </label>
@@ -521,7 +528,9 @@ export const RegistriesCard: React.FC = () => {
             <div className="rounded-none border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300 flex items-center gap-2">
               <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               <span>
-                The local engine applies <code className="font-mono">--insecure-registry</code> flags on startup — restart the engine after saving if it is running.
+                {t("settings.registries.form.insecureWarningBefore")}
+                <code className="font-mono">--insecure-registry</code>
+                {t("settings.registries.form.insecureWarningAfter")}
               </span>
             </div>
           )}
@@ -550,7 +559,7 @@ export const RegistriesCard: React.FC = () => {
                 setTested(null);
               }}
             >
-              Cancel
+              {t("common.app.cancel")}
             </Button>
             <Button variant="secondary" size="sm" onClick={handleTest} disabled={testing}>
               {testing ? (
@@ -558,7 +567,7 @@ export const RegistriesCard: React.FC = () => {
               ) : (
                 <Plug className="w-3.5 h-3.5" />
               )}
-              Test
+              {t("settings.registries.form.test")}
             </Button>
             <Button
               variant="primary"
@@ -567,11 +576,11 @@ export const RegistriesCard: React.FC = () => {
               disabled={!canSave}
               title={
                 canSave
-                  ? "Save this login"
-                  : "Test the login first"
+                  ? t("settings.registries.form.saveTitleReady")
+                  : t("settings.registries.form.saveTitleTestFirst")
               }
             >
-              Save
+              {t("common.app.save")}
             </Button>
           </div>
         </div>

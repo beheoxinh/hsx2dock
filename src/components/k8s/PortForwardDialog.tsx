@@ -6,6 +6,7 @@ import { useToast } from "../ui/Toast";
 import { api } from "../../lib/api";
 import type { PortForwardInfo } from "../../types";
 import { parseLocalPort, parseRemotePort } from "../../lib/portForward";
+import { useTranslation } from "../../i18n";
 
 interface PortForwardDialogProps {
   cluster: string;
@@ -32,6 +33,7 @@ export const PortForwardDialog: React.FC<PortForwardDialogProps> = ({
   onClose,
   onStarted,
 }) => {
+  const { t } = useTranslation();
   const toast = useToast();
   const remoteId = useId();
   const localId = useId();
@@ -61,7 +63,7 @@ export const PortForwardDialog: React.FC<PortForwardDialogProps> = ({
         localPort: localParse.port,
         autoStart,
       });
-      toast.success("Port-forward active", info.url);
+      toast.success(t("kubernetes.portForward.dialog.activeToast"), info.url);
       onStarted?.(info);
       onClose();
     } catch (e) {
@@ -76,7 +78,7 @@ export const PortForwardDialog: React.FC<PortForwardDialogProps> = ({
       open
       onClose={onClose}
       busy={busy}
-      ariaLabel="Forward port"
+      ariaLabel={t("kubernetes.portForward.dialog.title")}
       className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
     >
       <form
@@ -88,7 +90,7 @@ export const PortForwardDialog: React.FC<PortForwardDialogProps> = ({
         <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-800">
           <div className="min-w-0">
             <span id={`${remoteId}-title`} className="block text-sm font-semibold text-white">
-              Forward port
+              {t("kubernetes.portForward.dialog.title")}
             </span>
             <p className="text-[11px] text-zinc-500 mt-0.5 truncate">
               {kind}/{namespace}/{name}
@@ -98,8 +100,8 @@ export const PortForwardDialog: React.FC<PortForwardDialogProps> = ({
             type="button"
             onClick={onClose}
             disabled={busy}
-            aria-label="Close port-forward dialog"
-            title="Close"
+            aria-label={t("kubernetes.portForward.dialog.closeAria")}
+            title={t("common.app.close")}
             className="rounded-none text-zinc-400 hover:text-white outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50"
           >
             <X className="w-4 h-4" />
@@ -110,7 +112,7 @@ export const PortForwardDialog: React.FC<PortForwardDialogProps> = ({
           <div className="grid grid-cols-2 divide-x divide-zinc-800 border border-zinc-800 rounded-none">
             <div className="px-3 py-2 space-y-1.5">
               <label htmlFor={remoteId} className="block text-xs font-medium text-zinc-400">
-                Remote port
+                {t("kubernetes.portForward.dialog.remotePort")}
               </label>
               <input
                 id={remoteId}
@@ -128,13 +130,14 @@ export const PortForwardDialog: React.FC<PortForwardDialogProps> = ({
             </div>
             <div className="px-3 py-2 space-y-1.5">
               <label htmlFor={localId} className="block text-xs font-medium text-zinc-400">
-                Local port <span className="text-zinc-600 font-normal">(empty = auto)</span>
+                {t("kubernetes.portForward.dialog.localPort")}{" "}
+                <span className="text-zinc-600 font-normal">{t("kubernetes.portForward.dialog.localAutoHint")}</span>
               </label>
               <input
                 id={localId}
                 type="text"
                 inputMode="numeric"
-                placeholder="auto"
+                placeholder={t("kubernetes.portForward.dialog.localAutoPlaceholder")}
                 value={local}
                 disabled={busy}
                 onChange={(e) => setLocal(e.target.value)}
@@ -158,16 +161,16 @@ export const PortForwardDialog: React.FC<PortForwardDialogProps> = ({
               className="mt-0.5 rounded-none border-zinc-700 w-4 h-4"
             />
             <span className="text-sm text-zinc-200">
-              Auto-start
+              {t("kubernetes.portForward.dialog.autoStart")}
               <span className="block text-[11px] text-zinc-500">
-                saved, so it starts again with the cluster
+                {t("kubernetes.portForward.dialog.autoStartDesc")}
               </span>
             </span>
           </label>
 
           {busy && (
             <p className="text-[11px] text-sky-400">
-              The first start may take a while: kubectl is downloaded on first use.
+              {t("kubernetes.portForward.dialog.firstStartHint")}
             </p>
           )}
 
@@ -189,7 +192,7 @@ export const PortForwardDialog: React.FC<PortForwardDialogProps> = ({
             onClick={onClose}
             disabled={busy}
           >
-            Cancel
+            {t("common.app.cancel")}
           </Button>
           <Button
             type="submit"
@@ -199,7 +202,7 @@ export const PortForwardDialog: React.FC<PortForwardDialogProps> = ({
             disabled={!valid || busy}
           >
             {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-            Start
+            {t("kubernetes.portForward.dialog.start")}
           </Button>
         </div>
       </form>
