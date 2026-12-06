@@ -84,49 +84,72 @@ pub(crate) async fn ensure_tool(tool: Tool) -> Result<PathBuf, String> {
     let arch = arch().ok_or("this CPU architecture is not supported")?;
     let (url, sha) = artifact(tool, arch).ok_or("this platform is not supported")?;
     let dir = path.parent().ok_or("bad tool path")?.to_path_buf();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let staging = dir.join(format!(".{}.download", tool.name()));
-    let _ = std::fs::remove_file(&staging);
+    let dir_prep = dir.clone();
+    let staging_prep = staging.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        std::fs::create_dir_all(&dir_prep).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&staging_prep);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if let Err(e) = crate::docker::engine::download(&url, &staging, |_, _| {}).await {
-        let _ = std::fs::remove_file(&staging);
+        let s = staging.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&s)).await;
         return Err(format!("{e:#}"));
     }
-    let got = match crate::docker::engine::sha256_file(&staging) {
+    let staging_hash = staging.clone();
+    let got = match tokio::task::spawn_blocking(move || crate::docker::engine::sha256_file(&staging_hash))
+        .await
+        .map_err(|e| e.to_string())?
+    {
         Ok(g) => g,
         Err(e) => {
-            let _ = std::fs::remove_file(&staging);
+            let s = staging.clone();
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&s)).await;
             return Err(e.to_string());
         }
     };
     if got != sha {
-        let _ = std::fs::remove_file(&staging);
+        let s = staging.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&s)).await;
         return Err(format!("{} checksum mismatch (got {got})", tool.name()));
     }
     match tool {
         Tool::Kubectl => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Err(e) =
-                    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
+            let s = staging.clone();
+            let target = path.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                #[cfg(unix)]
                 {
-                    let _ = std::fs::remove_file(&staging);
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Err(e) =
+                        std::fs::set_permissions(&s, std::fs::Permissions::from_mode(0o755))
+                    {
+                        let _ = std::fs::remove_file(&s);
+                        return Err(e.to_string());
+                    }
+                }
+                if let Err(e) = std::fs::rename(&s, &target) {
+                    let _ = std::fs::remove_file(&s);
                     return Err(e.to_string());
                 }
-            }
-            if let Err(e) = std::fs::rename(&staging, &path) {
-                let _ = std::fs::remove_file(&staging);
-                return Err(e.to_string());
-            }
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
         }
         Tool::Helm => {
             let s = staging.clone();
             let target = path.clone();
-            let res = tokio::task::spawn_blocking(move || extract_helm(&s, &target))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r);
-            let _ = std::fs::remove_file(&staging);
+            let res = tokio::task::spawn_blocking(move || {
+                let res = extract_helm(&s, &target);
+                let _ = std::fs::remove_file(&s);
+                res
+            })
+            .await
+            .map_err(|e| e.to_string())?;
             res?;
         }
     }
@@ -230,10 +253,15 @@ pub(crate) async fn cluster_kubeconfig_file(
         .parent()
         .ok_or("kind data directory is unavailable")?
         .join("host-kubeconfigs");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{cluster}.yaml"));
-    write_private(&path, &text)?;
-    Ok(path)
+    let path_ret = path.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        write_private(&path, &text)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(path_ret)
 }
 
 /// Removes the host kubeconfig of a deleted cluster (it holds admin keys).

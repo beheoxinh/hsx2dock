@@ -39,6 +39,136 @@ interface ContainerDetailsDrawerProps {
   onClose: () => void;
 }
 
+interface ContainerStatsTabProps {
+  containerId: string;
+  isRunning: boolean;
+  details: ContainerDetails | null;
+  reloadSeq: number;
+}
+
+const ContainerStatsTab = React.memo<ContainerStatsTabProps>(function ContainerStatsTab({
+  containerId,
+  isRunning,
+  details,
+  reloadSeq,
+}) {
+  const { t } = useTranslation();
+  const [stats, setStats] = useState<ContainerStats | null>(null);
+
+  useEffect(() => {
+    setStats(null);
+  }, [containerId]);
+
+  // Live telemetry: while the Stats tab is open on a running container, refresh
+  // the figures every 2s. One request at a time; a switch of container or tab
+  // cancels the loop so a late answer cannot land on the wrong view.
+  useEffect(() => {
+    if (!containerId) return;
+    let cancelled = false;
+    let busy = false;
+    const tick = async () => {
+      if (busy || (typeof document !== "undefined" && document.hidden)) return;
+      busy = true;
+      try {
+        const next = await api.getContainerStats(containerId);
+        if (!cancelled) setStats(next);
+      } catch {
+        /* keep the last figures; the next tick retries */
+      } finally {
+        busy = false;
+      }
+    };
+    void tick();
+    if (!isRunning) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = setInterval(tick, 2000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [containerId, isRunning, reloadSeq]);
+
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-2 gap-4">
+        <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-5 shadow-lg">
+          <span className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">
+            {t("containers.details.stats.cpuCompute")}
+          </span>
+          <div className="text-3xl font-extrabold text-blue-400 mt-2 font-mono">
+            {stats ? `${stats.cpu_percent.toFixed(2)}%` : "0%"}
+          </div>
+        </div>
+        <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-5 shadow-lg">
+          <span className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">
+            {t("containers.details.stats.memoryAllocated")}
+          </span>
+          <div className="text-3xl font-extrabold text-emerald-400 mt-2 font-mono">
+            {stats ? formatBytes(stats.mem_usage) : "0 B"}
+          </div>
+          <span className="text-xs text-zinc-500 mt-1 block">
+            {t("containers.details.stats.limit", {
+              limit: stats
+                ? formatBytes(stats.mem_limit)
+                : t("containers.details.stats.unlimited"),
+            })}
+          </span>
+        </div>
+        <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-5 shadow-lg">
+          <span className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">
+            {t("containers.details.stats.netRx")}
+          </span>
+          <div className="text-3xl font-extrabold text-zinc-200 mt-2 font-mono">
+            {stats ? formatBytes(stats.net_rx) : "0 B"}
+          </div>
+        </div>
+        <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-5 shadow-lg">
+          <span className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">
+            {t("containers.details.stats.netTx")}
+          </span>
+          <div className="text-3xl font-extrabold text-zinc-200 mt-2 font-mono">
+            {stats ? formatBytes(stats.net_tx) : "0 B"}
+          </div>
+        </div>
+      </div>
+
+      <div className="bg-zinc-900/40 border border-zinc-800 rounded-2xl p-6 space-y-4 text-xs shadow-lg">
+        <h4 className="font-semibold text-white text-sm">
+          {t("containers.details.stats.networkAndMounts")}
+        </h4>
+        <div className="flex justify-between py-2 border-b border-zinc-800/40">
+          <span className="text-zinc-500">{t("containers.details.stats.internalIpv4")}</span>
+          <span className="font-mono text-zinc-200">
+            {details?.ip_address || t("common.app.none")}
+          </span>
+        </div>
+        <div className="py-2">
+          <span className="text-zinc-500 block mb-2 font-medium">
+            {t("containers.details.stats.mountpoints")}
+          </span>
+          {details?.mounts && details.mounts.length > 0 ? (
+            <ul className="space-y-1.5 font-mono text-zinc-300">
+              {details.mounts.map((m, i) => (
+                <li
+                  key={i}
+                  className="bg-zinc-950/60 px-3 py-1.5 rounded-lg border border-zinc-800/50"
+                >
+                  {m}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <span className="text-zinc-600">{t("containers.details.stats.noMounts")}</span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
 export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
   containerId,
   initialTab = "logs",
@@ -49,9 +179,9 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<"logs" | "inspect" | "stats" | "terminal">(initialTab);
   const [details, setDetails] = useState<ContainerDetails | null>(null);
-  const [stats, setStats] = useState<ContainerStats | null>(null);
   const [logs, setLogs] = useState<string>("");
   const [, setLoading] = useState(false);
+  const [reloadSeq, setReloadSeq] = useState(0);
   const [copied, setCopied] = useState(false);
   const [logsCopied, setLogsCopied] = useState(false);
   const [logFilter, setLogFilter] = useState("");
@@ -179,22 +309,85 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
   // reload click) while an older load is in flight must not let the slower
   // answer overwrite the drawer with another container's data.
   const loadSeq = useRef(0);
+  const detailsRef = useRef<ContainerDetails | null>(null);
+  detailsRef.current = details;
+  const rawInspectInflightRef = useRef<{ seq: number; promise: Promise<ContainerDetails> } | null>(
+    null
+  );
+
+  const ensureRawInspect = useCallback(async (): Promise<ContainerDetails | null> => {
+    if (!containerId) return null;
+    if (detailsRef.current?.id === containerId && detailsRef.current.raw_json) {
+      return detailsRef.current;
+    }
+    const seq = loadSeq.current;
+    if (rawInspectInflightRef.current && rawInspectInflightRef.current.seq === seq) {
+      return rawInspectInflightRef.current.promise;
+    }
+    const promise = api.inspectContainer(containerId, true).then(
+      (det) => {
+        if (rawInspectInflightRef.current?.promise === promise) {
+          rawInspectInflightRef.current = null;
+        }
+        if (seq === loadSeq.current) {
+          setDetails(det);
+          setInspectError(null);
+        }
+        return det;
+      },
+      (err) => {
+        if (rawInspectInflightRef.current?.promise === promise) {
+          rawInspectInflightRef.current = null;
+        }
+        if (seq === loadSeq.current) {
+          setInspectError(String(err));
+        }
+        throw err;
+      }
+    );
+    rawInspectInflightRef.current = { seq, promise };
+    return promise;
+  }, [containerId]);
+
   const loadAll = async () => {
     if (!containerId) return;
     const seq = ++loadSeq.current;
+    const includeRaw = activeTab === "inspect";
+    setReloadSeq((s) => s + 1);
     try {
       setLoading(true);
       setInspectError(null);
       setLogsError(null);
-      const [det, log, st] = await Promise.allSettled([
-        api.inspectContainer(containerId),
+      const inspectPromise = api.inspectContainer(containerId, includeRaw);
+      if (includeRaw) {
+        const tracked = inspectPromise.then(
+          (det) => {
+            if (rawInspectInflightRef.current?.seq === seq) rawInspectInflightRef.current = null;
+            return det;
+          },
+          (err) => {
+            if (rawInspectInflightRef.current?.seq === seq) rawInspectInflightRef.current = null;
+            throw err;
+          }
+        );
+        tracked.catch(() => {});
+        rawInspectInflightRef.current = { seq, promise: tracked };
+      } else {
+        rawInspectInflightRef.current = null;
+      }
+      const [det, log] = await Promise.allSettled([
+        inspectPromise,
         api.getContainerLogs(containerId, "400"),
-        api.getContainerStats(containerId),
       ]);
       if (seq !== loadSeq.current) return;
 
       if (det.status === "fulfilled") {
-        setDetails(det.value);
+        setDetails((prev) => {
+          if (!includeRaw && prev && prev.id === det.value.id && prev.raw_json && !det.value.raw_json) {
+            return { ...det.value, raw_json: prev.raw_json };
+          }
+          return det.value;
+        });
       } else {
         setInspectError(String(det.reason));
       }
@@ -203,7 +396,6 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
       } else {
         setLogsError(String(log.reason));
       }
-      if (st.status === "fulfilled") setStats(st.value);
     } catch (e) {
       console.error(e);
     } finally {
@@ -211,25 +403,33 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
     }
   };
 
-  // A different container must not show the previous one's details, logs or
-  // stats while its own load is in flight. Bumping loadSeq also drops any
-  // answer still on its way for the old container.
+  // A different container must not show the previous one's details or logs
+  // while its own load is in flight. Bumping loadSeq also drops any answer
+  // still on its way for the old container.
   useEffect(() => {
     setDetails(null);
-    setStats(null);
     setLogs("");
     setInspectError(null);
     setLogsError(null);
     setLimitsDraft(null);
     setRenaming(false);
     setTerminalActive(false);
+    rawInspectInflightRef.current = null;
     if (containerId) {
       loadAll();
     }
     return () => {
       loadSeq.current++;
+      rawInspectInflightRef.current = null;
     };
   }, [containerId]);
+
+  // Fetch full raw inspect JSON lazily only when the Inspect tab is active.
+  useEffect(() => {
+    if (activeTab !== "inspect" || !containerId) return;
+    if (detailsRef.current?.id === containerId && detailsRef.current.raw_json) return;
+    void ensureRawInspect().catch(() => {});
+  }, [activeTab, containerId, ensureRawInspect]);
 
   useEffect(() => {
     if (activeTab !== "terminal") {
@@ -264,37 +464,20 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
     };
   }, [containerId, activeTab, followLogs]);
 
-  // Live telemetry: while the Stats tab is open on a running container, refresh
-  // the figures every 2s. One request at a time; a switch of container or tab
-  // cancels the loop so a late answer cannot land on the wrong view.
-  useEffect(() => {
-    if (!containerId || activeTab !== "stats" || !isRunning) return;
-    let cancelled = false;
-    let busy = false;
-    const tick = async () => {
-      if (busy || (typeof document !== "undefined" && document.hidden)) return;
-      busy = true;
-      try {
-        const next = await api.getContainerStats(containerId);
-        if (!cancelled) setStats(next);
-      } catch {
-        /* keep the last figures; the next tick retries */
-      } finally {
-        busy = false;
-      }
-    };
-    void tick();
-    const timer = setInterval(tick, 2000);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [containerId, activeTab, isRunning]);
-
   const handleCopyInspect = async () => {
-    if (!details?.raw_json) return;
+    let rawJson = details?.raw_json;
+    if (!rawJson && containerId) {
+      try {
+        const det = await ensureRawInspect();
+        rawJson = det?.raw_json;
+      } catch (err) {
+        toast.error(t("containers.details.inspectCopyFailed"), String(err));
+        return;
+      }
+    }
+    if (!rawJson) return;
     try {
-      await navigator.clipboard.writeText(details.raw_json);
+      await navigator.clipboard.writeText(rawJson);
       setCopied(true);
       toast.success(
         t("containers.details.inspectCopiedTitle"),
@@ -562,80 +745,12 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
             )}
 
             {activeTab === "stats" && (
-              <div className="space-y-6">
-                <div className="grid grid-cols-2 gap-4">
-                  <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-5 shadow-lg">
-                    <span className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">
-                      {t("containers.details.stats.cpuCompute")}
-                    </span>
-                    <div className="text-3xl font-extrabold text-blue-400 mt-2 font-mono">
-                      {stats ? `${stats.cpu_percent.toFixed(2)}%` : "0%"}
-                    </div>
-                  </div>
-                  <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-5 shadow-lg">
-                    <span className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">
-                      {t("containers.details.stats.memoryAllocated")}
-                    </span>
-                    <div className="text-3xl font-extrabold text-emerald-400 mt-2 font-mono">
-                      {stats ? formatBytes(stats.mem_usage) : "0 B"}
-                    </div>
-                    <span className="text-xs text-zinc-500 mt-1 block">
-                      {t("containers.details.stats.limit", {
-                        limit: stats
-                          ? formatBytes(stats.mem_limit)
-                          : t("containers.details.stats.unlimited"),
-                      })}
-                    </span>
-                  </div>
-                  <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-5 shadow-lg">
-                    <span className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">
-                      {t("containers.details.stats.netRx")}
-                    </span>
-                    <div className="text-3xl font-extrabold text-zinc-200 mt-2 font-mono">
-                      {stats ? formatBytes(stats.net_rx) : "0 B"}
-                    </div>
-                  </div>
-                  <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl p-5 shadow-lg">
-                    <span className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">
-                      {t("containers.details.stats.netTx")}
-                    </span>
-                    <div className="text-3xl font-extrabold text-zinc-200 mt-2 font-mono">
-                      {stats ? formatBytes(stats.net_tx) : "0 B"}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="bg-zinc-900/40 border border-zinc-800 rounded-2xl p-6 space-y-4 text-xs shadow-lg">
-                  <h4 className="font-semibold text-white text-sm">
-                    {t("containers.details.stats.networkAndMounts")}
-                  </h4>
-                  <div className="flex justify-between py-2 border-b border-zinc-800/40">
-                    <span className="text-zinc-500">{t("containers.details.stats.internalIpv4")}</span>
-                    <span className="font-mono text-zinc-200">
-                      {details?.ip_address || t("common.app.none")}
-                    </span>
-                  </div>
-                  <div className="py-2">
-                    <span className="text-zinc-500 block mb-2 font-medium">
-                      {t("containers.details.stats.mountpoints")}
-                    </span>
-                    {details?.mounts && details.mounts.length > 0 ? (
-                      <ul className="space-y-1.5 font-mono text-zinc-300">
-                        {details.mounts.map((m, i) => (
-                          <li
-                            key={i}
-                            className="bg-zinc-950/60 px-3 py-1.5 rounded-lg border border-zinc-800/50"
-                          >
-                            {m}
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <span className="text-zinc-600">{t("containers.details.stats.noMounts")}</span>
-                    )}
-                  </div>
-                </div>
-              </div>
+              <ContainerStatsTab
+                containerId={containerId}
+                isRunning={isRunning}
+                details={details}
+                reloadSeq={reloadSeq}
+              />
             )}
 
             {activeTab === "inspect" && (

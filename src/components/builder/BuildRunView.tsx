@@ -9,8 +9,6 @@ import {
   firstErrorStep,
   formatMs,
   groupStepsByStage,
-  isActiveStatus,
-  logsForStep,
   runElapsedMs,
   stepDurationMs,
   type StepGroup,
@@ -33,6 +31,30 @@ import { useTranslation } from "../../i18n";
 const NO_STEPS: BuildStepState[] = [];
 const NO_LOGS: BuildLogLine[] = [];
 
+/** Leaf timer so 1s ticks only re-render the elapsed text span, not the whole BuildRunView. */
+const ElapsedTime: React.FC<{
+  active: boolean;
+  compute: (now: number) => number | null;
+}> = ({ active, compute }) => {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (active) setNow(Date.now());
+  }, [active]);
+  useVisibleInterval(() => setNow(Date.now()), active ? 1000 : null);
+
+  return <>{formatMs(compute(now))}</>;
+};
+
+const StepLogOutput = React.memo<{ lines: readonly string[] }>(({ lines }) => {
+  const text = useMemo(() => lines.join("\n"), [lines]);
+  return (
+    <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-4 text-zinc-300">
+      {text}
+    </pre>
+  );
+});
+
 /**
  * One run in detail: summary bar, the step tree grouped by stage (failed step
  * open, per-step logs on click), and the full raw log in a terminal view.
@@ -43,11 +65,9 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
   const data = useBuilderSelector((s) => s.data[run.id]);
   const steps = data?.steps ?? NO_STEPS;
   const logs = data?.logs ?? NO_LOGS;
-  const active = isActiveStatus(run.status);
   const [rawChosen, setRawChosen] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set([INTERNAL_GROUP]));
   const [open, setOpen] = useState<Set<string>>(() => new Set());
-  const [now, setNow] = useState(() => Date.now());
 
   // Keep the run's data alive while this view shows it; fill it from the backend.
   useEffect(() => {
@@ -55,12 +75,6 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
     void loadRunDetail(run.id);
     return release;
   }, [run.id]);
-
-  // Elapsed time ticks only while the run is active.
-  useEffect(() => {
-    if (active) setNow(Date.now());
-  }, [active]);
-  useVisibleInterval(() => setNow(Date.now()), active ? 1000 : null);
 
   const groups = useMemo(() => groupStepsByStage(steps), [steps]);
   const errorStep = useMemo(() => firstErrorStep(steps), [steps]);
@@ -72,9 +86,22 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
     setOpen((prev) => (prev.has(errorId) ? prev : new Set(prev).add(errorId)));
   }, [errorId]);
 
+  const logsByStep = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const l of logs) {
+      if (!l.step) continue;
+      let list = map.get(l.step);
+      if (!list) {
+        list = [];
+        map.set(l.step, list);
+      }
+      list.push(l.text);
+    }
+    return map;
+  }, [logs]);
+
   const rawText = useMemo(() => logs.map((l) => l.text).join("\n") + (logs.length ? "\n" : ""), [logs]);
   const showRaw = rawChosen || steps.length === 0;
-  const elapsed = runElapsedMs(run, now);
   const total = run.total_steps || steps.length;
   const cached = Math.max(run.cached_steps, cachedStepCount(steps));
 
@@ -101,7 +128,8 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
         <div className="min-w-0 px-3 py-2">
           <p className="text-[10px] uppercase tracking-wider text-zinc-500">{t("builder.run.engineElapsed")}</p>
           <p className="font-mono text-xs text-zinc-200">
-            {engineLabel} · {formatMs(elapsed)}
+            {engineLabel} ·{" "}
+            <ElapsedTime active={run.status === "running"} compute={(now) => runElapsedMs(run, now)} />
           </p>
         </div>
         <div className="min-w-0 px-3 py-2">
@@ -208,8 +236,7 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
                 {!isCollapsed &&
                   g.steps.map((s) => {
                     const isOpen = open.has(s.id);
-                    const stepLogs = isOpen ? logsForStep(logs, s.id) : NO_LOGS;
-                    const dur = stepDurationMs(s, now);
+                    const stepLines = isOpen ? logsByStep.get(s.id) : undefined;
                     return (
                       <div key={s.id} className="border-t border-zinc-800/80">
                         <button
@@ -231,18 +258,20 @@ export const BuildRunView: React.FC<{ run: BuildRun }> = ({ run }) => {
                             </span>
                           )}
                           <span className="w-16 shrink-0 text-right font-mono text-[11px] text-zinc-500">
-                            {s.status === "cached" ? t("builder.run.stepCached") : formatMs(dur)}
+                            {s.status === "cached" ? (
+                              t("builder.run.stepCached")
+                            ) : (
+                              <ElapsedTime active={s.status === "running"} compute={(now) => stepDurationMs(s, now)} />
+                            )}
                           </span>
                         </button>
                         {isOpen && (
                           <div className="bg-zinc-950 px-3 py-2 pl-8">
                             {s.error && <p className="mb-1 font-mono text-[11px] text-rose-300">{s.error}</p>}
-                            {stepLogs.length === 0 ? (
+                            {!stepLines || stepLines.length === 0 ? (
                               <p className="text-[11px] text-zinc-600">{s.status === "cached" ? t("builder.run.servedFromCache") : t("builder.run.noStepOutput")}</p>
                             ) : (
-                              <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-4 text-zinc-300">
-                                {stepLogs.map((l) => l.text).join("\n")}
-                              </pre>
+                              <StepLogOutput lines={stepLines} />
                             )}
                           </div>
                         )}

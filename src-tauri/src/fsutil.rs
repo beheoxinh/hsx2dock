@@ -37,7 +37,26 @@ impl DirSize {
 ///   original I/O error so the caller can tell "no access at all" apart from
 ///   "partial access".
 pub fn dir_size(root: &Path) -> std::io::Result<DirSize> {
+    dir_size_with_deadline(root, None)
+}
+
+/// Like [`dir_size`], but aborts cleanly with `std::io::ErrorKind::TimedOut`
+/// if `deadline` is exceeded during the walk.
+pub fn dir_size_with_deadline(
+    root: &Path,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<DirSize> {
     let mut out = DirSize::default();
+    let check_deadline = || -> std::io::Result<()> {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "directory size walk exceeded deadline",
+            ));
+        }
+        Ok(())
+    };
+    check_deadline()?;
 
     // Probe the root first: an unreadable mountpoint is a hard failure, not a
     // partial result.
@@ -53,7 +72,9 @@ pub fn dir_size(root: &Path) -> std::io::Result<DirSize> {
 
     // Iterative DFS so a deep tree can't blow the call stack.
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    let mut steps: u32 = 0;
     while let Some(dir) = stack.pop() {
+        check_deadline()?;
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -69,6 +90,10 @@ pub fn dir_size(root: &Path) -> std::io::Result<DirSize> {
         };
 
         for entry in entries {
+            steps = steps.wrapping_add(1);
+            if steps & 63 == 0 {
+                check_deadline()?;
+            }
             let entry = match entry {
                 Ok(e) => e,
                 Err(_) => {
@@ -212,6 +237,27 @@ mod tests {
 
         // Restore so cleanup can remove it.
         fs::set_permissions(&locked, prev).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn expired_deadline_aborts_with_timed_out() {
+        let root = temp_dir("deadline-expired");
+        fs::write(root.join("a.bin"), vec![1u8; 32]).unwrap();
+        let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        let err = dir_size_with_deadline(&root, Some(past)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn future_deadline_completes_normally() {
+        let root = temp_dir("deadline-future");
+        fs::write(root.join("a.bin"), vec![1u8; 42]).unwrap();
+        let future = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let got = dir_size_with_deadline(&root, Some(future)).unwrap();
+        assert_eq!(got.bytes, 42);
+        assert_eq!(got.files, 1);
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -236,7 +236,6 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
             return (
               <motion.div
                 key={net.id}
-                layout={progressive.animate}
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, scale: 0.98 }}

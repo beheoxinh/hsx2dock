@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, disposeListener } from "../../lib/api";
 import { Skeleton } from "../ui/Skeleton";
@@ -22,24 +22,39 @@ interface Snapshot {
  * Active incident alerts for one kind cluster. Refreshes on an interval and
  * applies pushed `cluster-alerts` events for this cluster.
  */
-export const AlertsPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
+export const AlertsPanel: React.FC<{ cluster: string; refreshKey?: number; active?: boolean }> = ({
   cluster,
   refreshKey,
+  active = true,
 }) => {
   const { t } = useTranslation();
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [failed, setFailed] = useState<{ cluster: string; message: string } | null>(null);
+  const loadRef = useRef<(() => void) | null>(null);
+  const prevRefreshKey = useRef(refreshKey);
 
   useEffect(() => {
+    if (!active) {
+      loadRef.current = null;
+      return;
+    }
     let cancelled = false;
     let inFlight = false;
+    let lastLoadedAt = 0;
+    let skippedWhileHidden = false;
 
     const load = () => {
-      if (inFlight || document.visibilityState === "hidden") return;
+      if (inFlight) return;
+      if (document.visibilityState === "hidden") {
+        skippedWhileHidden = true;
+        return;
+      }
       inFlight = true;
       api
         .listClusterAlerts(cluster)
         .then((alerts) => {
+          lastLoadedAt = Date.now();
+          skippedWhileHidden = false;
           if (!cancelled) {
             setSnapshot({ cluster, alerts });
             setFailed(null);
@@ -53,16 +68,21 @@ export const AlertsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
         });
     };
 
+    loadRef.current = load;
     load();
     const timer = window.setInterval(load, ALERTS_REFRESH_MS);
     const onVisible = () => {
-      if (document.visibilityState === "visible") load();
+      if (document.visibilityState !== "visible") return;
+      if (skippedWhileHidden || Date.now() - lastLoadedAt >= ALERTS_REFRESH_MS) {
+        load();
+      }
     };
     document.addEventListener("visibilitychange", onVisible);
 
     const unlisten = disposeListener(
       listen<ClusterAlertsEvent>("cluster-alerts", (e) => {
         if (cancelled || e.payload.cluster !== cluster) return;
+        lastLoadedAt = Date.now();
         setSnapshot({ cluster, alerts: e.payload.alerts });
         setFailed(null);
       })
@@ -70,11 +90,18 @@ export const AlertsPanel: React.FC<{ cluster: string; refreshKey?: number }> = (
 
     return () => {
       cancelled = true;
+      loadRef.current = null;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
       unlisten();
     };
-  }, [cluster, refreshKey]);
+  }, [cluster, active]);
+
+  useEffect(() => {
+    if (refreshKey === prevRefreshKey.current) return;
+    prevRefreshKey.current = refreshKey;
+    if (active && refreshKey) loadRef.current?.();
+  }, [refreshKey, active]);
 
   const current = snapshot?.cluster === cluster ? snapshot.alerts : null;
   const error = failed?.cluster === cluster ? failed.message : null;

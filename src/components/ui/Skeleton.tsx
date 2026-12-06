@@ -47,7 +47,7 @@ export const ListRowSkeleton: React.FC<{
   <div
     aria-hidden="true"
     className={cn(
-      "bg-zinc-900/60 backdrop-blur-xl border border-zinc-800/80 rounded-none shadow-xl",
+      "bg-zinc-900/90 border border-zinc-800/80 rounded-none shadow-xl",
       dense ? "p-3" : "p-5",
       className
     )}
@@ -93,7 +93,7 @@ export const StatTileSkeleton: React.FC<{ className?: string }> = ({ className }
   <div
     aria-hidden="true"
     className={cn(
-      "bg-zinc-900/60 backdrop-blur-xl border border-zinc-800/80 rounded-none p-5 space-y-3",
+      "bg-zinc-900/90 border border-zinc-800/80 rounded-none p-5 space-y-3",
       className
     )}
   >

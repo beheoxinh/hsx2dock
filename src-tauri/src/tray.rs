@@ -1300,6 +1300,9 @@ async fn cached_image_count(
 /// hold the tray refresh forever. Same bound the background monitor uses.
 const TRAY_CALL_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Max age for reusing `state.cached_containers` in the tray refresh.
+const TRAY_CONTAINERS_TTL: Duration = Duration::from_secs(15);
+
 async fn fetch_stats(state: &AppState, daemon: &DaemonState) -> Option<TrayStats> {
     if *daemon != DaemonState::Running {
         return None;
@@ -1308,10 +1311,20 @@ async fn fetch_stats(state: &AppState, daemon: &DaemonState) -> Option<TrayStats
         .await
         .ok()?
         .ok()?;
-    let containers = tokio::time::timeout(TRAY_CALL_TIMEOUT, client.list_containers(true))
-        .await
-        .ok()?
-        .ok()?;
+    let cached = {
+        let guard = state.cached_containers.read().await;
+        guard
+            .as_ref()
+            .filter(|(ts, _)| ts.elapsed() < TRAY_CONTAINERS_TTL)
+            .map(|(_, list)| list.clone())
+    };
+    let containers = match cached {
+        Some(list) => list,
+        None => tokio::time::timeout(TRAY_CALL_TIMEOUT, client.list_containers(true))
+            .await
+            .ok()?
+            .ok()?,
+    };
     let total = containers.len();
     let running = containers.iter().filter(|c| c.running).count();
     // Only the pieces of config the tray reads, in one lock: cloning the whole

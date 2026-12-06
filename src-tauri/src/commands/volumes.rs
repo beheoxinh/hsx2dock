@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tauri::State;
 
 use crate::docker::models::VolumeItem;
-use crate::fsutil::{dir_size, DirSize};
+use crate::fsutil::{dir_size_with_deadline, DirSize};
 use crate::state::AppState;
 
 /// Lists volumes and, for each one whose mountpoint is a readable local
@@ -31,27 +31,8 @@ pub(crate) async fn list_volumes_core(state: &AppState) -> Result<Vec<VolumeItem
         return Ok(volumes);
     }
 
-    // Single flight: the Dashboard and the Volumes page list together, and
-    // each used to walk every volume on disk on its own.
-    let _sizing = VOLUME_SIZING.lock().await;
     let mountpoints: Vec<String> = volumes.iter().map(|v| v.mountpoint.clone()).collect();
-    let deadline = std::time::Instant::now() + VOLUME_SIZE_TIMEOUT;
-    let sizes = match tokio::time::timeout(
-        VOLUME_SIZE_TIMEOUT + std::time::Duration::from_secs(1),
-        tokio::task::spawn_blocking(move || sized_mountpoints(&mountpoints, deadline)),
-    )
-    .await
-    {
-        Ok(Ok(map)) => map,
-        Ok(Err(e)) => return Err(format!("size calculation task failed: {e}")),
-        Err(_) => {
-            tracing::warn!(
-                "Volume size calculation timed out after {}s; returning cached sizes only",
-                VOLUME_SIZE_TIMEOUT.as_secs()
-            );
-            cached_mountpoints()
-        }
-    };
+    let sizes = get_volume_sizes(mountpoints).await?;
     for v in volumes.iter_mut() {
         match sizes.get(&v.mountpoint).copied().flatten() {
             Some(ds) => {
@@ -79,6 +60,8 @@ type SizeEntry = (std::time::Instant, Option<DirSize>);
 static VOLUME_SIZES: std::sync::Mutex<Option<HashMap<String, SizeEntry>>> =
     std::sync::Mutex::new(None);
 static VOLUME_SIZING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static VOLUME_REVALIDATING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn invalidate_volume_sizes() {
     if let Ok(mut guard) = VOLUME_SIZES.lock() {
@@ -95,6 +78,98 @@ fn cached_mountpoints() -> HashMap<String, Option<DirSize>> {
         .unwrap_or_default()
 }
 
+/// Inspects `VOLUME_SIZES` for `mountpoints`, returning `(snapshot, has_missing, has_stale)`.
+fn inspect_volume_cache(
+    mountpoints: &[String],
+) -> (HashMap<String, Option<DirSize>>, bool, bool) {
+    let guard = VOLUME_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut snapshot = HashMap::with_capacity(mountpoints.len());
+    let mut has_missing = false;
+    let mut has_stale = false;
+    for m in mountpoints {
+        match guard.as_ref().and_then(|c| c.get(m)) {
+            Some((ts, size)) => {
+                snapshot.insert(m.clone(), *size);
+                if ts.elapsed() >= VOLUME_SIZE_TTL {
+                    has_stale = true;
+                }
+            }
+            None => {
+                has_missing = true;
+            }
+        }
+    }
+    (snapshot, has_missing, has_stale)
+}
+
+/// Triggers a single-flight background refresh for stale volume sizes.
+fn spawn_volume_revalidation(mountpoints: Vec<String>) {
+    if VOLUME_REVALIDATING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    crate::runtime::spawn(async move {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                VOLUME_REVALIDATING.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _reset = Reset;
+        let _sizing = VOLUME_SIZING.lock().await;
+        let deadline = std::time::Instant::now() + VOLUME_SIZE_TIMEOUT;
+        let _ = tokio::time::timeout(
+            VOLUME_SIZE_TIMEOUT + std::time::Duration::from_secs(1),
+            tokio::task::spawn_blocking(move || sized_mountpoints(&mountpoints, deadline)),
+        )
+        .await;
+    });
+}
+
+/// Stale-while-revalidate lookup for volume sizes: returns immediately with
+/// cached values when every mountpoint is already known (revalidating stale ones
+/// in the background), and only blocks (bounded by `VOLUME_SIZE_TIMEOUT`) on a
+/// cold miss for uncached mountpoints.
+async fn get_volume_sizes(
+    mountpoints: Vec<String>,
+) -> Result<HashMap<String, Option<DirSize>>, String> {
+    let (snapshot, has_missing, has_stale) = inspect_volume_cache(&mountpoints);
+    if !has_missing {
+        if has_stale {
+            spawn_volume_revalidation(mountpoints);
+        }
+        return Ok(snapshot);
+    }
+
+    // Single flight: the Dashboard and the Volumes page list together, and
+    // each used to walk every volume on disk on its own.
+    let _sizing = VOLUME_SIZING.lock().await;
+    let (snapshot, has_missing, has_stale) = inspect_volume_cache(&mountpoints);
+    if !has_missing {
+        if has_stale {
+            spawn_volume_revalidation(mountpoints);
+        }
+        return Ok(snapshot);
+    }
+
+    let deadline = std::time::Instant::now() + VOLUME_SIZE_TIMEOUT;
+    match tokio::time::timeout(
+        VOLUME_SIZE_TIMEOUT + std::time::Duration::from_secs(1),
+        tokio::task::spawn_blocking(move || sized_mountpoints(&mountpoints, deadline)),
+    )
+    .await
+    {
+        Ok(Ok(map)) => Ok(map),
+        Ok(Err(e)) => Err(format!("size calculation task failed: {e}")),
+        Err(_) => {
+            tracing::warn!(
+                "Volume size calculation timed out after {}s; returning cached sizes only",
+                VOLUME_SIZE_TIMEOUT.as_secs()
+            );
+            Ok(cached_mountpoints())
+        }
+    }
+}
+
 /// Sizes for `mountpoints`: fresh cache entries as they are, stale or new
 /// ones walked in parallel until `deadline`. Entries for volumes that no longer
 /// exist are dropped. `None` = unreadable mountpoint.
@@ -102,36 +177,48 @@ fn sized_mountpoints(
     mountpoints: &[String],
     deadline: std::time::Instant,
 ) -> HashMap<String, Option<DirSize>> {
-    let mut cache = VOLUME_SIZES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .unwrap_or_default();
     let wanted: std::collections::HashSet<&String> = mountpoints.iter().collect();
+    let stale: Vec<String> = {
+        let mut guard = VOLUME_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = guard.get_or_insert_with(HashMap::new);
+        cache.retain(|k, _| wanted.contains(k));
+        mountpoints
+            .iter()
+            .filter(|m| {
+                cache
+                    .get(*m)
+                    .is_none_or(|(ts, _)| ts.elapsed() >= VOLUME_SIZE_TTL)
+            })
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+
+    let walked = walk_parallel_outcomes(&stale, Some(deadline));
+
+    let mut guard = VOLUME_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(HashMap::new);
     cache.retain(|k, _| wanted.contains(k));
-    let stale: Vec<String> = mountpoints
-        .iter()
-        .filter(|m| {
-            cache
-                .get(*m)
-                .is_none_or(|(ts, _)| ts.elapsed() >= VOLUME_SIZE_TTL)
-        })
-        .cloned()
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    for (m, size) in walk_parallel(&stale, Some(deadline)) {
-        cache.insert(m, (std::time::Instant::now(), size));
+    let now = std::time::Instant::now();
+    for (m, timed_out, size) in walked {
+        if timed_out {
+            // Keep any previously known size instead of replacing it with `None`
+            // on timeout, while advancing the timestamp so a giant volume
+            // does not stall subsequent calls immediately.
+            let prev = cache.get(&m).and_then(|(_, s)| *s);
+            cache.insert(m, (now, prev));
+        } else {
+            cache.insert(m, (now, size));
+        }
     }
-    let out = cache.iter().map(|(k, (_, s))| (k.clone(), *s)).collect();
-    *VOLUME_SIZES.lock().unwrap_or_else(|e| e.into_inner()) = Some(cache);
-    out
+    cache.iter().map(|(k, (_, s))| (k.clone(), *s)).collect()
 }
 
-fn walk_parallel(
+fn walk_parallel_outcomes(
     paths: &[String],
     deadline: Option<std::time::Instant>,
-) -> Vec<(String, Option<DirSize>)> {
+) -> Vec<(String, bool, Option<DirSize>)> {
     if paths.is_empty() {
         return Vec::new();
     }
@@ -148,7 +235,13 @@ fn walk_parallel(
                         }
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(p) = paths.get(i) else { break };
-                        done.push((p.clone(), dir_size(Path::new(p)).ok()));
+                        match dir_size_with_deadline(Path::new(p), deadline) {
+                            Ok(ds) => done.push((p.clone(), false, Some(ds))),
+                            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                                done.push((p.clone(), true, None));
+                            }
+                            Err(_) => done.push((p.clone(), false, None)),
+                        }
                     }
                     done
                 })
@@ -159,6 +252,17 @@ fn walk_parallel(
             .flat_map(|h| h.join().unwrap_or_default())
             .collect()
     })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn walk_parallel(
+    paths: &[String],
+    deadline: Option<std::time::Instant>,
+) -> Vec<(String, Option<DirSize>)> {
+    walk_parallel_outcomes(paths, deadline)
+        .into_iter()
+        .map(|(p, _, s)| (p, s))
+        .collect()
 }
 
 #[tauri::command]

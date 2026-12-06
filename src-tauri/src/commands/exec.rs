@@ -310,6 +310,12 @@ async fn open_session(
 
     // Output pump: relays every chunk as an event, then signals EOF so the UI
     // can stop waiting for output (the shell exited, or the attach dropped).
+    // Lock `exec_sessions` before spawning so the task cannot finish and attempt
+    // self-cleanup before its `session_id` is inserted.
+    let sessions_map = Arc::clone(&state.exec_sessions);
+    let mut sessions = state.exec_sessions.write().await;
+    sessions.retain(|_, s| !s.task.is_finished());
+
     let sid = session_id.clone();
     let emit_app = app.clone();
     let task = tokio::spawn(async move {
@@ -323,46 +329,50 @@ async fn open_session(
                 },
             )
         };
+        let mut emit_ok = true;
         if let Some(bytes) = initial_bytes {
             if emit(base64::engine::general_purpose::STANDARD.encode(&bytes)).is_err() {
-                return;
+                emit_ok = false;
             }
         }
-        while let Some(first) = output.next().await {
-            // A burst (`cat` of a big file, `yes`, a build log) arrived as
-            // thousands of tiny chunks, one IPC event each, which froze the
-            // webview. Coalesce whatever is already buffered into one event;
-            // interactive echo still goes out immediately.
-            let mut buf: Vec<u8> = Vec::new();
-            let mut pending = Some(first);
-            while let Some(chunk) = pending.take() {
-                match chunk {
-                    Ok(log) => buf.extend_from_slice(log.as_ref()),
-                    Err(e) => buf.extend_from_slice(format!("exec stream error: {e}\n").as_bytes()),
+        if emit_ok {
+            while let Some(first) = output.next().await {
+                // A burst (`cat` of a big file, `yes`, a build log) arrived as
+                // thousands of tiny chunks, one IPC event each, which froze the
+                // webview. Coalesce whatever is already buffered into one event;
+                // interactive echo still goes out immediately.
+                let mut buf: Vec<u8> = Vec::new();
+                let mut pending = Some(first);
+                while let Some(chunk) = pending.take() {
+                    match chunk {
+                        Ok(log) => buf.extend_from_slice(log.as_ref()),
+                        Err(e) => {
+                            buf.extend_from_slice(format!("exec stream error: {e}\n").as_bytes())
+                        }
+                    }
+                    if buf.len() >= EXEC_BATCH_BYTES {
+                        break;
+                    }
+                    pending = output.next().now_or_never().flatten();
                 }
-                if buf.len() >= EXEC_BATCH_BYTES {
+                if emit(base64::engine::general_purpose::STANDARD.encode(&buf)).is_err() {
                     break;
                 }
-                pending = output.next().now_or_never().flatten();
             }
-            if emit(base64::engine::general_purpose::STANDARD.encode(&buf)).is_err() {
-                break;
-            }
+            let _ = emit_app.emit(
+                "exec-output",
+                ExecOutputPayload {
+                    session_id: sid.clone(),
+                    data: None,
+                    eof: true,
+                },
+            );
         }
-        let _ = emit_app.emit(
-            "exec-output",
-            ExecOutputPayload {
-                session_id: sid.clone(),
-                data: None,
-                eof: true,
-            },
-        );
+        // Self-clean so finished sessions (and their stdin senders) do not leak
+        // in `exec_sessions` when the UI does not call `stop_exec_session`.
+        sessions_map.write().await.remove(&sid);
     });
 
-    // Sweep finished sessions so the map can't grow without bound if the UI
-    // never explicitly closed some of them.
-    let mut sessions = state.exec_sessions.write().await;
-    sessions.retain(|_, s| !s.task.is_finished());
     sessions.insert(
         session_id.clone(),
         ExecSession {
@@ -371,6 +381,7 @@ async fn open_session(
             task,
         },
     );
+    drop(sessions);
     Ok(session_id)
 }
 

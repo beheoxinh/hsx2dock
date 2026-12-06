@@ -557,7 +557,20 @@ pub fn spawn_orphan_route_sweeper(app: AppHandle) {
             }
             // Engine down or the list failed: nothing is known to be gone.
             let Ok(client) = state.get_client().await else { continue };
-            let Ok(containers) = client.list_containers(true).await else { continue };
+            let cached = {
+                let guard = state.cached_containers.read().await;
+                guard
+                    .as_ref()
+                    .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(15))
+                    .map(|(_, list)| list.clone())
+            };
+            let containers = match cached {
+                Some(list) => list,
+                None => {
+                    let Ok(list) = client.list_containers(true).await else { continue };
+                    list
+                }
+            };
             // An empty engine (fresh data dir, mid-reset) would orphan every
             // route at once; leave that to the manual "Clear now".
             if containers.is_empty() {

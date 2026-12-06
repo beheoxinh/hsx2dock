@@ -874,6 +874,11 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
    * is remembered in a saved group of the same synthetic id when the user
    * reorders it, which is why the saved groups are consulted for ordering.
    */
+  const composeGroupsCache = React.useRef<{
+    groups: ContainerGroup[];
+    byId: Map<string, ContainerGroup>;
+  }>({ groups: [], byId: new Map() });
+
   const composeGroups = useMemo(() => {
     const byProject = new Map<string, ContainerItem[]>();
     for (const c of visibleContainers) {
@@ -882,9 +887,11 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
       if (arr) arr.push(c);
       else byProject.set(c.compose_project, [c]);
     }
+    const prevCache = composeGroupsCache.current;
     const out: ContainerGroup[] = [];
     for (const [project, members] of byProject) {
-      const saved = groups.find((g) => g.id === composeId(project));
+      const id = composeId(project);
+      const saved = groups.find((g) => g.id === id);
       const order = new Map<string, number>();
       saved?.container_ids.forEach((token, i) => order.set(token, i));
       const sorted = [...members].sort(
@@ -892,10 +899,34 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
           (order.get(a.id) ?? Number.MAX_SAFE_INTEGER) -
           (order.get(b.id) ?? Number.MAX_SAFE_INTEGER)
       );
-      out.push(composeGroup(project, sorted.map((c) => c.id), !!saved?.auto_start));
+      const memberIds = sorted.map((c) => c.id);
+      const autoStart = !!saved?.auto_start;
+      const prev = prevCache.byId.get(id);
+      if (
+        prev &&
+        prev.name === project &&
+        prev.auto_start === autoStart &&
+        prev.container_ids.length === memberIds.length &&
+        prev.container_ids.every((mId, i) => mId === memberIds[i])
+      ) {
+        out.push(prev);
+      } else {
+        out.push(composeGroup(project, memberIds, autoStart));
+      }
     }
     // Projects sort by name so the list does not reshuffle between polls.
-    return out.sort((a, b) => a.name.localeCompare(b.name));
+    out.sort((a, b) => a.name.localeCompare(b.name));
+    if (
+      prevCache.groups.length === out.length &&
+      prevCache.groups.every((g, i) => g === out[i])
+    ) {
+      return prevCache.groups;
+    }
+    composeGroupsCache.current = {
+      groups: out,
+      byId: new Map(out.map((g) => [g.id, g])),
+    };
+    return out;
   }, [visibleContainers, groups]);
 
   // Everything not claimed by a user group or a compose project is "Isolated".
@@ -913,10 +944,16 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
    * Groups the user owns — compose order entries and the Isolated policy entry
    * are not rendered as cards.
    */
-  const userGroups = useMemo(
-    () => groups.filter((g) => !isComposeOrderEntry(g) && g.id !== ISOLATED_GROUP_ID),
-    [groups]
-  );
+  const userGroupsCache = React.useRef<ContainerGroup[]>([]);
+  const userGroups = useMemo(() => {
+    const next = groups.filter((g) => !isComposeOrderEntry(g) && g.id !== ISOLATED_GROUP_ID);
+    const prev = userGroupsCache.current;
+    if (prev.length === next.length && prev.every((g, i) => g === next[i])) {
+      return prev;
+    }
+    userGroupsCache.current = next;
+    return next;
+  }, [groups]);
 
   /** Precomputed member map ensuring stable array identities per group across re-renders */
   // A group whose members did not change keeps its previous array, so its
@@ -924,15 +961,19 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
   const membersCache = React.useRef(new Map<string, ContainerItem[]>());
   const membersByGroupId = useMemo(() => {
     const map = new Map<string, ContainerItem[]>();
+    let allSame = true;
     for (const g of [...composeGroups, ...userGroups]) {
       const next = membersOf(g);
       const prev = membersCache.current.get(g.id);
-      map.set(
-        g.id,
-        prev && prev.length === next.length && prev.every((c, i) => c === next[i])
-          ? prev
-          : next
-      );
+      if (prev && prev.length === next.length && prev.every((c, i) => c === next[i])) {
+        map.set(g.id, prev);
+      } else {
+        map.set(g.id, next);
+        allSame = false;
+      }
+    }
+    if (allSame && map.size === membersCache.current.size) {
+      return membersCache.current;
     }
     membersCache.current = map;
     return map;

@@ -22,7 +22,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
-use super::kind::{check_cluster_name, control_plane_node, local_client};
+use super::kind::{check_cluster_name, control_plane_node};
 use crate::docker::kind::CLUSTER_LABEL;
 use crate::state::AppState;
 
@@ -424,7 +424,7 @@ pub(crate) async fn create_cluster_snapshot_core(
     check_cluster_name(cluster)?;
     let _cluster_busy = super::kind::ClusterBusy::claim(cluster)?;
     let _busy = Busy::claim(cluster)?;
-    let client = local_client(state).await?;
+    let client = state.get_local_client().await?;
     let docker = client.docker();
     let nodes = cluster_nodes(docker, cluster).await?;
     if nodes.is_empty() {
@@ -509,17 +509,26 @@ pub(crate) async fn create_cluster_snapshot_core(
         };
         // Written then renamed: a cut-off meta.json would hide a complete
         // snapshot (its images and tars) from the list.
-        let tmp = dir.join("meta.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, dir.join("meta.json")).map_err(|e| e.to_string())
+        let dir_for_meta = dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let tmp = dir_for_meta.join("meta.json.tmp");
+            std::fs::write(&tmp, serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, dir_for_meta.join("meta.json")).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
     .await;
     if let Err(e) = &result {
         let _ = remove_snapshot_images(docker, &committed_images).await;
-        if dir.is_dir() {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
+        let dir_rm = dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if dir_rm.is_dir() {
+                let _ = std::fs::remove_dir_all(&dir_rm);
+            }
+        })
+        .await;
         if was_running {
             let _ = super::kind::set_cluster_power_unlocked(app, state, cluster, true).await;
         }
@@ -562,15 +571,24 @@ pub async fn delete_cluster_snapshot(state: State<'_, Arc<AppState>>, cluster: S
 
 pub(crate) async fn delete_cluster_snapshot_core(state: &AppState, cluster: &str, id: &str) -> Result<(), String> {
     let _busy = Busy::claim(cluster)?;
-    load_meta(cluster, id)?;
+    let cluster_s = cluster.to_string();
+    let id_s = id.to_string();
+    tokio::task::spawn_blocking(move || load_meta(&cluster_s, &id_s))
+        .await
+        .map_err(|e| e.to_string())??;
     delete_snapshot_files(state, cluster, id).await
 }
 
 async fn delete_snapshot_files(state: &AppState, cluster: &str, id: &str) -> Result<(), String> {
     let dir = snapshot_dir(cluster, id)?;
-    let client = local_client(state).await?;
+    let client = state.get_local_client().await?;
     let docker = client.docker();
-    let images: Vec<String> = match load_meta(cluster, id) {
+    let cluster_s = cluster.to_string();
+    let id_s = id.to_string();
+    let meta_res = tokio::task::spawn_blocking(move || load_meta(&cluster_s, &id_s))
+        .await
+        .map_err(|e| e.to_string())?;
+    let images: Vec<String> = match meta_res {
         Ok((_, m)) => m.nodes.into_iter().map(|n| n.image).collect(),
         Err(_) => {
             // Partial snapshot without meta: match images following the naming scheme.
@@ -588,9 +606,14 @@ async fn delete_snapshot_files(state: &AppState, cluster: &str, id: &str) -> Res
         }
     };
     remove_snapshot_images(docker, &images).await?;
-    if dir.is_dir() {
-        std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
-    }
+    tokio::task::spawn_blocking(move || {
+        if dir.is_dir() {
+            std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok(())
 }
 
@@ -654,9 +677,13 @@ pub(crate) async fn restore_cluster_snapshot_core(
         _snap_busies.push(Busy::claim(name)?);
     }
 
-    let (dir, meta) = load_meta(&req.cluster, &req.id)?;
+    let meta_cluster = req.cluster.clone();
+    let meta_id = req.id.clone();
+    let (dir, meta) = tokio::task::spawn_blocking(move || load_meta(&meta_cluster, &meta_id))
+        .await
+        .map_err(|e| e.to_string())??;
     let cloning = target != meta.cluster;
-    let client = local_client(state).await?;
+    let client = state.get_local_client().await?;
     let docker = client.docker();
     let existing = cluster_nodes(docker, &target).await?;
     if cloning {
@@ -673,15 +700,15 @@ pub(crate) async fn restore_cluster_snapshot_core(
     // stopping or modifying any existing containers.
     for n in &meta.nodes {
         let tar = dir.join(format!("{}.tar", node_suffix(&meta.cluster, &n.name)?));
-        if !tar.is_file() {
-            return Err(format!("snapshot is incomplete: {} is missing", tar.display()));
-        }
-        // An empty tar is a cut-off archive, not a cluster with an empty /var.
-        if std::fs::metadata(&tar).map(|m| m.len() == 0).unwrap_or(true) {
-            return Err(format!("snapshot is damaged: {} is empty", tar.display()));
-        }
         let tar_path = tar.clone();
         tokio::task::spawn_blocking(move || {
+            if !tar_path.is_file() {
+                return Err(format!("snapshot is incomplete: {} is missing", tar_path.display()));
+            }
+            // An empty tar is a cut-off archive, not a cluster with an empty /var.
+            if std::fs::metadata(&tar_path).map(|m| m.len() == 0).unwrap_or(true) {
+                return Err(format!("snapshot is damaged: {} is empty", tar_path.display()));
+            }
             let out = std::process::Command::new("tar")
                 .args(["-tf"])
                 .arg(&tar_path)
@@ -835,30 +862,56 @@ pub(crate) async fn restore_cluster_snapshot_core(
                     ipam,
                 });
             }
+            let mut dir_paths = Vec::new();
             let mut seen_dirs = std::collections::HashSet::new();
             for (i, n) in meta.nodes.iter().enumerate() {
                 let dir_path = node_state_for(i, n);
-                if !seen_dirs.insert(dir_path.clone()) || !dir_path.exists() {
-                    continue;
+                if seen_dirs.insert(dir_path.clone()) {
+                    dir_paths.push(dir_path);
                 }
-                let Some(leaf) = dir_path.file_name().and_then(|f| f.to_str()) else {
-                    continue;
-                };
-                let bak_dir = dir_path.with_file_name(format!("{leaf}.bak"));
-                if bak_dir.exists() {
-                    super::kind::remove_state_dir(&bak_dir)?;
-                }
-                std::fs::rename(&dir_path, &bak_dir)
-                    .map_err(|e| format!("stage {}: {e}", dir_path.display()))?;
-                staged_dirs.push((dir_path, bak_dir));
             }
+            let newly_staged = tokio::task::spawn_blocking(move || -> Result<Vec<(PathBuf, PathBuf)>, String> {
+                let mut staged = Vec::new();
+                for dir_path in dir_paths {
+                    if !dir_path.exists() {
+                        continue;
+                    }
+                    let Some(leaf) = dir_path.file_name().and_then(|f| f.to_str()) else {
+                        continue;
+                    };
+                    let bak_dir = dir_path.with_file_name(format!("{leaf}.bak"));
+                    if bak_dir.exists() {
+                        if let Err(e) = super::kind::remove_state_dir(&bak_dir) {
+                            for (orig, bak) in staged.iter().rev() {
+                                let _ = std::fs::rename(bak, orig);
+                            }
+                            return Err(e);
+                        }
+                    }
+                    if let Err(e) = std::fs::rename(&dir_path, &bak_dir) {
+                        for (orig, bak) in staged.iter().rev() {
+                            let _ = std::fs::rename(bak, orig);
+                        }
+                        return Err(format!("stage {}: {e}", dir_path.display()));
+                    }
+                    staged.push((dir_path, bak_dir));
+                }
+                Ok(staged)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            staged_dirs.extend(newly_staged);
             Ok(())
         }
         .await;
         if let Err(e) = stage_res {
-            for (orig, bak) in staged_dirs.iter().rev() {
-                let _ = std::fs::rename(bak, orig);
-            }
+            let dirs_rb = staged_dirs;
+            let _ = tokio::task::spawn_blocking(move || {
+                for (orig, bak) in dirs_rb.iter().rev() {
+                    let _ = std::fs::rename(bak, orig);
+                }
+            })
+            .await;
             for sc in staged_containers.iter().rev() {
                 if sc.had_kind_net {
                     let _ = docker
@@ -896,14 +949,24 @@ pub(crate) async fn restore_cluster_snapshot_core(
             let suffix = node_suffix(&meta.cluster, &n.name)?;
             let name = format!("{target}-{suffix}");
             let node_state = node_state_for(i, n);
-            std::fs::create_dir_all(&node_state).map_err(|e| format!("{}: {e}", node_state.display()))?;
+            let node_state_prep = node_state.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                std::fs::create_dir_all(&node_state_prep)
+                    .map_err(|e| format!("{}: {e}", node_state_prep.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &node_state_prep,
+                        std::fs::Permissions::from_mode(0o777),
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
             if !cloning {
                 created_state_dirs.push(node_state.clone());
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&node_state, std::fs::Permissions::from_mode(0o777));
             }
             let mut labels = n.config.labels.clone().unwrap_or_default();
             labels.insert(CLUSTER_LABEL.into(), target.clone());
@@ -1020,15 +1083,24 @@ pub(crate) async fn restore_cluster_snapshot_core(
                 .await;
         }
         if cloning {
-            super::kind::cleanup_cluster_state(&target, &[]);
+            let target_cleanup = target.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                super::kind::cleanup_cluster_state(&target_cleanup, &[]);
+            })
+            .await;
         } else {
-            for dir_path in &created_state_dirs {
-                let _ = super::kind::remove_state_dir(dir_path);
-            }
-            for (orig, bak) in staged_dirs.iter().rev() {
-                let _ = super::kind::remove_state_dir(orig);
-                let _ = std::fs::rename(bak, orig);
-            }
+            let created_rb = created_state_dirs;
+            let staged_rb = staged_dirs;
+            let _ = tokio::task::spawn_blocking(move || {
+                for dir_path in &created_rb {
+                    let _ = super::kind::remove_state_dir(dir_path);
+                }
+                for (orig, bak) in staged_rb.iter().rev() {
+                    let _ = super::kind::remove_state_dir(orig);
+                    let _ = std::fs::rename(bak, orig);
+                }
+            })
+            .await;
             for sc in staged_containers.iter().rev() {
                 if sc.had_kind_net {
                     let _ = docker
@@ -1067,8 +1139,14 @@ pub(crate) async fn restore_cluster_snapshot_core(
                 )
                 .await;
         }
-        for (_, bak) in &staged_dirs {
-            let _ = super::kind::remove_state_dir(bak);
+        let bak_dirs: Vec<PathBuf> = staged_dirs.into_iter().map(|(_, bak)| bak).collect();
+        if !bak_dirs.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for bak in &bak_dirs {
+                    let _ = super::kind::remove_state_dir(bak);
+                }
+            })
+            .await;
         }
     }
     // A clone inherits its source's MetalLB pool, and an older snapshot may
@@ -1076,7 +1154,7 @@ pub(crate) async fn restore_cluster_snapshot_core(
     // addresses on the shared kind network.
     let cp = control_plane_node(&target);
     if wait_api(&client, &cp).await.is_ok() {
-        let has_pool = super::kind::kubectl_json(
+        let has_pool = super::kind::kubectl_json_arc(
             state,
             &target,
             &["get", "ipaddresspools.metallb.io", "-n", "metallb-system", "-o", "json"],

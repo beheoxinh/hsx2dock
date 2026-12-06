@@ -56,11 +56,22 @@ use crate::state::AppState;
 pub struct McpServer {
     pub state: Arc<AppState>,
     pub app: Option<tauri::AppHandle>,
+    shared_state: bool,
 }
 
 impl McpServer {
     pub fn new(state: Arc<AppState>, app: Option<tauri::AppHandle>) -> Self {
-        Self { state, app }
+        let shared_state = app.is_some();
+        Self {
+            state,
+            app,
+            shared_state,
+        }
+    }
+
+    pub fn with_shared_state(mut self, shared: bool) -> Self {
+        self.shared_state = shared;
+        self
     }
 
     fn app_ref(&self) -> Option<&tauri::AppHandle> {
@@ -129,6 +140,21 @@ const AGENT_LOCKED_CONFIG_KEYS: &[&str] = &[
 
 /// Most text one tool result may carry back into the model's context.
 const MAX_TOOL_TEXT: usize = 128 * 1024;
+/// Maximum container log tail fetched by MCP (before `truncate_tail`).
+const MAX_MCP_LOG_BYTES: usize = 256 * 1024;
+/// Maximum YAML payload size accepted by MCP tools before parsing.
+const MAX_MCP_YAML_BYTES: usize = 2 * 1024 * 1024;
+
+fn check_yaml_size(yaml: &str, label: &str) -> Result<(), String> {
+    if yaml.len() > MAX_MCP_YAML_BYTES {
+        return Err(format!(
+            "{label} is too large ({} bytes; limit is {} bytes)",
+            yaml.len(),
+            MAX_MCP_YAML_BYTES
+        ));
+    }
+    Ok(())
+}
 
 /// Keeps the last `max` bytes of `text` (cut on a char boundary) behind a note
 /// saying how much was dropped. Logs and command output matter at the end.
@@ -406,6 +432,7 @@ fn agent_cluster_create_allowed(
         agent_path_allowed(Path::new(mount.host_path.trim()))?;
     }
     if let Some(yaml) = raw_config.map(str::trim).filter(|s| !s.is_empty()) {
+        check_yaml_size(yaml, "cluster config YAML")?;
         let docs = yaml_rust2::YamlLoader::load_from_str(yaml)
             .map_err(|e| format!("Config is not valid YAML: {e}"))?;
         for doc in docs {
@@ -554,7 +581,6 @@ impl ServerHandler for McpServer {
         if context.ct.is_cancelled() {
             return Err(McpError::internal_error("request cancelled", None));
         }
-        self.sync_from_disk_if_stdio().await;
         // In read-only mode only what may actually be called is listed.
         let read_only_mode = self.read_only_mode().await;
         Ok(ListToolsResult::with_all_items(
@@ -670,7 +696,6 @@ impl ServerHandler for McpServer {
                 None,
             ));
         };
-        self.sync_from_disk_if_stdio().await;
         // `confirm` is consumed here, not passed on: it is a gate, not an
         // argument of the tool itself.
         let mut raw = request.arguments;
@@ -1040,10 +1065,21 @@ impl McpServer {
                 args.opt_str("content"),
                 args.opt_str("env_file"),
             ) {
-                (Ok(path), Ok(content), Ok(env)) => done(
-                    crate::commands::compose::compose_validate_core(&path, content, env.as_deref())
+                (Ok(path), Ok(content), Ok(env)) => {
+                    if let Some(ref yaml) = content {
+                        if let Err(e) = check_yaml_size(yaml, "compose YAML") {
+                            return Ok(fail(e));
+                        }
+                    }
+                    done(
+                        crate::commands::compose::compose_validate_core(
+                            &path,
+                            content,
+                            env.as_deref(),
+                        )
                         .await,
-                ),
+                    )
+                }
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => fail(e.to_string()),
             },
             "compose_read_file" => match args.req_str("file_path") {
@@ -1060,6 +1096,14 @@ impl McpServer {
                 args.opt_str("original"),
             ) {
                 (Ok(path), Ok(content), Ok(original)) => {
+                    if let Err(e) = check_yaml_size(&content, "compose YAML") {
+                        return Ok(fail(e));
+                    }
+                    if let Some(ref o) = original {
+                        if let Err(e) = check_yaml_size(o, "original compose YAML") {
+                            return Ok(fail(e));
+                        }
+                    }
                     let original = match original {
                         Some(o) => Ok(o),
                         // No conflict check asked for: compare with what is there now.
@@ -1438,9 +1482,19 @@ impl McpServer {
                     None => crate::commands::kind_spec::ClusterSpec::default(),
                 };
                 match args.opt_str("config") {
-                    Ok(config) => ok(json!(
-                        crate::commands::kind_spec::preview_cluster_config_core(state, &spec, config).await
-                    )),
+                    Ok(config) => {
+                        if let Some(ref yaml) = config {
+                            if let Err(e) = check_yaml_size(yaml, "cluster config YAML") {
+                                return Ok(fail(e));
+                            }
+                        }
+                        ok(json!(
+                            crate::commands::kind_spec::preview_cluster_config_core(
+                                state, &spec, config
+                            )
+                            .await
+                        ))
+                    }
                     Err(e) => fail(e.to_string()),
                 }
             }
@@ -1887,15 +1941,21 @@ impl McpServer {
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => fail(e.to_string()),
             },
             "cluster_apply_yaml" => match (args.req_str("cluster"), args.req_str("yaml")) {
-                (Ok(cluster), Ok(yaml)) => {
-                    done(kind_access::apply_cluster_yaml_core(state, &cluster, &yaml).await)
-                }
+                (Ok(cluster), Ok(yaml)) => match check_yaml_size(&yaml, "manifest YAML") {
+                    Ok(()) => {
+                        done(kind_access::apply_cluster_yaml_core(state, &cluster, &yaml).await)
+                    }
+                    Err(e) => fail(e),
+                },
                 (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
             },
             "cluster_diff_yaml" => match (args.req_str("cluster"), args.req_str("yaml")) {
-                (Ok(cluster), Ok(yaml)) => {
-                    done(kind_access::diff_cluster_yaml_core(state, &cluster, &yaml).await)
-                }
+                (Ok(cluster), Ok(yaml)) => match check_yaml_size(&yaml, "manifest YAML") {
+                    Ok(()) => {
+                        done(kind_access::diff_cluster_yaml_core(state, &cluster, &yaml).await)
+                    }
+                    Err(e) => fail(e),
+                },
                 (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
             },
             "cluster_selector_logs" => {
@@ -2189,17 +2249,33 @@ impl McpServer {
         crate::commands::system::patch_app_config_core(&self.state, map).await
     }
 
-    /// In standalone stdio mode (`self.app.is_none()`), reloads the full
-    /// persisted `AppConfig` from disk so GUI changes (endpoints, registries,
-    /// groups, compose projects, MCP flags) are visible to subsequent reads
-    /// and not overwritten by subsequent writes.
+    /// In standalone stdio mode (`!self.shared_state && self.app.is_none()`),
+    /// reloads `AppConfig` from disk only when `config.toml`'s `(modified, len)`
+    /// changed so GUI updates are picked up without re-parsing on every call.
     async fn sync_from_disk_if_stdio(&self) {
-        if self.app.is_some() {
+        if self.shared_state || self.app.is_some() {
             return;
         }
-        let Some(path) = AppConfig::config_path().filter(|p| p.exists()) else {
+        type ConfigStat = (Option<std::time::SystemTime>, u64);
+        static STDIO_CONFIG_STAT: std::sync::Mutex<Option<(usize, PathBuf, ConfigStat)>> =
+            std::sync::Mutex::new(None);
+
+        let Some(path) = AppConfig::config_path() else {
             return;
         };
+        let Ok(meta) = tokio::fs::metadata(&path).await else {
+            return;
+        };
+        let stat: ConfigStat = (meta.modified().ok(), meta.len());
+        let state_id = Arc::as_ptr(&self.state) as usize;
+        if STDIO_CONFIG_STAT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(id, p, s)| *id == state_id && p == &path && *s == stat)
+        {
+            return;
+        }
         let Ok(disk) = AppConfig::load_from(&path).await else {
             return;
         };
@@ -2219,6 +2295,8 @@ impl McpServer {
             *cfg = disk;
             changed
         };
+        *STDIO_CONFIG_STAT.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((state_id, path, stat));
         if endpoint_changed {
             self.state.invalidate_client();
         }
@@ -2313,30 +2391,19 @@ impl McpServer {
         .await
     }
 
-    /// The user's MCP settings as saved on disk, copied into this process's
-    /// config. The stdio server is its own process and loaded the config once;
-    /// a switch the user flips in the app must reach it on the next call. An
-    /// unreadable file leaves memory as it is.
+    /// Syncs MCP settings from disk in standalone stdio mode; HTTP mode shares
+    /// `AppState` with the GUI and already has live settings.
     async fn sync_mcp_settings_from_disk(&self) {
-        if self.app.is_none() {
+        if !self.shared_state && self.app.is_none() {
             self.sync_from_disk_if_stdio().await;
-            return;
         }
-        let Some(path) = AppConfig::config_path().filter(|p| p.exists()) else {
-            return;
-        };
-        let Ok(disk) = AppConfig::load_from(&path).await else {
-            return;
-        };
-        let mut cfg = self.state.config.write().await;
-        cfg.mcp_enabled = disk.mcp_enabled;
-        cfg.mcp_port = disk.mcp_port;
-        cfg.mcp_read_only = disk.mcp_read_only;
     }
 
-    /// Read-only mode as currently saved (see [`Self::sync_mcp_settings_from_disk`]).
+    /// Read-only mode as currently configured.
     async fn read_only_mode(&self) -> bool {
-        self.sync_mcp_settings_from_disk().await;
+        if !self.shared_state && self.app.is_none() {
+            self.sync_from_disk_if_stdio().await;
+        }
         self.state.config.read().await.mcp_read_only
     }
 
@@ -2396,7 +2463,7 @@ impl McpServer {
     async fn container_logs(&self, id: &str, tail: usize) -> Result<String, String> {
         let client = self.state.get_client().await?;
         client
-            .container_logs(id, &tail.to_string(), false)
+            .container_logs_capped(id, &tail.to_string(), false, None, MAX_MCP_LOG_BYTES)
             .await
             .map(|logs| truncate_tail(logs, MAX_TOOL_TEXT))
             .map_err(|e| e.to_string())
@@ -2810,6 +2877,19 @@ mod tests {
             .find(|r| r.uri == "hsx2dock://guide")
             .expect("the guide is the first thing an agent reads");
         assert_eq!(guide.mime_type, "text/markdown");
+    }
+
+    #[test]
+    fn yaml_size_cap_rejects_oversized_payloads() {
+        let ok_yaml = "a".repeat(MAX_MCP_YAML_BYTES);
+        assert!(check_yaml_size(&ok_yaml, "test YAML").is_ok());
+        let too_big = "a".repeat(MAX_MCP_YAML_BYTES + 1);
+        assert!(check_yaml_size(&too_big, "test YAML").is_err());
+        assert!(agent_cluster_create_allowed(
+            &crate::commands::kind_spec::ClusterSpec::default(),
+            Some(&too_big),
+        )
+        .is_err());
     }
 }
 

@@ -5,8 +5,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
@@ -102,13 +103,20 @@ pub(crate) async fn resolve_docker_host_fallback() -> Result<String, String> {
 // ---------------------------------------------------------------------------
 
 const MAX_MODEL_CACHE: usize = 64;
+const MODEL_ERR_TTL: Duration = Duration::from_secs(15);
 
-type ModelKey = (PathBuf, Option<SystemTime>, Option<SystemTime>, Option<(PathBuf, Option<SystemTime>)>);
+type ModelCacheKey = (PathBuf, Option<String>);
+type ModelVersion = (Option<SystemTime>, Option<SystemTime>, Option<(PathBuf, Option<SystemTime>)>);
 
 /// `compose config` costs a CLI round trip, so each file's model is kept
 /// until the file or its `.env` changes (bounded and invalidated on save).
-type ModelCache = HashMap<PathBuf, (Instant, ModelKey, Result<ComposeModel, String>)>;
+/// Errors are cached briefly (`MODEL_ERR_TTL`) to avoid stampeding failing
+/// `docker compose config` calls, and concurrent lookups for the same key
+/// are single-flight deduplicated.
+type ModelCache = HashMap<ModelCacheKey, (Instant, ModelVersion, Result<ComposeModel, String>)>;
 static MODEL_CACHE: LazyLock<Mutex<ModelCache>> = LazyLock::new(Default::default);
+static MODEL_LOCKS: LazyLock<Mutex<HashMap<ModelCacheKey, std::sync::Weak<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
 
 pub(crate) fn canon_path(p: &Path) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
@@ -116,6 +124,30 @@ pub(crate) fn canon_path(p: &Path) -> PathBuf {
 
 fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+fn model_version(canon: &Path) -> ModelVersion {
+    let env = compose::env_path(canon, None).ok();
+    let over = compose::override_file_for(canon).map(|o| {
+        let t = mtime(&o);
+        (o, t)
+    });
+    (mtime(canon), env.as_deref().and_then(mtime), over)
+}
+
+fn model_cache_fresh(at: Instant, v: &Result<ComposeModel, String>) -> bool {
+    v.is_ok() || at.elapsed() < MODEL_ERR_TTL
+}
+
+fn model_lock(key: &ModelCacheKey) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = MODEL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, w| w.strong_count() > 0);
+    if let Some(existing) = map.get(key).and_then(|w| w.upgrade()) {
+        return existing;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(key.clone(), Arc::downgrade(&lock));
+    lock
 }
 
 /// Drops cached models for `file` (and its base compose file when `file` is
@@ -127,11 +159,11 @@ pub(crate) fn invalidate_model_cache(file: &Path) {
         .and_then(compose::compose_file_in)
         .map(|b| canon_path(&b));
     if let Ok(mut c) = MODEL_CACHE.lock() {
-        c.remove(file);
-        c.remove(&canon);
-        if let Some(b) = base {
-            c.remove(&b);
-        }
+        c.retain(|(p, _), _| {
+            p.as_path() != file
+                && p.as_path() != canon.as_path()
+                && base.as_deref() != Some(p.as_path())
+        });
     }
 }
 
@@ -140,14 +172,18 @@ pub(crate) async fn cached_model(
     docker_host: Option<&str>,
 ) -> Result<ComposeModel, String> {
     let canon = canon_path(file);
-    let env = compose::env_path(&canon, None).ok();
-    let over = compose::override_file_for(&canon).map(|o| {
-        let t = mtime(&o);
-        (o, t)
-    });
-    let key: ModelKey = (canon.clone(), mtime(&canon), env.as_deref().and_then(mtime), over);
-    if let Some((_, k, v)) = MODEL_CACHE.lock().ok().and_then(|c| c.get(&canon).cloned()) {
-        if k == key {
+    let cache_key: ModelCacheKey = (canon.clone(), docker_host.map(str::to_string));
+    let version = model_version(&canon);
+    if let Some((at, ver, v)) = MODEL_CACHE.lock().ok().and_then(|c| c.get(&cache_key).cloned()) {
+        if ver == version && model_cache_fresh(at, &v) {
+            return v;
+        }
+    }
+    let lock = model_lock(&cache_key);
+    let _guard = lock.lock().await;
+    let version = model_version(&canon);
+    if let Some((at, ver, v)) = MODEL_CACHE.lock().ok().and_then(|c| c.get(&cache_key).cloned()) {
+        if ver == version && model_cache_fresh(at, &v) {
             return v;
         }
     }
@@ -155,7 +191,8 @@ pub(crate) async fn cached_model(
         .await
         .map_err(err);
     if let Ok(mut c) = MODEL_CACHE.lock() {
-        if c.len() >= MAX_MODEL_CACHE && !c.contains_key(&canon) {
+        c.retain(|_, (at, _, res)| model_cache_fresh(*at, res));
+        if c.len() >= MAX_MODEL_CACHE && !c.contains_key(&cache_key) {
             if let Some(oldest) = c
                 .iter()
                 .min_by_key(|(_, (at, _, _))| *at)
@@ -164,7 +201,7 @@ pub(crate) async fn cached_model(
                 c.remove(&oldest);
             }
         }
-        c.insert(canon, (Instant::now(), key, v.clone()));
+        c.insert(cache_key, (Instant::now(), version, v.clone()));
     }
     v
 }
@@ -254,7 +291,9 @@ pub(crate) async fn list_compose_projects_core(
     files.extend(pinned.iter().map(|p| (p.clone(), "pinned")));
 
     let mut seen_files: Vec<PathBuf> = Vec::new();
-    for (raw, source) in files {
+    let mut ready_entries: Vec<(usize, ComposeProjectInfo)> = Vec::new();
+    let mut describe_entries: Vec<(usize, PathBuf, ComposeProjectInfo)> = Vec::new();
+    for (idx, (raw, source)) in files.into_iter().enumerate() {
         let mut info = ComposeProjectInfo { source: source.into(), ..Default::default() };
         match compose::resolve_compose_file(&raw) {
             Ok(resolved) => {
@@ -263,8 +302,8 @@ pub(crate) async fn list_compose_projects_core(
                     continue;
                 }
                 seen_files.push(file.clone());
-                describe_file(&file, docker_host.as_deref(), &mut info).await;
                 info.pinned = is_pinned(&pinned, &raw, &file);
+                describe_entries.push((idx, file, info));
             }
             Err(e) => {
                 // A pinned file that vanished stays listed so it can be
@@ -276,8 +315,22 @@ pub(crate) async fn list_compose_projects_core(
                 info.name = dir_name(Path::new(&raw));
                 info.config_error = err(e);
                 info.pinned = pinned.contains(&raw);
+                ready_entries.push((idx, info));
             }
         }
+    }
+    let host_ref = docker_host.as_deref();
+    let mut described: Vec<(usize, ComposeProjectInfo)> = stream::iter(describe_entries)
+        .map(|(idx, file, mut info)| async move {
+            describe_file(&file, host_ref, &mut info).await;
+            (idx, info)
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+    ready_entries.append(&mut described);
+    ready_entries.sort_by_key(|(idx, _)| *idx);
+    for (_, mut info) in ready_entries {
         if projects.iter().any(|p| p.name == info.name) {
             continue;
         }
@@ -288,10 +341,33 @@ pub(crate) async fn list_compose_projects_core(
     }
 
     // Projects started from anywhere else (a terminal, an older session).
-    for (_, mut info) in by_label {
-        info.source = "labels".into();
-        if let Some(client) = &client {
-            let raw_file = compose_config_file(client, &info.services).await;
+    let label_entries: Vec<(usize, ComposeProjectInfo)> = by_label
+        .into_values()
+        .enumerate()
+        .map(|(idx, mut info)| {
+            info.source = "labels".into();
+            (idx, info)
+        })
+        .collect();
+    let label_with_files: Vec<(usize, ComposeProjectInfo, Option<String>)> = if let Some(client) = &client {
+        let mut fetched: Vec<(usize, ComposeProjectInfo, Option<String>)> = stream::iter(label_entries)
+            .map(|(idx, info)| async move {
+                let raw_file = compose_config_file(client, &info.services).await;
+                (idx, info, Some(raw_file))
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
+        fetched.sort_by_key(|(idx, _, _)| *idx);
+        fetched
+    } else {
+        label_entries.into_iter().map(|(idx, info)| (idx, info, None)).collect()
+    };
+
+    let mut label_ready: Vec<(usize, ComposeProjectInfo)> = Vec::new();
+    let mut label_describe: Vec<(usize, PathBuf, ComposeProjectInfo)> = Vec::new();
+    for (idx, mut info, raw_file) in label_with_files {
+        if let Some(raw_file) = raw_file {
             if let Ok(resolved) = compose::resolve_compose_file(&raw_file) {
                 let canon = canon_path(&resolved);
                 if seen_files.contains(&canon) {
@@ -308,13 +384,26 @@ pub(crate) async fn list_compose_projects_core(
                 seen_files.push(canon.clone());
                 info.pinned = is_pinned(&pinned, &raw_file, &canon);
                 // `info.name` is already the label's project name and wins.
-                describe_file(&canon, docker_host.as_deref(), &mut info).await;
+                label_describe.push((idx, canon, info));
             } else {
                 info.path = raw_file;
+                label_ready.push((idx, info));
             }
+        } else {
+            label_ready.push((idx, info));
         }
-        projects.push(info);
     }
+    let mut label_described: Vec<(usize, ComposeProjectInfo)> = stream::iter(label_describe)
+        .map(|(idx, canon, mut info)| async move {
+            describe_file(&canon, host_ref, &mut info).await;
+            (idx, info)
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+    label_ready.append(&mut label_described);
+    label_ready.sort_by_key(|(idx, _)| *idx);
+    projects.extend(label_ready.into_iter().map(|(_, info)| info));
     Ok(projects)
 }
 
@@ -912,5 +1001,29 @@ mod tests {
         assert!(req.options.force_recreate);
         assert!(!req.options.remove_orphans);
         assert_eq!(req.options.services, ["web"]);
+    }
+
+    #[test]
+    fn model_cache_expires_errors_and_invalidates_all_hosts() {
+        let now = Instant::now();
+        let ok_model = Ok(ComposeModel::default());
+        let err_model: Result<ComposeModel, String> = Err("boom".into());
+        assert!(model_cache_fresh(now, &ok_model));
+        assert!(model_cache_fresh(now - MODEL_ERR_TTL - Duration::from_secs(1), &ok_model));
+        assert!(model_cache_fresh(now, &err_model));
+        assert!(!model_cache_fresh(now - MODEL_ERR_TTL - Duration::from_secs(1), &err_model));
+
+        let p = PathBuf::from("/tmp/hsx2dock-nonexistent-compose-test/compose.yaml");
+        let canon = canon_path(&p);
+        let ver: ModelVersion = (None, None, None);
+        {
+            let mut c = MODEL_CACHE.lock().unwrap();
+            c.insert((canon.clone(), Some("unix:///a.sock".into())), (now, ver.clone(), ok_model.clone()));
+            c.insert((canon.clone(), Some("tcp://127.0.0.1:2375".into())), (now, ver, err_model));
+        }
+        invalidate_model_cache(&p);
+        let c = MODEL_CACHE.lock().unwrap();
+        assert!(!c.contains_key(&(canon.clone(), Some("unix:///a.sock".into()))));
+        assert!(!c.contains_key(&(canon, Some("tcp://127.0.0.1:2375".into()))));
     }
 }

@@ -12,6 +12,50 @@ const MIN_OVERLAP_CHARS = 64;
 const PROBE_CHARS = 256;
 const MAX_PROBE_ATTEMPTS = 16;
 
+function regionEquals(
+  a: string,
+  aStart: number,
+  b: string,
+  bStart: number,
+  len: number
+): boolean {
+  if (len <= 0) return true;
+  if (
+    a.charCodeAt(aStart) !== b.charCodeAt(bStart) ||
+    a.charCodeAt(aStart + len - 1) !== b.charCodeAt(bStart + len - 1) ||
+    a.charCodeAt(aStart + (len >> 1)) !== b.charCodeAt(bStart + (len >> 1))
+  ) {
+    return false;
+  }
+  for (let i = 1; i < len - 1; i++) {
+    if (a.charCodeAt(aStart + i) !== b.charCodeAt(bStart + i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function findTailWithAnchor(prev: string, next: string, anchorLen: number): string | null {
+  const anchor = prev.slice(prev.length - anchorLen);
+  let pos = next.lastIndexOf(anchor);
+  let attempts = 0;
+
+  while (pos >= 0 && attempts < MAX_PROBE_ATTEMPTS) {
+    attempts += 1;
+    const overlapLen = pos + anchorLen;
+    if (overlapLen >= MIN_OVERLAP_CHARS && overlapLen <= prev.length) {
+      const prevStart = prev.length - overlapLen;
+      if (regionEquals(prev, prevStart, next, 0, pos)) {
+        return next.slice(overlapLen);
+      }
+    }
+    if (pos === 0) break;
+    pos = next.lastIndexOf(anchor, pos - 1);
+  }
+
+  return null;
+}
+
 /**
  * Computes the un-written tail of `next` relative to `prev`.
  * Handles normal monotonic appends as well as sliding-window buffers where old
@@ -27,18 +71,12 @@ function findIncrementalTail(prev: string, next: string): string | null {
     return null;
   }
 
-  const probe = next.slice(0, Math.min(PROBE_CHARS, next.length));
-  let idx = prev.indexOf(probe);
-  let attempts = 0;
+  const maxAnchor = Math.min(PROBE_CHARS, prev.length, next.length);
+  const tail = findTailWithAnchor(prev, next, maxAnchor);
+  if (tail !== null) return tail;
 
-  while (idx > 0 && attempts < MAX_PROBE_ATTEMPTS) {
-    attempts += 1;
-    const overlapLen = prev.length - idx;
-    if (overlapLen < MIN_OVERLAP_CHARS) break;
-    if (overlapLen <= next.length && next.startsWith(prev.slice(idx))) {
-      return next.slice(overlapLen);
-    }
-    idx = prev.indexOf(probe, idx + 1);
+  if (maxAnchor > MIN_OVERLAP_CHARS) {
+    return findTailWithAnchor(prev, next, MIN_OVERLAP_CHARS);
   }
 
   return null;

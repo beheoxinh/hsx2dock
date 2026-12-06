@@ -290,7 +290,7 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
 
   // One chip per published port: the host→container mapping is readable at a
   // glance, and clicking a published port opens it in the browser.
-  const chips = portChipsDetailed(c);
+  const chips = useMemo(() => portChipsDetailed(c), [c]);
 
   return (
     <Card

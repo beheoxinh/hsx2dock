@@ -26,7 +26,7 @@ const PAD = 4;
  * Fills whatever box its parent gives it — both axes are measured, so the
  * chart shrinks with the window instead of forcing the page to scroll.
  */
-export const AreaChart: React.FC<AreaChartProps> = ({
+export const AreaChart: React.FC<AreaChartProps> = React.memo(({
   series,
   formatValue,
   yMax,
@@ -87,6 +87,36 @@ export const AreaChart: React.FC<AreaChartProps> = ({
     const ratio = max <= 0 ? 0 : Math.min(1, Math.max(0, safeV / max));
     return Math.max(0, PAD + innerH - ratio * innerH);
   };
+
+  const seriesPaths = useMemo(() => {
+    if (!hasData) return [];
+    const bottomY = PAD + innerH;
+    const denom = Math.max(1, pointCount - 1);
+    return safeSeries.map((s) => {
+      if (s.data.length === 0) {
+        return { name: s.name, color: s.color, line: "", area: "" };
+      }
+      let line = "";
+      let firstX = PAD;
+      let lastX = PAD;
+      for (let i = 0; i < s.data.length; i++) {
+        const x = PAD + (pointCount <= 1 ? innerW : (i / denom) * innerW);
+        const raw = s.data[i];
+        const safeV = Number.isFinite(raw) ? Math.max(0, raw) : 0;
+        const ratio = max <= 0 ? 0 : Math.min(1, Math.max(0, safeV / max));
+        const y = Math.max(0, PAD + innerH - ratio * innerH);
+        if (i === 0) {
+          firstX = x;
+          line = `M${x},${y}`;
+        } else {
+          line += ` L${x},${y}`;
+        }
+        lastX = x;
+      }
+      const area = `${line} L${lastX},${bottomY} L${firstX},${bottomY} Z`;
+      return { name: s.name, color: s.color, line, area };
+    });
+  }, [hasData, safeSeries, pointCount, innerW, innerH, max]);
 
   const onMove = (e: React.MouseEvent<SVGSVGElement>) => {
     if (!hasData) return;
@@ -152,26 +182,21 @@ export const AreaChart: React.FC<AreaChartProps> = ({
           })}
 
           {hasData &&
-            safeSeries.map((s, si) => {
-              const pts = s.data.map((v, i) => `${xFor(i)},${yFor(v)}`);
-              const line = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p}`).join(" ");
-              const area = `${line} L${xFor(s.data.length - 1)},${PAD + innerH} L${xFor(
-                0
-              )},${PAD + innerH} Z`;
-              return (
-                <g key={s.name}>
-                  <path d={area} fill={`url(#${defsId}-${si})`} />
+            seriesPaths.map((p, si) =>
+              p.line ? (
+                <g key={p.name}>
+                  <path d={p.area} fill={`url(#${defsId}-${si})`} />
                   <path
-                    d={line}
+                    d={p.line}
                     fill="none"
-                    stroke={s.color}
+                    stroke={p.color}
                     strokeWidth={1.75}
                     strokeLinejoin="round"
                     strokeLinecap="round"
                   />
                 </g>
-              );
-            })}
+              ) : null
+            )}
 
           {hoverIdx !== null && hasData && (
             <>
@@ -237,4 +262,4 @@ export const AreaChart: React.FC<AreaChartProps> = ({
       </div>
     </div>
   );
-};
+});

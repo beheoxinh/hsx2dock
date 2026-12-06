@@ -79,8 +79,31 @@ const STATUS_FILTERS: { key: ComposeStatusFilter; labelKey: TranslationKey }[] =
   { key: "error", labelKey: "compose.page.filter.error" },
 ];
 
-/** Shared empty list so cards without updates keep the same prop identity. */
+/** Shared empty lists so cards without updates/alerts keep the same prop identity. */
 const NO_UPDATES: ComposeImageUpdate[] = [];
+const NO_ALERTS: ComposeAlert[] = [];
+
+/** Subscribes to containerStore only while the drawer is open, sparing ComposePage from unrelated container-store re-renders. */
+const SelectedComposeDrawer: React.FC<Omit<React.ComponentProps<typeof ComposeDrawer>, "routes">> = (
+  props
+) => {
+  const { gatewayRoutes } = useContainerStore();
+  return <ComposeDrawer {...props} routes={gatewayRoutes} />;
+};
+
+function usageEqual(a: Record<string, ProjectUsage>, b: Record<string, ProjectUsage>): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    const ua = a[k];
+    const ub = b[k];
+    if (!ub || ua.cpu !== ub.cpu || ua.mem !== ub.mem || ua.sampled !== ub.sampled) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** Stable identity of a project row; keyed by canonical path when available. */
 const projectKey = (p: ComposeProjectInfo) => (p.path ? p.path.replace(/\/+$/, "") : `name:${p.name}`);
@@ -94,7 +117,6 @@ function folderName(filePath: string): string {
 export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running" }) => {
   const toast = useToast();
   const { t } = useTranslation();
-  const { gatewayRoutes } = useContainerStore();
   const [projects, setProjects] = useState<ComposeProjectInfo[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -121,14 +143,23 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
   const [updates, setUpdates] = useState<Record<string, ComposeImageUpdate[]>>({});
   const engineUp = daemonState === "Running";
   const loadSeq = useRef(0);
+  const loadInFlight = useRef(false);
   const projectsRef = useRef<ComposeProjectInfo[]>([]);
+  const selectedRef = useRef<string | null>(null);
+  selectedRef.current = selected;
+  const latestStatsRef = useRef<Record<string, ContainerStats>>({});
   const refreshTimer = useRef<number | null>(null);
   const refreshDeadline = useRef<number | null>(null);
+  const skippedEventRefresh = useRef(false);
   // Paths already image-checked during this page visit (one check per project per visit).
   const checkedUpdates = useRef(new Set<string>());
   const updateTimers = useRef<number[]>([]);
   // False after unmount; timers check it so StrictMode's double effects cannot cancel their work.
   const alive = useRef(false);
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
+  const tRef = useRef(t);
+  tRef.current = t;
 
   useEffect(() => {
     alive.current = true;
@@ -139,6 +170,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
 
   const load = useCallback(async (manual = false) => {
     const seq = ++loadSeq.current;
+    loadInFlight.current = true;
     if (manual) setRefreshing(true);
     try {
       const list = await api.listComposeProjects();
@@ -152,12 +184,18 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
       // list too, so a removed project's entries do not pile up. A project that
       // comes back is checked again (the backend caches the registry answer).
       const livePaths = new Set(list.map((p) => p.path).filter(Boolean));
-      setUpdates((prev) => retainKeys(prev, livePaths));
+      setUpdates((prev) => {
+        const hasStale = Object.keys(prev).some((k) => !livePaths.has(k));
+        return hasStale ? retainKeys(prev, livePaths) : prev;
+      });
       for (const path of checkedUpdates.current) if (!livePaths.has(path)) checkedUpdates.current.delete(path);
     } catch (e) {
       if (seq === loadSeq.current) setLoadError(String(e));
     } finally {
-      if (seq === loadSeq.current) setLoaded(true);
+      if (seq === loadSeq.current) {
+        loadInFlight.current = false;
+        setLoaded(true);
+      }
       if (manual) setRefreshing(false);
     }
   }, []);
@@ -167,14 +205,28 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
   useEffect(() => {
     if (!engineUp) return;
     void load();
-    const t = window.setInterval(() => {
-      if (!document.hidden) void load();
+    const timer = window.setInterval(() => {
+      if (!document.hidden && !loadInFlight.current) void load();
     }, POLL_MS);
-    return () => window.clearInterval(t);
+    const onVisible = () => {
+      if (!document.hidden && skippedEventRefresh.current) {
+        skippedEventRefresh.current = false;
+        void load();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [engineUp, load]);
 
   // Container events drive the refresh; debounce with maxWait folds bursts without starving.
   const scheduleRefresh = useCallback(() => {
+    if (document.hidden) {
+      skippedEventRefresh.current = true;
+      return;
+    }
     const now = Date.now();
     if (refreshDeadline.current === null) {
       refreshDeadline.current = now + EVENT_MAX_WAIT_MS;
@@ -192,6 +244,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
     const offStats = disposeListener(
       events.onContainerStatsTick((tick) => {
         const all = tick ?? {};
+        latestStatsRef.current = all;
         const nextUsage: Record<string, ProjectUsage> = {};
         // History is fed from the same ticks the cards aggregate; idle projects get no sample.
         for (const p of projectsRef.current) {
@@ -200,21 +253,29 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
           nextUsage[key] = u;
           if (u.sampled > 0) recordSample(key, u.cpu, u.mem);
         }
-        setUsage(nextUsage);
-        setStats(all);
+        setUsage((prev) => (usageEqual(prev, nextUsage) ? prev : nextUsage));
+        if (selectedRef.current !== null) {
+          setStats(all);
+        }
       })
     );
     const offEvent = disposeListener(events.onComposeEvent(() => scheduleRefresh()));
     const offAlert = disposeListener(
       events.onComposeAlert((a) => {
         setAlerts((prev) => mergeAlerts([a], prev));
-        toast.error(`${a.project}/${a.service}: ${alertKindLabel(a.kind)}`, a.message);
+        toastRef.current.error(`${a.project}/${a.service}: ${alertKindLabel(a.kind)}`, a.message);
       })
     );
     const offWatch = subscribeComposeWatchEnded((e) => {
       const failed = e.code !== null && e.code !== 0;
-      if (failed) toast.error(t("compose.page.watch.stoppedError"), t("compose.page.watch.exitCode", { code: String(e.code) }));
-      else toast.info(t("compose.page.watch.stopped"));
+      if (failed) {
+        toastRef.current.error(
+          tRef.current("compose.page.watch.stoppedError"),
+          tRef.current("compose.page.watch.exitCode", { code: String(e.code) })
+        );
+      } else {
+        toastRef.current.info(tRef.current("compose.page.watch.stopped"));
+      }
       void load();
     });
     const offEndpoint = disposeListener(
@@ -236,17 +297,25 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
       refreshTimer.current = null;
       refreshDeadline.current = null;
     };
-  }, [load, scheduleRefresh, t, toast]);
+  }, [load, scheduleRefresh]);
 
-  // Alerts raised before the page opened: seeded once, merged with live ones.
+  // Seed drawer stats immediately when a project drawer opens.
   useEffect(() => {
+    if (selected !== null) {
+      setStats(latestStatsRef.current);
+    }
+  }, [selected]);
+
+  // Alerts raised before the page opened: seeded once when the engine is running, merged with live ones.
+  useEffect(() => {
+    if (!engineUp) return;
     api
       .composeRecentAlerts()
       .then((list) => setAlerts((prev) => mergeAlerts(list, prev)))
       .catch(() => {
         /* no engine yet: the list fills in from live events */
       });
-  }, []);
+  }, [engineUp]);
 
   /** Registry check of one project's images; a failed check just shows no badge. */
   const refreshUpdates = useCallback(async (path: string, force: boolean) => {
@@ -419,7 +488,30 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
     [projects, query, statusFilter, sortKey]
   );
 
-  const selectedProject = selected ? projects.find((p) => projectKey(p) === selected) ?? null : null;
+  const selectedProject = useMemo(
+    () => (selected ? projects.find((p) => projectKey(p) === selected) ?? null : null),
+    [selected, projects]
+  );
+
+  const selectedServiceIds = useMemo(
+    () => (selectedProject ? selectedProject.services.map((c) => c.id) : []),
+    [selectedProject]
+  );
+
+  const knownPaths = useMemo(() => projects.map((p) => p.path).filter(Boolean), [projects]);
+
+  const alertsByProject = useMemo(() => {
+    const map = new Map<string, ComposeAlert[]>();
+    for (const a of alerts) {
+      let list = map.get(a.project);
+      if (!list) {
+        list = [];
+        map.set(a.project, list);
+      }
+      list.push(a);
+    }
+    return map;
+  }, [alerts]);
 
   // Registry badges reduced to the actionable ones; recomputed only when checks change.
   const runnableUpdates = useMemo(() => {
@@ -431,11 +523,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
   // The drawer gets a new stats record only when its own containers' values changed.
   const drawerStatsRef = useRef<Record<string, ContainerStats>>({});
   if (selectedProject) {
-    drawerStatsRef.current = pickStats(
-      drawerStatsRef.current,
-      stats,
-      selectedProject.services.map((c) => c.id)
-    );
+    drawerStatsRef.current = pickStats(drawerStatsRef.current, stats, selectedServiceIds);
   }
   const drawerStats = drawerStatsRef.current;
 
@@ -577,7 +665,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
         <div className="space-y-2">
           {visible.map((p) => {
             const key = projectKey(p);
-            const projectAlerts = alertsFor(alerts, p.name);
+            const projectAlerts = alertsByProject.get(p.name) ?? NO_ALERTS;
             const u = usage[key];
             return (
               <ComposeProjectCard
@@ -622,11 +710,10 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
       )}
 
       {selectedProject && (
-        <ComposeDrawer
+        <SelectedComposeDrawer
           key={projectKey(selectedProject)}
           project={selectedProject}
           stats={drawerStats}
-          routes={gatewayRoutes}
           busy={isProjectBusy(busyCounts, selectedProject.name)}
           onClose={() => setSelected(null)}
           onUp={() => void up(selectedProject)}
@@ -641,7 +728,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
 
       {adding && (
         <AddProjectDialog
-          known={projects.map((p) => p.path).filter(Boolean)}
+          known={knownPaths}
           onClose={() => setAdding(false)}
           onAdded={() => {
             setAdding(false);
@@ -712,7 +799,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
       {alertsProject !== null && (
         <AlertsDialog
           project={alertsProject}
-          alerts={alertsFor(alerts, alertsProject)}
+          alerts={alertsByProject.get(alertsProject) ?? alertsFor(alerts, alertsProject)}
           onClear={() => void clearProjectAlerts(alertsProject)}
           onClose={() => setAlertsProject(null)}
         />

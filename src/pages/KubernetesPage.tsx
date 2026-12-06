@@ -2,7 +2,7 @@ import { installBinary } from "../lib/binaryUpdates";
 import { useModal } from "../components/ui/ModalContext";
 import { useToast } from "../components/ui/Toast";
 import { useTranslation } from "../i18n";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Hexagon,
@@ -63,6 +63,30 @@ import type {
 } from "../types";
 import type { DaemonState } from "../types";
 import { EngineGate } from "../components/ui/EngineGate";
+
+const DEFAULT_PREFS: KindClusterPrefs = { autoStart: false, nodeCpuM: 0, nodeMemoryMb: 0 };
+const NO_FORWARDS: PortForwardInfo[] = [];
+const NO_ALERTS: ClusterAlert[] = [];
+const NO_LOG_LINES: KindProgressPayload[] = [];
+
+interface CardHandlers {
+  onToggleAutoStart: () => void;
+  onOpenMonitor: () => void;
+  onTogglePower: () => void;
+  onOpenShell: () => void;
+  onApply: (tab: "yaml" | "quick") => void;
+  onPrefs: () => void;
+  onCopyKubeconfig: () => void;
+  onAddWorker: () => void;
+  onOpenSnapshots: () => void;
+  onAddHostKubeconfig: () => void;
+  onRemoveHostKubeconfig: () => void;
+  onOpenHostTerminal: () => void;
+  onCopyContext: () => void;
+  onDelete: () => void;
+  onClearLog: () => void;
+  onMenuOpenChange: (open: boolean) => void;
+}
 
 export type OpenClusterFocus =
   | string
@@ -172,7 +196,11 @@ const KubernetesView: React.FC<{
   const [detailInitialTab, setDetailInitialTab] = useState<MonitorTab | undefined>(undefined);
   const [offlineTab, setOfflineTab] = useState<"history" | "alerts">("history");
   const [apiReadyOverride, setApiReadyOverride] = useState<Record<string, boolean>>({});
-  const detailCluster = clusters.find((c) => c.name === detailFor) ?? null;
+  const detailOpen = detailFor !== null;
+  const detailCluster = useMemo(
+    () => (detailFor ? clusters.find((c) => c.name === detailFor) ?? null : null),
+    [clusters, detailFor]
+  );
 
   // A tray cluster row sets `openCluster`; open that monitor once per change.
   const consumedOpenRef = useRef<OpenClusterFocus | null>(null);
@@ -206,8 +234,9 @@ const KubernetesView: React.FC<{
     return () => window.removeEventListener("hsx:open-cluster", onOpenCluster);
   }, []);
 
-  // Port-forwards: poll every 5 s while the document is visible.
+  // Port-forwards: poll every 5 s while the list view is active and the document is visible.
   useEffect(() => {
+    if (detailOpen) return;
     let cancelled = false;
     let inFlight = false;
     const load = () => {
@@ -236,7 +265,7 @@ const KubernetesView: React.FC<{
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, []);
+  }, [detailOpen]);
 
   // Alerts: one pull on mount, then the pushed `cluster-alerts` events.
   useEffect(() => {
@@ -311,7 +340,7 @@ const KubernetesView: React.FC<{
     }
   };
   const prefsFor = (name: string): KindClusterPrefs =>
-    prefsByName[name] ?? { autoStart: false, nodeCpuM: 0, nodeMemoryMb: 0 };
+    prefsByName[name] ?? DEFAULT_PREFS;
 
   /** Master auto-start switch: engine up → start the marked clusters. */
   const toggleEngineAutoStart = async (next: boolean) => {
@@ -432,54 +461,61 @@ const KubernetesView: React.FC<{
   };
 
   // Running-cluster cards need fresh uptime/pods/usage — poll gently so the
-  // stats and sparklines stay alive without user interaction.
-  const hasRunning = clusters.some((c) => c.running);
-  useEffect(() => {
-    if (!hasRunning) return;
-    const t = window.setInterval(() => {
-      // Nobody is looking at a hidden window: skip the docker round-trips.
-      if (document.hidden) return;
-      refreshClusters();
-    }, 10_000);
-    return () => window.clearInterval(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasRunning]);
-
-  // When detail view is waiting on /readyz (`api_ready === false`), probe the
-  // cluster summary and refresh the list past the 8s coalesce TTL so it
-  // unblocks promptly as soon as the API server answers.
+  // stats and sparklines stay alive without user interaction. Pause while
+  // ClusterMonitor (or another detail view) is open, unless we are waiting for
+  // a booting cluster's /readyz check, in which case reuse this same poll.
   const waitingReadyName =
-    detailCluster && detailCluster.running && detailCluster.api_ready === false
+    detailCluster &&
+    detailCluster.running &&
+    detailCluster.api_ready === false &&
+    !apiReadyOverride[detailCluster.name]
       ? detailCluster.name
       : null;
+  const waitingReadyRef = useRef<string | null>(null);
+  waitingReadyRef.current = waitingReadyName;
+  const detailOpenRef = useRef(detailOpen);
+  detailOpenRef.current = detailOpen;
+  const pausedByDetailRef = useRef(false);
+
+  const hasRunning = clusters.some((c) => c.running);
+  const shouldPollClusters = hasRunning && (!detailOpen || waitingReadyName !== null);
   useEffect(() => {
-    if (!waitingReadyName) return;
+    if (detailOpen && waitingReadyName === null) {
+      pausedByDetailRef.current = true;
+    }
+    if (!shouldPollClusters) return;
     let cancelled = false;
-    const probe = async () => {
+    const tick = async () => {
+      // Nobody is looking at a hidden window: skip the docker round-trips.
       if (document.hidden || cancelled) return;
       await refreshClusters();
-      if (cancelled) return;
+      const readyTarget = waitingReadyRef.current;
+      if (cancelled || !readyTarget) return;
       try {
-        const s = await api.getClusterSummary(waitingReadyName);
+        const s = await api.getClusterSummary(readyTarget);
         if (!cancelled && s.ready) {
-          setApiReadyOverride((prev) => ({ ...prev, [waitingReadyName]: true }));
+          setApiReadyOverride((prev) => ({ ...prev, [readyTarget]: true }));
         }
       } catch {
         /* still starting */
       }
     };
-    const timer = window.setInterval(() => void probe(), 9_000);
+    if (pausedByDetailRef.current) {
+      pausedByDetailRef.current = false;
+      void tick();
+    }
+    const t = window.setInterval(() => void tick(), 10_000);
     const onVisible = () => {
-      if (!document.hidden) void probe();
+      if (!document.hidden && waitingReadyRef.current) void tick();
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearInterval(t);
       document.removeEventListener("visibilitychange", onVisible);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [waitingReadyName]);
+  }, [shouldPollClusters, waitingReadyName !== null]);
 
   useEffect(() => {
     setApiReadyOverride((prev) => {
@@ -540,16 +576,17 @@ const KubernetesView: React.FC<{
     }
   };
 
-  // First pull once the list has loaded, then every HISTORY_REFRESH_MS while visible.
+  // First pull once the list has loaded, then every HISTORY_REFRESH_MS while
+  // visible and on the cluster list (paused while detail view is open).
   useEffect(() => {
-    if (!listLoadedOnce) return;
+    if (!listLoadedOnce || detailOpen) return;
     void refreshHistory();
     const timer = window.setInterval(() => {
       if (!document.hidden) void refreshHistory();
     }, HISTORY_REFRESH_MS);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [listLoadedOnce]);
+  }, [listLoadedOnce, detailOpen]);
 
   // Pre-fill the create wizard from Settings → Kubernetes defaults.
   useEffect(() => {
@@ -778,6 +815,7 @@ const KubernetesView: React.FC<{
       .finally(() => accessInflight.current.delete(name));
   };
   useEffect(() => {
+    if (detailOpen) return;
     const now = Date.now();
     const live = new Set<string>();
     for (const c of clusters) {
@@ -797,11 +835,11 @@ const KubernetesView: React.FC<{
       return next;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clusters]);
+  }, [clusters, detailOpen]);
 
   useEffect(() => {
     const onVisible = () => {
-      if (document.hidden) return;
+      if (document.hidden || detailOpenRef.current) return;
       const now = Date.now();
       for (const c of clustersRef.current) {
         if (c.running && isAccessStale(accessRef.current[c.name]?.at, now)) {
@@ -819,15 +857,22 @@ const KubernetesView: React.FC<{
   const [applyFor, setApplyFor] = useState<{ cluster: string; tab: "yaml" | "quick" } | null>(null);
   const [menuOpenFor, setMenuOpenFor] = useState<string | null>(null);
 
-  const allTags = collectTags(clusters.map((c) => prefsByName[c.name]));
-  const counts = statusCounts(clusters);
-  const visible = sortClusters(
-    filterClusters(clusters, (name) => prefsByName[name], {
-      query,
-      status: view.status,
-      tag: view.tag,
-    }),
-    view.sort
+  const allTags = useMemo(
+    () => collectTags(clusters.map((c) => prefsByName[c.name])),
+    [clusters, prefsByName]
+  );
+  const counts = useMemo(() => statusCounts(clusters), [clusters]);
+  const visible = useMemo(
+    () =>
+      sortClusters(
+        filterClusters(clusters, (name) => prefsByName[name], {
+          query,
+          status: view.status,
+          tag: view.tag,
+        }),
+        view.sort
+      ),
+    [clusters, prefsByName, query, view.status, view.tag, view.sort]
   );
   const filtersActive = query.trim() !== "" || view.status !== "all" || view.tag !== null;
   const clearFilters = () => {
@@ -836,8 +881,15 @@ const KubernetesView: React.FC<{
   };
 
   // Start all / Stop all act on every cluster, whatever the filters show.
-  const startable = clusters.filter((c) => !c.running).map((c) => c.name);
-  const stoppable = clusters.filter((c) => c.running).map((c) => c.name);
+  const { startable, stoppable } = useMemo(() => {
+    const startList: string[] = [];
+    const stopList: string[] = [];
+    for (const c of clusters) {
+      if (c.running) stopList.push(c.name);
+      else startList.push(c.name);
+    }
+    return { startable: startList, stoppable: stopList };
+  }, [clusters]);
 
   /** Start or stop the given clusters, two at a time; failures are reported, not fatal. */
   const bulkRun = async (action: "start" | "stop", names: string[]) => {
@@ -971,10 +1023,107 @@ const KubernetesView: React.FC<{
     });
   };
 
-  // Kind output lines whose cluster has no card yet (being created).
-  const orphanLogLines = logLines.filter(
-    (l) => !clusters.some((c) => c.name === l.name)
-  );
+  // Group forwards and log lines by cluster so unaffected ClusterCards keep
+  // identical array props and React.memo skips re-rendering them.
+  const forwardsByCluster = useMemo(() => {
+    const map = new Map<string, PortForwardInfo[]>();
+    for (const f of forwards) {
+      let list = map.get(f.cluster);
+      if (!list) {
+        list = [];
+        map.set(f.cluster, list);
+      }
+      list.push(f);
+    }
+    return map;
+  }, [forwards]);
+
+  const { logLinesByCluster, orphanLogLines } = useMemo(() => {
+    const names = new Set(clusters.map((c) => c.name));
+    const byCluster = new Map<string, KindProgressPayload[]>();
+    const orphans: KindProgressPayload[] = [];
+    for (const l of logLines) {
+      const name = l.name;
+      if (!name || !names.has(name)) {
+        orphans.push(l);
+        continue;
+      }
+      let list = byCluster.get(name);
+      if (!list) {
+        list = [];
+        byCluster.set(name, list);
+      }
+      list.push(l);
+    }
+    return { logLinesByCluster: byCluster, orphanLogLines: orphans };
+  }, [logLines, clusters]);
+
+  // Stable per-cluster handler objects so React.memo(ClusterCard) never sees
+  // fresh closure identities on unrelated page updates.
+  const latestActionsRef = useRef({
+    toggleClusterAutoStart,
+    handleTogglePower,
+    openPrefs,
+    handleKubeconfig,
+    handleAddWorker,
+    hostKubeconfigAction,
+    openHostTerminal,
+    copyContext,
+    handleDelete,
+  });
+  latestActionsRef.current = {
+    toggleClusterAutoStart,
+    handleTogglePower,
+    openPrefs,
+    handleKubeconfig,
+    handleAddWorker,
+    hostKubeconfigAction,
+    openHostTerminal,
+    copyContext,
+    handleDelete,
+  };
+  const cardHandlersRef = useRef(new Map<string, CardHandlers>());
+  const handlersFor = (name: string): CardHandlers => {
+    let cached = cardHandlersRef.current.get(name);
+    if (!cached) {
+      const findCluster = () => clustersRef.current.find((x) => x.name === name);
+      cached = {
+        onToggleAutoStart: () => {
+          const c = findCluster();
+          if (c) void latestActionsRef.current.toggleClusterAutoStart(c);
+        },
+        onOpenMonitor: () => {
+          setDetailInitialTab(undefined);
+          setDetailFor(name);
+        },
+        onTogglePower: () => {
+          const c = findCluster();
+          if (c) void latestActionsRef.current.handleTogglePower(c);
+        },
+        onOpenShell: () => setShellFor(name),
+        onApply: (tab) => setApplyFor({ cluster: name, tab }),
+        onPrefs: () => latestActionsRef.current.openPrefs(name),
+        onCopyKubeconfig: () => void latestActionsRef.current.handleKubeconfig(name),
+        onAddWorker: () => void latestActionsRef.current.handleAddWorker(name),
+        onOpenSnapshots: () => setSnapshotsFor(name),
+        onAddHostKubeconfig: () => {
+          const c = findCluster();
+          if (c) void latestActionsRef.current.hostKubeconfigAction(c, "add");
+        },
+        onRemoveHostKubeconfig: () => {
+          const c = findCluster();
+          if (c) void latestActionsRef.current.hostKubeconfigAction(c, "remove");
+        },
+        onOpenHostTerminal: () => void latestActionsRef.current.openHostTerminal(name),
+        onCopyContext: () => void latestActionsRef.current.copyContext(name),
+        onDelete: () => void latestActionsRef.current.handleDelete(name),
+        onClearLog: () => setLogLines((prev) => prev.filter((l) => l.name !== name)),
+        onMenuOpenChange: (open) => setMenuOpenFor(open ? name : null),
+      };
+      cardHandlersRef.current.set(name, cached);
+    }
+    return cached;
+  };
 
   return (
     <div className="p-8 space-y-6 max-w-7xl mx-auto h-full flex flex-col overflow-y-auto">
@@ -1114,7 +1263,7 @@ const KubernetesView: React.FC<{
       {!detailFor && (
         <>
           {/* Kind output for clusters with no card yet (still being created). */}
-          {logLines.some((l) => !clusters.some((c) => c.name === l.name)) && (
+          {orphanLogLines.length > 0 && (
             <div className="rounded-none border border-zinc-800 bg-zinc-950 overflow-hidden">
               <div className="flex items-center justify-between px-3.5 py-2 border-b border-zinc-800/80 bg-zinc-900/50">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -1205,51 +1354,51 @@ const KubernetesView: React.FC<{
           {visible.length > 0 && (
             <div className="grid grid-cols-1 gap-4">
               <AnimatePresence mode="popLayout">
-                {visible.map((c) => (
-                  <motion.div
-                    key={c.name}
-                    layout
-                    initial={{ opacity: 0, scale: 0.97 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.95 }}
-                    transition={{ duration: 0.16 }}
-                    className="relative"
-                    style={{ zIndex: menuOpenFor === c.name ? 30 : undefined }}
-                  >
-                    <ClusterCard
-                      cluster={c}
-                      prefs={prefsFor(c.name)}
-                      access={access[c.name] ? access[c.name].data : undefined}
-                      history={history[c.name]}
-                      forwards={forwards.filter((f) => f.cluster === c.name)}
-                      alerts={alertsByCluster[c.name] ?? []}
-                      busy={!!busyOp}
-                      powerBusy={powerFor === c.name}
-                      kindInstalled={!!status?.installed}
-                      prefsLoaded={prefsLoaded}
-                      logLines={logLines.filter((l) => l.name === c.name)}
-                      onToggleAutoStart={() => toggleClusterAutoStart(c)}
-                      onOpenMonitor={() => {
-                        setDetailInitialTab(undefined);
-                        setDetailFor(c.name);
-                      }}
-                      onTogglePower={() => handleTogglePower(c)}
-                      onOpenShell={() => setShellFor(c.name)}
-                      onApply={(tab) => setApplyFor({ cluster: c.name, tab })}
-                      onPrefs={() => openPrefs(c.name)}
-                      onCopyKubeconfig={() => handleKubeconfig(c.name)}
-                      onAddWorker={() => handleAddWorker(c.name)}
-                      onOpenSnapshots={() => setSnapshotsFor(c.name)}
-                      onAddHostKubeconfig={() => hostKubeconfigAction(c, "add")}
-                      onRemoveHostKubeconfig={() => hostKubeconfigAction(c, "remove")}
-                      onOpenHostTerminal={() => openHostTerminal(c.name)}
-                      onCopyContext={() => copyContext(c.name)}
-                      onDelete={() => handleDelete(c.name)}
-                      onClearLog={() => setLogLines((prev) => prev.filter((l) => l.name !== c.name))}
-                      onMenuOpenChange={(open) => setMenuOpenFor(open ? c.name : null)}
-                    />
-                  </motion.div>
-                ))}
+                {visible.map((c) => {
+                  const handlers = handlersFor(c.name);
+                  return (
+                    <motion.div
+                      key={c.name}
+                      layout
+                      initial={{ opacity: 0, scale: 0.97 }}
+                      animate={{ opacity: 1, scale: 1 }}
+                      exit={{ opacity: 0, scale: 0.95 }}
+                      transition={{ duration: 0.16 }}
+                      className="relative"
+                      style={{ zIndex: menuOpenFor === c.name ? 30 : undefined }}
+                    >
+                      <ClusterCard
+                        cluster={c}
+                        prefs={prefsFor(c.name)}
+                        access={access[c.name] ? access[c.name].data : undefined}
+                        history={history[c.name]}
+                        forwards={forwardsByCluster.get(c.name) ?? NO_FORWARDS}
+                        alerts={alertsByCluster[c.name] ?? NO_ALERTS}
+                        busy={!!busyOp}
+                        powerBusy={powerFor === c.name}
+                        kindInstalled={!!status?.installed}
+                        prefsLoaded={prefsLoaded}
+                        logLines={logLinesByCluster.get(c.name) ?? NO_LOG_LINES}
+                        onToggleAutoStart={handlers.onToggleAutoStart}
+                        onOpenMonitor={handlers.onOpenMonitor}
+                        onTogglePower={handlers.onTogglePower}
+                        onOpenShell={handlers.onOpenShell}
+                        onApply={handlers.onApply}
+                        onPrefs={handlers.onPrefs}
+                        onCopyKubeconfig={handlers.onCopyKubeconfig}
+                        onAddWorker={handlers.onAddWorker}
+                        onOpenSnapshots={handlers.onOpenSnapshots}
+                        onAddHostKubeconfig={handlers.onAddHostKubeconfig}
+                        onRemoveHostKubeconfig={handlers.onRemoveHostKubeconfig}
+                        onOpenHostTerminal={handlers.onOpenHostTerminal}
+                        onCopyContext={handlers.onCopyContext}
+                        onDelete={handlers.onDelete}
+                        onClearLog={handlers.onClearLog}
+                        onMenuOpenChange={handlers.onMenuOpenChange}
+                      />
+                    </motion.div>
+                  );
+                })}
               </AnimatePresence>
             </div>
           )}

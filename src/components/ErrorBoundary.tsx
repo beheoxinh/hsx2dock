@@ -48,7 +48,7 @@ export class ErrorBoundary extends React.Component<Props, State> {
           this.props.fullScreen
             ? "h-screen w-screen bg-transparent"
             : isOverlay
-              ? "fixed inset-0 z-50 bg-black/70 backdrop-blur-sm"
+              ? "fixed inset-0 z-50 bg-black/75"
               : "h-full w-full bg-transparent"
         } flex items-center justify-center p-6`}
       >

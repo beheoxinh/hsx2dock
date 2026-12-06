@@ -171,7 +171,7 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
               exit={{ opacity: 0, x: 24, scale: 0.97, transition: { duration: 0.16, ease: "easeIn" } }}
               transition={{ type: "spring", stiffness: 420, damping: 34, mass: 0.8 }}
               role={t.type === "error" ? "alert" : "status"}
-              className={`pointer-events-auto relative flex items-start gap-2.5 overflow-hidden rounded-none border border-white/5 bg-zinc-900/95 px-3.5 py-2.5 shadow-lg shadow-black/30 ring-1 ring-inset backdrop-blur-xl ${TONE[t.type].ring} ${
+              className={`pointer-events-auto relative flex items-start gap-2.5 overflow-hidden rounded-none border border-white/5 bg-zinc-900/95 px-3.5 py-2.5 shadow-lg shadow-black/30 ring-1 ring-inset ${TONE[t.type].ring} ${
                 t.onClick ? "cursor-pointer transition-colors hover:border-white/20" : ""
               }`}
               onMouseEnter={() => {

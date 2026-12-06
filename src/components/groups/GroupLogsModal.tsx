@@ -47,6 +47,8 @@ const MAX_RENDERED_LINES = 1000;
 const MAX_BUFFERED_LINES = 1000;
 /** Upper bound for one incremental read (a burst between two refreshes). */
 const INCREMENTAL_TAIL = "1000";
+/** Bounded FIFO capacity for parsed log lines so the cache never clears wholesale. */
+const MAX_PARSED_LINE_CACHE = 4000;
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -163,15 +165,26 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
   const parsedLineCacheRef = useRef<
     Map<string, { timestamp: string; rawTime?: number; message: string }>
   >(new Map());
+  const containersRef = useRef(containers);
+  containersRef.current = containers;
+  const lineSeqRef = useRef(0);
+  const lineKeysRef = useRef<Record<string, number[]>>({});
+
+  // Stable membership key independent of member ordering or unrelated status ticks.
+  const memberKey = useMemo(
+    () => [...containers].map((c) => c.id).sort().join(","),
+    [containers]
+  );
 
   // Map each container to a fixed color palette
   const containerColors = useMemo(() => {
     const map: Record<string, (typeof TAG_COLORS)[number]> = {};
-    containers.forEach((c, idx) => {
+    containersRef.current.forEach((c, idx) => {
       map[c.id] = TAG_COLORS[idx % TAG_COLORS.length];
     });
     return map;
-  }, [containers]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [memberKey]);
 
   // Fetch logs for all containers in the group. One pass at a time: with many
   // members a pass can outlast the 4s refresh, and overlapping passes would
@@ -183,14 +196,15 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
   // a few new lines instead of re-reading and re-parsing the whole tail.
   const fetchInflight = useRef(false);
   const fetchAllLogs = useCallback(async () => {
-    if (containers.length === 0 || fetchInflight.current) return;
+    const activeContainers = containersRef.current;
+    if (activeContainers.length === 0 || fetchInflight.current) return;
     fetchInflight.current = true;
     try {
       setLoading(true);
       const generation = generationRef.current;
       const before = buffersRef.current;
       const results = await Promise.allSettled(
-        containers.map((c) => {
+        activeContainers.map((c) => {
           const since = nextSince(before[c.id]);
           return withTimeout(
             since === undefined
@@ -202,11 +216,13 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
       );
       if (generation !== generationRef.current) return;
       const current = buffersRef.current;
+      const prevKeysMap = lineKeysRef.current;
       const next: Record<string, LogBuffer> = {};
+      const nextKeysMap: Record<string, number[]> = {};
       const errors: Record<string, string> = {};
-      let changed = Object.keys(current).length !== containers.length;
+      let changed = Object.keys(current).length !== activeContainers.length;
       results.forEach((res, idx) => {
-        const c = containers[idx];
+        const c = activeContainers[idx];
         const prev = current[c.id];
         if (res.status === "fulfilled") {
           // An incremental read that hit its cap may have skipped lines
@@ -215,11 +231,47 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
           if (prev && chunk.split("\n").filter((l) => l.trim()).length >= Number(INCREMENTAL_TAIL)) {
             chunk = `${translateGlobal("containers.groupLogs.skippedLines", { count: INCREMENTAL_TAIL })}\n${chunk}`;
           }
-          next[c.id] = mergeLogChunk(prev, chunk, MAX_BUFFERED_LINES);
+          const nextBuf = mergeLogChunk(prev, chunk, MAX_BUFFERED_LINES);
+          next[c.id] = nextBuf;
+          if (nextBuf === prev && prevKeysMap[c.id]?.length === nextBuf.lines.length) {
+            nextKeysMap[c.id] = prevKeysMap[c.id];
+          } else {
+            const prevKeys = prevKeysMap[c.id];
+            let nextKeys: number[];
+            if (!prev || !prevKeys || prevKeys.length !== prev.lines.length) {
+              nextKeys = nextBuf.lines.map(() => ++lineSeqRef.current);
+            } else {
+              const minDrop = Math.max(0, prev.lines.length - nextBuf.lines.length);
+              let drop = prev.lines.length;
+              for (let d = minDrop; d <= prev.lines.length; d++) {
+                const overlap = prev.lines.length - d;
+                let match = true;
+                for (let i = 0; i < overlap; i++) {
+                  if (prev.lines[d + i] !== nextBuf.lines[i]) {
+                    match = false;
+                    break;
+                  }
+                }
+                if (match) {
+                  drop = d;
+                  break;
+                }
+              }
+              const keptCount = prev.lines.length - drop;
+              nextKeys = prevKeys.slice(drop);
+              for (let i = keptCount; i < nextBuf.lines.length; i++) {
+                nextKeys.push(++lineSeqRef.current);
+              }
+            }
+            nextKeysMap[c.id] = nextKeys;
+          }
         } else {
           // Keep what is on screen; the error shows only for a member that
           // never loaded.
-          if (prev) next[c.id] = prev;
+          if (prev) {
+            next[c.id] = prev;
+            if (prevKeysMap[c.id]) nextKeysMap[c.id] = prevKeysMap[c.id];
+          }
           errors[c.id] = String(res.reason);
         }
         if (next[c.id] !== prev) changed = true;
@@ -227,6 +279,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
       // Unchanged buffers keep the old object so the parsed/aggregated view
       // is not rebuilt every 4s for nothing.
       if (changed && (Object.keys(next).length > 0 || Object.keys(current).length > 0)) {
+        lineKeysRef.current = nextKeysMap;
         buffersRef.current = next;
         setLogsByContainer(next);
       }
@@ -243,13 +296,13 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
       fetchInflight.current = false;
       setLoading(false);
     }
-  }, [containers, tail]);
+  }, [memberKey, tail]);
 
   // A new tail size or a different member set starts from a fresh tail.
-  const memberKey = containers.map((c) => c.id).join(",");
   useEffect(() => {
     generationRef.current += 1;
     buffersRef.current = {};
+    lineKeysRef.current = {};
     setLogsByContainer({});
     setErrorsByContainer({});
   }, [memberKey, tail]);
@@ -305,9 +358,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
       const color = containerColors[c.id]?.hex || "#94a3b8";
 
       const cache = parsedLineCacheRef.current;
-      if (cache.size > 4000) {
-        cache.clear();
-      }
+      const lineKeys = buffer ? lineKeysRef.current[c.id] : undefined;
 
       rawLines.forEach((line, idx) => {
         if (!line.trim()) return;
@@ -335,11 +386,16 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
             }
           }
           parsed = { timestamp, rawTime, message };
+          if (cache.size >= MAX_PARSED_LINE_CACHE) {
+            const oldestKey = cache.keys().next().value;
+            if (oldestKey !== undefined) cache.delete(oldestKey);
+          }
           cache.set(line, parsed);
         }
 
+        const seq = buffer ? (lineKeys?.[idx] ?? ++lineSeqRef.current) : "err";
         lines.push({
-          id: `${c.id}-${idx}`,
+          id: `${c.id}-${seq}`,
           containerId: c.id,
           containerName: cName,
           color,
@@ -441,7 +497,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
         className="h-full min-h-0 flex flex-col bg-zinc-950 overflow-hidden"
       >
         {/* Header */}
-        <div className="px-6 py-4 border-b border-zinc-800/80 bg-zinc-900/60 backdrop-blur flex items-center justify-between gap-4 shrink-0">
+        <div className="px-6 py-4 border-b border-zinc-800/80 bg-zinc-900/95 flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-10 h-10 rounded-xl bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center text-indigo-400 shrink-0">
               <Layers className="w-5 h-5" />

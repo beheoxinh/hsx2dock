@@ -698,7 +698,6 @@ export const ImagesPage: React.FC<ImagesPageProps> = ({
             return (
             <motion.div
               key={img.id}
-              layout={progressive.animate}
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.98 }}

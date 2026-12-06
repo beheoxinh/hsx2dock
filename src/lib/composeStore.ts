@@ -87,18 +87,20 @@ function attachListeners(): void {
   );
   offWatchEnded = disposeListener(
     events.onComposeWatchEnded((e) => {
-      const failed = e.code !== null && e.code !== 0;
-      const ops = snapshot.ops.map((o) =>
-        o.id === e.op_id
-          ? {
-              ...o,
-              status: failed ? ("error" as const) : ("ok" as const),
-              error: failed ? `Watch exited with code ${e.code}` : undefined,
-              finished: Date.now(),
-            }
-          : o
-      );
-      emit({ ops });
+      if (snapshot.ops.some((o) => o.id === e.op_id)) {
+        const failed = e.code !== null && e.code !== 0;
+        const ops = snapshot.ops.map((o) =>
+          o.id === e.op_id
+            ? {
+                ...o,
+                status: failed ? ("error" as const) : ("ok" as const),
+                error: failed ? `Watch exited with code ${e.code}` : undefined,
+                finished: Date.now(),
+              }
+            : o
+        );
+        emit({ ops });
+      }
       for (const cb of watchEndedListeners) cb(e);
     })
   );
@@ -165,8 +167,9 @@ function incBusy(project: string): void {
 
 function decBusy(project: string): void {
   const prev = snapshot.busyCounts[project] ?? 0;
+  if (prev <= 0) return;
   const next = { ...snapshot.busyCounts };
-  if (prev <= 1) delete next[project];
+  if (prev === 1) delete next[project];
   else next[project] = prev - 1;
   emit({ busyCounts: next });
 }
@@ -197,19 +200,23 @@ export async function runComposeOp<T>(
   });
   try {
     const value = await fn(id);
-    emit({
-      ops: snapshot.ops.map((o) =>
-        o.id === id ? { ...o, status: "ok", finished: Date.now() } : o
-      ),
-    });
+    if (snapshot.ops.some((o) => o.id === id)) {
+      emit({
+        ops: snapshot.ops.map((o) =>
+          o.id === id ? { ...o, status: "ok", finished: Date.now() } : o
+        ),
+      });
+    }
     return { ok: true, value };
   } catch (e) {
     const error = String(e);
-    emit({
-      ops: snapshot.ops.map((o) =>
-        o.id === id ? { ...o, status: "error", error, finished: Date.now() } : o
-      ),
-    });
+    if (snapshot.ops.some((o) => o.id === id)) {
+      emit({
+        ops: snapshot.ops.map((o) =>
+          o.id === id ? { ...o, status: "error", error, finished: Date.now() } : o
+        ),
+      });
+    }
     return { ok: false, error };
   } finally {
     decBusy(project);
@@ -233,6 +240,7 @@ export function beginWatchOp(project: string, title: string): string {
 }
 
 export function failComposeOp(id: string, error: string): void {
+  if (!snapshot.ops.some((o) => o.id === id)) return;
   emit({
     ops: snapshot.ops.map((o) =>
       o.id === id ? { ...o, status: "error", error, finished: Date.now() } : o
@@ -241,10 +249,12 @@ export function failComposeOp(id: string, error: string): void {
 }
 
 export function dismissComposeOp(id: string): void {
+  if (!snapshot.ops.some((o) => o.id === id)) return;
   emit({ ops: snapshot.ops.filter((o) => o.id !== id) });
 }
 
 export function clearFinishedComposeOps(): void {
+  if (snapshot.ops.every((o) => o.status === "running")) return;
   emit({ ops: snapshot.ops.filter((o) => o.status === "running") });
 }
 

@@ -13,7 +13,7 @@ use yaml_rust2::{Yaml, YamlEmitter, YamlLoader};
 
 use super::kind::{
     apply_yaml_core, control_plane_node, docker_host_for, k8s_name_check, kind_command,
-    kubectl_json, kubectl_raw, local_client,
+    kubectl_json_arc, kubectl_raw, local_client,
 };
 use crate::docker::kind::KindPaths;
 use crate::state::AppState;
@@ -94,7 +94,19 @@ fn bind_v6_free(tcp: bool, port: u16) -> bool {
     }
 }
 
+fn port_listening_fast(port: u16) -> bool {
+    let v4 = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if std::net::TcpStream::connect_timeout(&v4, Duration::from_millis(20)).is_ok() {
+        return true;
+    }
+    let v6 = std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&v6, Duration::from_millis(20)).is_ok()
+}
+
 fn host_port_free(port: u16) -> bool {
+    if port_listening_fast(port) {
+        return false;
+    }
     std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok()
         && bind_v6_free(true, port)
         && std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok()
@@ -195,10 +207,24 @@ pub(crate) async fn kind_published_ports(state: &AppState) -> HashSet<u16> {
     let Ok(list) = client.docker().list_containers(Some(opts)).await else {
         return out;
     };
-    let inspected = futures_util::future::join_all(list.into_iter().filter_map(|c| {
-        let id = c.id?;
+    let mut to_inspect = Vec::new();
+    for c in list {
+        let is_running = c.state == Some(bollard::models::ContainerSummaryStateEnum::RUNNING);
+        if is_running {
+            if let Some(ports) = c.ports {
+                for p in ports {
+                    if let Some(pub_port) = p.public_port.filter(|&v| v > 0) {
+                        out.insert(pub_port);
+                    }
+                }
+            }
+        } else if let Some(id) = c.id {
+            to_inspect.push(id);
+        }
+    }
+    let inspected = futures_util::future::join_all(to_inspect.into_iter().map(|id| {
         let docker = client.docker();
-        Some(async move { docker.inspect_container(&id, None).await.ok() })
+        async move { docker.inspect_container(&id, None).await.ok() }
     }))
     .await;
     for info in inspected.into_iter().flatten() {
@@ -220,13 +246,16 @@ pub(crate) async fn kind_published_ports(state: &AppState) -> HashSet<u16> {
 
 /// Whether pasta skips forwarding `port` (the host can't reach it).
 pub(crate) fn port_is_ephemeral(port: u16) -> bool {
-    let (lo, hi) = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-        .ok()
-        .and_then(|s| {
-            let mut it = s.split_whitespace().filter_map(|v| v.parse::<u16>().ok());
-            Some((it.next()?, it.next()?))
-        })
-        .unwrap_or((32768, 60999));
+    static RANGE: std::sync::OnceLock<(u16, u16)> = std::sync::OnceLock::new();
+    let &(lo, hi) = RANGE.get_or_init(|| {
+        std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+            .ok()
+            .and_then(|s| {
+                let mut it = s.split_whitespace().filter_map(|v| v.parse::<u16>().ok());
+                Some((it.next()?, it.next()?))
+            })
+            .unwrap_or((32768, 60999))
+    });
     (lo..=hi).contains(&port)
 }
 
@@ -584,14 +613,16 @@ pub(crate) async fn get_cluster_access_core(
     super::kind::check_cluster_name(cluster)?;
     let context = format!("kind-{cluster}");
     let api_port = api_server_host_port(state, cluster).await?;
-    let reachable = match api_port {
-        Some(p) => api_reachable(p).await,
-        None => false,
-    };
     let host = host_kubeconfig_path();
     let host_clone = host.clone();
     let context_clone = context.clone();
-    let (ephemeral_port, in_host_kubeconfig, host_current, host_kubectl) =
+    let (reachable, fs_res) = tokio::join!(
+        async {
+            match api_port {
+                Some(p) => api_reachable(p).await,
+                None => false,
+            }
+        },
         tokio::task::spawn_blocking(move || {
             let text = host_clone
                 .as_ref()
@@ -602,9 +633,10 @@ pub(crate) async fn get_cluster_access_core(
             let eph = api_port.is_some_and(port_is_ephemeral);
             let kubectl = which("kubectl").is_some();
             (eph, in_host, current, kubectl)
-        })
-        .await
-        .map_err(|e| format!("read cluster access state: {e}"))?;
+        }),
+    );
+    let (ephemeral_port, in_host_kubeconfig, host_current, host_kubectl) =
+        fs_res.map_err(|e| format!("read cluster access state: {e}"))?;
     Ok(ClusterAccess {
         api_port,
         api_reachable: reachable,
@@ -794,16 +826,19 @@ fn which(bin: &str) -> Option<PathBuf> {
 }
 
 fn systemd_run_available() -> bool {
-    if which("systemd-run").is_none() {
-        return false;
-    }
-    std::process::Command::new("systemd-run")
-        .args(["--user", "--quiet", "--scope", "--", "true"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        if which("systemd-run").is_none() {
+            return false;
+        }
+        std::process::Command::new("systemd-run")
+            .args(["--user", "--quiet", "--scope", "--", "true"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
 }
 
 /// Terminal emulators tried in order, with the flag that runs a command.
@@ -1211,7 +1246,7 @@ pub(crate) async fn get_selector_logs_core(
                 return Err(format!("{kind} has no pod selector"));
             }
             let target = format!("{kind}/{name}");
-            let v = kubectl_json(state, cluster, &["get", &target, "-n", namespace, "-o", "json"]).await?;
+            let v = kubectl_json_arc(state, cluster, &["get", &target, "-n", namespace, "-o", "json"]).await?;
             selector_from_workload(&v)
                 .ok_or_else(|| format!("{target} has no pod selector"))?
         }

@@ -350,13 +350,105 @@ fn normalize_posix_path(raw: &str, label: &str) -> Result<String, String> {
 ///  - `networking.apiServerAddress/apiServerPort` when `api_port` is given;
 ///  - kubeadm's longer init timeouts for v1beta4 images;
 ///  - the registry `config_path` patch when `registry` is set.
+const MAX_KIND_YAML_BYTES: usize = 256 * 1024;
+const MAX_KIND_YAML_DEPTH: usize = 32;
+const MAX_KIND_YAML_ALIASES: usize = 64;
+
+fn check_yaml_limits(text: &str) -> Result<(), String> {
+    if text.len() > MAX_KIND_YAML_BYTES {
+        return Err(format!(
+            "Config is too large ({} KiB; limit is {} KiB)",
+            text.len() / 1024,
+            MAX_KIND_YAML_BYTES / 1024
+        ));
+    }
+    let mut flow_depth = 0usize;
+    let mut aliases = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_comment = false;
+    let mut escaped = false;
+    let mut prev = b'\n';
+    for b in text.bytes() {
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
+            }
+            prev = b;
+            continue;
+        }
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            prev = b;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            prev = b;
+            continue;
+        }
+        match b {
+            b'#' if prev == b' ' || prev == b'\t' || prev == b'\n' || prev == b'\r' => {
+                in_comment = true;
+            }
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'[' | b'{' => {
+                flow_depth += 1;
+                if flow_depth > MAX_KIND_YAML_DEPTH {
+                    return Err(format!(
+                        "Config exceeds maximum YAML nesting depth ({MAX_KIND_YAML_DEPTH})"
+                    ));
+                }
+            }
+            b']' | b'}' => {
+                flow_depth = flow_depth.saturating_sub(1);
+            }
+            b'&' | b'*' => {
+                aliases += 1;
+                if aliases > MAX_KIND_YAML_ALIASES {
+                    return Err("Config contains too many YAML anchors/aliases".into());
+                }
+            }
+            _ => {}
+        }
+        prev = b;
+    }
+    for line in text.lines() {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        if indent > MAX_KIND_YAML_DEPTH * 2 {
+            return Err(format!(
+                "Config exceeds maximum YAML indentation depth ({MAX_KIND_YAML_DEPTH})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn load_yaml_bounded(text: &str) -> Result<Vec<Yaml>, String> {
+    check_yaml_limits(text)?;
+    YamlLoader::load_from_str(text).map_err(|e| format!("Config is not valid YAML: {e}"))
+}
+
 pub(crate) fn finalize_config(
     text: &str,
     state_dir: impl Fn(usize) -> String,
     api_port: Option<u16>,
     registry: bool,
 ) -> Result<FinalConfig, String> {
-    let docs = YamlLoader::load_from_str(text).map_err(|e| format!("Config is not valid YAML: {e}"))?;
+    let docs = load_yaml_bounded(text)?;
     if docs.len() != 1 {
         return Err("Config must be a single YAML document".into());
     }
@@ -542,7 +634,7 @@ pub(crate) fn finalize_config(
 /// Whether the config text wires the registry `config_path` (so the app must
 /// write `hosts.toml` into the nodes after create).
 pub(crate) fn config_uses_registry(text: &str) -> bool {
-    let Ok(docs) = YamlLoader::load_from_str(text) else {
+    let Ok(docs) = load_yaml_bounded(text) else {
         return false;
     };
     let Some(Yaml::Hash(root)) = docs.first() else {
@@ -768,14 +860,37 @@ pub async fn list_kind_node_images(
     Ok(list_kind_node_images_core(&state).await)
 }
 
+type BinaryImageCache = Option<(std::path::PathBuf, u64, std::time::SystemTime, Option<String>)>;
+
+fn cached_default_image(binary: &Path) -> Option<String> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<BinaryImageCache>> =
+        std::sync::OnceLock::new();
+    let meta = std::fs::metadata(binary).ok()?;
+    let len = meta.len();
+    let mtime = meta.modified().ok()?;
+    let cache = CACHE.get_or_init(Default::default);
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref p, cached_len, cached_mtime, ref val)) = *guard {
+            if p == binary && cached_len == len && cached_mtime == mtime {
+                return val.clone();
+            }
+        }
+    }
+    let val = std::fs::read(binary)
+        .ok()
+        .and_then(|b| default_image_in_binary(&b));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((binary.to_path_buf(), len, mtime, val.clone()));
+    val
+}
+
 pub(crate) async fn list_kind_node_images_core(state: &crate::state::AppState) -> Vec<NodeImageOption> {
     let binary = state.kind.binary();
-    let default = tokio::task::spawn_blocking(move || {
-        std::fs::read(binary).ok().and_then(|b| default_image_in_binary(&b))
-    })
-    .await
-    .ok()
-    .flatten();
+    let default = tokio::task::spawn_blocking(move || cached_default_image(&binary))
+        .await
+        .ok()
+        .flatten();
     let mut local = Vec::new();
     if let Ok(client) = super::kind::local_client(state).await {
         let mut filters = std::collections::HashMap::new();
@@ -1105,5 +1220,27 @@ mod tests {
         // Comments mentioning config_path do not activate registry wiring.
         let commented = "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\n# config_path = \"/etc/containerd/certs.d\"\nnodes:\n- role: control-plane\n";
         assert!(!config_uses_registry(commented));
+    }
+
+    #[test]
+    fn yaml_limits_reject_oversized_and_deeply_nested_configs() {
+        let oversized = format!(
+            "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\n# {}\n",
+            "a".repeat(MAX_KIND_YAML_BYTES + 1)
+        );
+        assert!(finalize_config(&oversized, |i| format!("/s/{i}"), None, false).is_err());
+
+        let deep_flow = format!(
+            "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes: {}{}",
+            "[".repeat(MAX_KIND_YAML_DEPTH + 2),
+            "]".repeat(MAX_KIND_YAML_DEPTH + 2)
+        );
+        assert!(finalize_config(&deep_flow, |i| format!("/s/{i}"), None, false).is_err());
+
+        let deep_indent = format!(
+            "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\n{}a: b\n",
+            " ".repeat(MAX_KIND_YAML_DEPTH * 2 + 2)
+        );
+        assert!(finalize_config(&deep_indent, |i| format!("/s/{i}"), None, false).is_err());
     }
 }

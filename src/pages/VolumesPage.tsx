@@ -329,7 +329,6 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
           {progressive.visible.map((vol) => (
             <motion.div
               key={vol.name}
-              layout={progressive.animate}
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.98 }}

@@ -231,10 +231,11 @@ pub(crate) async fn rename_container_core(
 pub async fn inspect_container(
     state: State<'_, Arc<AppState>>,
     id: String,
+    include_raw: Option<bool>,
 ) -> Result<ContainerDetails, String> {
     let client = state.get_client().await?;
     client
-        .inspect_container(&id)
+        .inspect_container_with_raw(&id, include_raw.unwrap_or(false))
         .await
         .map_err(|e| e.to_string())
 }

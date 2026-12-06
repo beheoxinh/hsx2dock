@@ -1,4 +1,4 @@
-import React, { useState, useEffect, Suspense } from "react";
+import React, { useState, useEffect, useCallback, Suspense } from "react";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { motion, AnimatePresence } from "framer-motion";
 import { Sidebar, NavTab } from "./components/layout/Sidebar";
@@ -47,7 +47,7 @@ const SettingsPage = React.lazy(() =>
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, disposeListener, events } from "./lib/api";
-import { primeContainerStore, startContainerStoreSync, useContainerStore } from "./lib/containerStore";
+import { primeContainerStore, startContainerStoreSync } from "./lib/containerStore";
 import { startContainerOpsSync, subscribeOpNotices } from "./lib/containerOps";
 import { primeDashboardStore, resetDashboardEngineData } from "./lib/dashboardStore";
 import { alertKindLabel } from "./lib/clusterAlerts";
@@ -98,11 +98,13 @@ const MainLayout: React.FC = () => {
   const toast = useToast();
   const { t } = useTranslation();
   const builderBadge = useBuilderBadge();
-  const { containers } = useContainerStore();
-  const runningContainersCount =
-    daemonState === "Running"
-      ? containers.filter((c) => c.state === "running").length
-      : 0;
+
+  const handleSelectTab = useCallback((tab: NavTab) => {
+    // Manual navigation always lands on the page's normal entry point,
+    // not the cluster a previous tray click opened.
+    setTrayCluster(null);
+    setActiveTab(tab);
+  }, []);
 
   const fetchEngineStatus = async () => {
     try {
@@ -377,14 +379,8 @@ const MainLayout: React.FC = () => {
       <Sidebar
         activeTab={activeTab}
         daemonState={daemonState}
-        runningContainersCount={runningContainersCount}
         builderBadge={builderBadge}
-        setActiveTab={(tab) => {
-          // Manual navigation always lands on the page's normal entry point,
-          // not the cluster a previous tray click opened.
-          setTrayCluster(null);
-          setActiveTab(tab);
-        }}
+        setActiveTab={handleSelectTab}
       />
 
       {/* Main Content Area */}

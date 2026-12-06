@@ -88,6 +88,49 @@ async fn sample_stats(
     fresh
 }
 
+fn containers_semantically_equal(
+    a: &[crate::docker::models::ContainerItem],
+    b: &[crate::docker::models::ContainerItem],
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(x, y)| {
+        x.id == y.id
+            && x.short_id == y.short_id
+            && x.name == y.name
+            && x.image == y.image
+            && x.state == y.state
+            && x.created == y.created
+            && x.running == y.running
+            && x.ports == y.ports
+            && x.published_ports == y.published_ports
+            && x.compose_project == y.compose_project
+            && x.compose_service == y.compose_service
+            && x.kind_cluster == y.kind_cluster
+            && x.networks == y.networks
+            && x.broken_networks == y.broken_networks
+    })
+}
+
+fn stats_map_unchanged(
+    a: &HashMap<String, crate::docker::models::ContainerStats>,
+    b: &HashMap<String, crate::docker::models::ContainerStats>,
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().all(|(k, va)| {
+        b.get(k).is_some_and(|vb| {
+            va.mem_usage == vb.mem_usage
+                && va.mem_limit == vb.mem_limit
+                && va.net_rx == vb.net_rx
+                && va.net_tx == vb.net_tx
+                && (va.cpu_percent - vb.cpu_percent).abs() < 0.05
+        })
+    })
+}
+
 fn start_background_monitoring(app_handle: AppHandle) {
     let handle = app_handle.clone();
     // Containers Docker restores during an engine start have a StartedAt at or
@@ -102,6 +145,7 @@ fn start_background_monitoring(app_handle: AppHandle) {
         // Candidate state and how many ticks in a row it was observed.
         let mut pending_state: Option<(crate::docker::models::DaemonState, u8)> = None;
         let mut last_containers: Option<Vec<crate::docker::models::ContainerItem>> = None;
+        let mut last_containers_emit: Option<std::time::Instant> = None;
         let mut hidden_ticks: u32 = 0;
         let mut was_hidden = false;
         let mut stats_tick: u32 = 0;
@@ -150,6 +194,10 @@ fn start_background_monitoring(app_handle: AppHandle) {
             let is_live = status == crate::docker::models::DaemonState::Running;
             if !is_live {
                 last_containers = None;
+                last_containers_emit = None;
+                if state.cached_containers.read().await.is_some() {
+                    *state.cached_containers.write().await = None;
+                }
             }
             if last_state.as_ref() != Some(&status) {
                 // The first tick after launch proves nothing about what the
@@ -273,9 +321,23 @@ fn start_background_monitoring(app_handle: AppHandle) {
             else {
                 continue;
             };
-            if window_visible && last_containers.as_ref() != Some(&all_containers) {
+            state.mark_client_healthy();
+            *state.cached_containers.write().await =
+                Some((std::time::Instant::now(), all_containers.clone()));
+            let should_emit_containers = window_visible
+                && (last_containers
+                    .as_ref()
+                    .is_none_or(|prev| !containers_semantically_equal(prev, &all_containers))
+                    || last_containers_emit
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(30)));
+            if should_emit_containers {
                 let _ = handle.emit("containers-tick", &all_containers);
                 last_containers = Some(all_containers.clone());
+                last_containers_emit = Some(std::time::Instant::now());
+            }
+
+            if !window_visible {
+                continue;
             }
 
             let running_ids: Vec<String> = all_containers
@@ -304,12 +366,13 @@ fn start_background_monitoring(app_handle: AppHandle) {
                 if state.current_client_gen() != gen_before_stats {
                     continue;
                 }
+                let changed = !stats_map_unchanged(&prev, &stats_map);
+                if changed {
+                    let _ = handle.emit("container-stats-tick", &stats_map);
+                }
                 // Keep app_state's cached_stats current for tray & background
                 // readers. Replaced wholesale, so removed containers drop out.
-                *state.cached_stats.write().await = stats_map.clone();
-                if window_visible {
-                    let _ = handle.emit("container-stats-tick", stats_map);
-                }
+                *state.cached_stats.write().await = stats_map;
             } else {
                 let was_not_empty = !state.cached_stats.read().await.is_empty();
                 if was_not_empty {
@@ -339,41 +402,164 @@ fn app_log_file() -> Option<std::path::PathBuf> {
 /// is launched from a launcher, which made production failures undebuggable.
 /// Logs append to `~/.local/share/hsx2dock/log/app.log`, rotated at 10 MiB to
 /// `app.log.1`. Falls back silently to stderr when the log dir is unwritable.
+struct RotatingFileWriter {
+    inner: std::sync::Mutex<(std::fs::File, u64, std::path::PathBuf)>,
+}
+
+impl RotatingFileWriter {
+    const MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+    fn open(path: std::path::PathBuf) -> Option<Self> {
+        let dir = path.parent()?;
+        std::fs::create_dir_all(dir).ok()?;
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > Self::MAX_BYTES {
+                let _ = std::fs::rename(&path, dir.join("app.log.1"));
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok()?;
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Some(Self {
+            inner: std::sync::Mutex::new((file, len, path)),
+        })
+    }
+}
+
+impl std::io::Write for RotatingFileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let n = guard.0.write(buf)?;
+        guard.1 = guard.1.saturating_add(n as u64);
+        if guard.1 > Self::MAX_BYTES {
+            let _ = guard.0.flush();
+            let path = guard.2.clone();
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::rename(&path, dir.join("app.log.1"));
+            }
+            if let Ok(new_file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                guard.0 = new_file;
+                guard.1 = 0;
+            }
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0.flush()
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingFileWriter {
+    type Writer = RotatingFileWriterHandle<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RotatingFileWriterHandle(self)
+    }
+}
+
+struct RotatingFileWriterHandle<'a>(&'a RotatingFileWriter);
+
+impl std::io::Write for RotatingFileWriterHandle<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let n = guard.0.write(buf)?;
+        guard.1 = guard.1.saturating_add(n as u64);
+        if guard.1 > RotatingFileWriter::MAX_BYTES {
+            let _ = guard.0.flush();
+            let path = guard.2.clone();
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::rename(&path, dir.join("app.log.1"));
+            }
+            if let Ok(new_file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                guard.0 = new_file;
+                guard.1 = 0;
+            }
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut guard = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0.flush()
+    }
+}
+
 fn init_app_logging() {
     use tracing_subscriber::EnvFilter;
 
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info"));
 
-    let file = app_log_file().and_then(|path| {
-        let dir = path.parent()?;
-        std::fs::create_dir_all(dir).ok()?;
-        // Rotate: a runaway warn-loop must not grow the file without bound.
-        const MAX_BYTES: u64 = 10 * 1024 * 1024;
-        if let Ok(meta) = std::fs::metadata(&path) {
-            if meta.len() > MAX_BYTES {
-                let _ = std::fs::rename(&path, dir.join("app.log.1"));
-            }
-        }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .ok()
-    });
+    let writer = app_log_file().and_then(RotatingFileWriter::open);
 
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_ansi(false);
 
-    match file {
-        Some(f) => {
-            let _ = subscriber
-                .with_writer(std::sync::Mutex::new(f))
-                .try_init();
+    match writer {
+        Some(w) => {
+            let _ = subscriber.with_writer(w).try_init();
         }
         None => {
             let _ = subscriber.with_writer(std::io::stderr).try_init();
+        }
+    }
+}
+
+fn sweep_stale_temp_files() {
+    let max_age = Duration::from_secs(24 * 60 * 60);
+    let now = std::time::SystemTime::now();
+    let is_stale = |meta: &std::fs::Metadata| {
+        meta.modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > max_age)
+    };
+    let mut dirs = vec![std::env::temp_dir()];
+    if let Some(data_dir) = dirs::data_dir() {
+        let root = data_dir.join("hsx2dock");
+        dirs.push(root.join("tmp"));
+        dirs.push(root.join("cache"));
+    }
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let matches_pattern = name.ends_with(".partial")
+                || name.ends_with(".download")
+                || name.starts_with(".staging-")
+                || name.starts_with("hsx2dock-import-");
+            if !matches_pattern {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !is_stale(&meta) {
+                continue;
+            }
+            let path = entry.path();
+            if meta.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
 }
@@ -385,6 +571,7 @@ pub fn run() {
     // `BothExist` and skips legacy data migration on every upgrade.
     crate::migrate::migrate_legacy_identity();
     init_app_logging();
+    tauri::async_runtime::set(crate::runtime::runtime().handle().clone());
     // Shared rather than owned: the MCP HTTP server keeps its own handle so it
     // can serve requests without going through Tauri's borrow of the state.
     let app_state = std::sync::Arc::new(crate::runtime::runtime().block_on(AppState::new()));
@@ -476,15 +663,17 @@ pub fn run() {
                 // (including a tree just migrated from the old names) instead
                 // of pointing at a socket that no longer exists.
                 {
-                    let config = crate::runtime::runtime()
-                        .block_on(async { state.config.read().await.clone() });
-                    crate::commands::system::refresh_shim(&state, &config);
-                    // Keep the login entry in step with the saved settings; a
-                    // config dir restored from backup (or cleaned by hand) must
-                    // not silently drop autostart.
-                    if let Err(e) = crate::autostart::sync(&config) {
-                        tracing::warn!("could not sync the autostart entry: {e}");
-                    }
+                    let state_bg = state.inner().clone();
+                    crate::runtime::spawn(async move {
+                        let config = state_bg.config.read().await.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::commands::system::refresh_shim(&state_bg, &config);
+                            if let Err(e) = crate::autostart::sync(&config) {
+                                tracing::warn!("could not sync the autostart entry: {e}");
+                            }
+                        })
+                        .await;
+                    });
                 }
                 let should_autostart = crate::runtime::runtime()
                     .block_on(async { state.config.read().await.auto_start_daemon });
@@ -582,10 +771,12 @@ pub fn run() {
             crate::commands::compose_watch::spawn_compose_event_watch(handle.clone());
             // Builder: drop per-run config dirs (registry logins) left by a crash.
             std::thread::spawn(crate::commands::builder::sweep_tmp);
+            // Sweep stale partial downloads / staging temp files older than 24h.
+            std::thread::spawn(sweep_stale_temp_files);
             // Builder: watch-mode projects rebuild on context changes.
             {
                 let h = handle.clone();
-                tauri::async_runtime::spawn(async move {
+                crate::runtime::spawn(async move {
                     if let Some(st) = h.try_state::<std::sync::Arc<AppState>>() {
                         crate::commands::builder::sync_watches(Some(&h), st.inner());
                     }

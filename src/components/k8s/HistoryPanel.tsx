@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AreaChart } from "../charts/AreaChart";
 import { Button } from "../ui/Button";
 import { Skeleton } from "../ui/Skeleton";
@@ -31,27 +31,42 @@ interface Failed {
  * CPU, memory and pod history for one kind cluster, with a range switcher.
  * Results that arrive after the cluster or range changed are ignored.
  */
-export const HistoryPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
+export const HistoryPanel: React.FC<{ cluster: string; refreshKey?: number; active?: boolean }> = ({
   cluster,
   refreshKey,
+  active = true,
 }) => {
   const { t } = useTranslation();
   const [range, setRange] = useState<HistoryRange>("1h");
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [failed, setFailed] = useState<Failed | null>(null);
+  const loadRef = useRef<(() => void) | null>(null);
+  const prevRefreshKey = useRef(refreshKey);
 
   const key = `${cluster}\u0000${range}`;
 
   useEffect(() => {
+    if (!active) {
+      loadRef.current = null;
+      return;
+    }
     let cancelled = false;
     let inFlight = false;
+    let lastLoadedAt = 0;
+    let skippedWhileHidden = false;
 
     const load = () => {
-      if (inFlight || document.visibilityState === "hidden") return;
+      if (inFlight) return;
+      if (document.visibilityState === "hidden") {
+        skippedWhileHidden = true;
+        return;
+      }
       inFlight = true;
       api
         .clusterHistory(cluster, range)
         .then((samples) => {
+          lastLoadedAt = Date.now();
+          skippedWhileHidden = false;
           if (!cancelled) {
             setLoaded({ key, samples });
             setFailed(null);
@@ -65,18 +80,29 @@ export const HistoryPanel: React.FC<{ cluster: string; refreshKey?: number }> = 
         });
     };
 
+    loadRef.current = load;
     load();
     const timer = window.setInterval(load, HISTORY_REFRESH_MS);
     const onVisible = () => {
-      if (document.visibilityState === "visible") load();
+      if (document.visibilityState !== "visible") return;
+      if (skippedWhileHidden || Date.now() - lastLoadedAt >= HISTORY_REFRESH_MS) {
+        load();
+      }
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       cancelled = true;
+      loadRef.current = null;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [cluster, range, key, refreshKey]);
+  }, [cluster, range, key, active]);
+
+  useEffect(() => {
+    if (refreshKey === prevRefreshKey.current) return;
+    prevRefreshKey.current = refreshKey;
+    if (active && refreshKey) loadRef.current?.();
+  }, [refreshKey, active]);
 
   const samples = loaded?.key === key ? loaded.samples : null;
   const error = failed?.key === key ? failed.message : null;
@@ -84,10 +110,15 @@ export const HistoryPanel: React.FC<{ cluster: string; refreshKey?: number }> = 
   const recent = useMemo(() => (samples ? recentHistory(samples) : null), [samples]);
   const latest = recent && recent.length > 0 ? recent[recent.length - 1] : null;
 
-  const cpuData = recent?.map((s) => s.cpuPercent) ?? [];
-  const memData = recent?.map((s) => s.memMb) ?? [];
-  const runningData = recent?.map((s) => s.runningPods) ?? [];
-  const totalData = recent?.map((s) => s.pods) ?? [];
+  const { cpuData, memData, runningData, totalData } = useMemo(
+    () => ({
+      cpuData: recent?.map((s) => s.cpuPercent) ?? [],
+      memData: recent?.map((s) => s.memMb) ?? [],
+      runningData: recent?.map((s) => s.runningPods) ?? [],
+      totalData: recent?.map((s) => s.pods) ?? [],
+    }),
+    [recent]
+  );
 
   const isLoading = samples === null && error === null;
   const isEmpty = recent !== null && recent.length === 0;

@@ -53,11 +53,12 @@ struct Entry {
     info: ForwardInfo,
     gen: u64,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
-    handle: Option<tauri::async_runtime::JoinHandle<()>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 static NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static SAVED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SAVED_CACHE: std::sync::Mutex<Option<Vec<ForwardSpec>>> = std::sync::Mutex::new(None);
 
 fn restore_generations() -> &'static std::sync::Mutex<HashMap<String, u64>> {
     static RG: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> =
@@ -278,7 +279,7 @@ pub(crate) async fn start_port_forward_core(state: Arc<AppState>, mut spec: Forw
         if entry.gen != my_gen || entry.stop.is_none() {
             return Err("port-forward was stopped before starting".into());
         }
-        let handle = tauri::async_runtime::spawn(run_forward(
+        let handle = crate::runtime::runtime().spawn(run_forward(
             state,
             spec.clone(),
             id.clone(),
@@ -291,11 +292,16 @@ pub(crate) async fn start_port_forward_core(state: Arc<AppState>, mut spec: Forw
     }
 
     if spec.auto_start {
-        let _guard = SAVED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut saved = load_saved_unlocked();
-        saved.retain(|s| forward_id(s) != id);
-        saved.push(spec);
-        store_saved_unlocked(&saved);
+        let id_save = id.clone();
+        let spec_save = spec.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _guard = SAVED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved = load_saved_unlocked();
+            saved.retain(|s| forward_id(s) != id_save);
+            saved.push(spec_save);
+            store_saved_unlocked(&saved);
+        })
+        .await;
     }
     Ok(info)
 }
@@ -347,7 +353,7 @@ async fn run_forward(
         let stderr = child.stderr.take();
         let id_out = id.clone();
         let out_task = stdout.map(|out| {
-            tauri::async_runtime::spawn(async move {
+            crate::runtime::runtime().spawn(async move {
                 let mut lines = BufReader::new(out).lines();
                 while let Ok(Some(l)) = lines.next_line().await {
                     if l.starts_with("Forwarding from") {
@@ -359,7 +365,7 @@ async fn run_forward(
         let last_err = Arc::new(std::sync::Mutex::new(String::new()));
         let err_task = stderr.map(|err| {
             let sink = last_err.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::runtime::runtime().spawn(async move {
                 let mut lines = BufReader::new(err).lines();
                 while let Ok(Some(l)) = lines.next_line().await {
                     *sink.lock().unwrap_or_else(|e| e.into_inner()) = l;
@@ -505,13 +511,17 @@ pub async fn forget_cluster_forwards(cluster: &str) {
     )
     .await;
 
-    let _guard = SAVED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut saved = load_saved_unlocked();
-    let before = saved.len();
-    saved.retain(|s| s.cluster != cluster);
-    if saved.len() != before {
-        store_saved_unlocked(&saved);
-    }
+    let cluster_owned = cluster.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _guard = SAVED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = load_saved_unlocked();
+        let before = saved.len();
+        saved.retain(|s| s.cluster != cluster_owned);
+        if saved.len() != before {
+            store_saved_unlocked(&saved);
+        }
+    })
+    .await;
 }
 
 #[tauri::command]
@@ -554,13 +564,22 @@ fn saved_path() -> Option<std::path::PathBuf> {
 }
 
 fn load_saved_unlocked() -> Vec<ForwardSpec> {
-    saved_path()
+    {
+        let cache = SAVED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref list) = *cache {
+            return list.clone();
+        }
+    }
+    let list: Vec<ForwardSpec> = saved_path()
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    *SAVED_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(list.clone());
+    list
 }
 
 fn store_saved_unlocked(list: &[ForwardSpec]) {
+    *SAVED_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(list.to_vec());
     let Some(path) = saved_path() else { return };
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
@@ -616,7 +635,7 @@ pub(crate) fn restore_cluster_forwards(state: Arc<AppState>, cluster: String) {
     if saved.is_empty() {
         return;
     }
-    tauri::async_runtime::spawn(async move {
+    crate::runtime::spawn(async move {
         let mut ready = false;
         for _ in 0..60 {
             if !is_restore_gen(&cluster, my_gen) || !cluster_running(&state, &cluster).await {

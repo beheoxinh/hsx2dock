@@ -10,11 +10,15 @@ static RT: OnceLock<Runtime> = OnceLock::new();
 /// results are handed back through `async_channel`.
 pub fn runtime() -> &'static Runtime {
     RT.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 6))
+            .unwrap_or(4);
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            // Monitor, tray, auto-start, gateway and MCP all share this
-            // runtime; two workers let one slow sync call starve the tray.
-            .worker_threads(4)
+            // Monitor, tray, auto-start, gateway, Tauri IPC and MCP all share this
+            // runtime; capping at 4..=6 workers avoids thread bloat on high-core CPUs.
+            .worker_threads(workers)
+            .max_blocking_threads(64)
             .thread_name("hsx2dock-rt")
             .build()
             .expect("failed to build shared Tokio runtime")

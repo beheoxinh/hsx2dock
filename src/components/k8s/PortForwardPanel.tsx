@@ -23,9 +23,10 @@ const FORWARD_STATUS_KEYS: Record<string, TranslationKey> = {
 };
 
 /** Lists the port-forwards of one cluster, with copy, open and stop actions. */
-export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
+export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number; active?: boolean }> = ({
   cluster,
   refreshKey,
+  active = true,
 }) => {
   const { t } = useTranslation();
   const toast = useToast();
@@ -38,6 +39,8 @@ export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }
   // runs again once it settles, so an action's result is never skipped.
   const inFlight = useRef(false);
   const rerun = useRef(false);
+  const lastLoadedAt = useRef(0);
+  const skippedWhileHidden = useRef(false);
   const activeCluster = useRef(cluster);
   useEffect(() => {
     activeCluster.current = cluster;
@@ -55,6 +58,8 @@ export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }
         const target = cluster;
         try {
           const list = await api.listPortForwards(target);
+          lastLoadedAt.current = Date.now();
+          skippedWhileHidden.current = false;
           if (activeCluster.current === target) {
             setItems(list);
             setError(null);
@@ -68,28 +73,45 @@ export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }
     }
   }, [cluster]);
 
-  // First load for this cluster, then poll while the window is visible.
+  // First load for this cluster, then poll while active and visible.
   useEffect(() => {
     setItems(null);
     setError(null);
-    void load();
+    lastLoadedAt.current = 0;
+    skippedWhileHidden.current = false;
+    if (!active) return;
+
+    if (document.visibilityState === "hidden") {
+      skippedWhileHidden.current = true;
+    } else {
+      void load();
+    }
     const timer = window.setInterval(() => {
-      if (document.visibilityState === "hidden") return;
+      if (document.visibilityState === "hidden") {
+        skippedWhileHidden.current = true;
+        return;
+      }
       void load();
     }, POLL_MS);
     const onVisible = () => {
-      if (document.visibilityState === "visible") void load();
+      if (document.visibilityState !== "visible") return;
+      if (skippedWhileHidden.current || Date.now() - lastLoadedAt.current >= POLL_MS) {
+        void load();
+      }
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [load]);
+  }, [load, active]);
 
+  const prevRefreshKey = useRef(refreshKey);
   useEffect(() => {
-    if (refreshKey) void load();
-  }, [refreshKey, load]);
+    if (refreshKey === prevRefreshKey.current) return;
+    prevRefreshKey.current = refreshKey;
+    if (active && refreshKey) void load();
+  }, [refreshKey, load, active]);
 
   const copyUrl = async (info: PortForwardInfo) => {
     try {

@@ -13,6 +13,15 @@ use super::models::{
 /// A value cached with the moment it was fetched, shared across clones.
 type TimedCache<T> = std::sync::Arc<tokio::sync::RwLock<Option<(std::time::Instant, T)>>>;
 
+#[derive(Clone)]
+struct CachedNetworks {
+    items: Vec<NetworkItem>,
+    sets: std::sync::Arc<(
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    )>,
+}
+
 /// How long container RW-layer sizes are reused before a background re-walk.
 const CONTAINER_SIZES_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 /// Cap on `container_logs_since` capture so chatty containers cannot OOM the app.
@@ -28,7 +37,7 @@ impl Drop for ResetFlagOnDrop {
 #[derive(Clone)]
 pub struct DockerClient {
     docker: Docker,
-    network_cache: TimedCache<Vec<NetworkItem>>,
+    network_cache: TimedCache<CachedNetworks>,
     sizes_cache: TimedCache<std::collections::HashMap<String, u64>>,
     sizes_refreshing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     sizes_cold_flight: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -64,13 +73,13 @@ fn exec_budget(cmd: &[String]) -> std::time::Duration {
         let (num, unit) = v.split_at(v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len()));
         let n: u64 = num.parse().ok()?;
         Some(match unit {
-            "m" => n * 60,
-            "h" => n * 3600,
+            "m" => n.saturating_mul(60),
+            "h" => n.saturating_mul(3600),
             _ => n,
         })
     });
     let base = if mutating { 180 } else { 30 };
-    Duration::from_secs(asked.map_or(base, |t| base.max(t + 30)))
+    Duration::from_secs(asked.map_or(base, |t| base.max(t.saturating_add(30))))
 }
 
 /// Docker names anonymous volumes with a random 64-hex id.
@@ -385,19 +394,20 @@ impl DockerClient {
         let list = self.docker.list_containers(Some(opts)).await?;
         // When the network list cannot be read, no network is called broken:
         // an empty set flagged every container (bridge included) for repair.
-        let networks_known;
-        let live_networks = match self.cached_networks(std::time::Duration::from_secs(15)).await {
-            Ok(n) => {
-                networks_known = true;
-                n
-            }
-            Err(_) => {
-                networks_known = false;
-                Vec::new()
-            }
+        let (networks_known, live_sets) = match self
+            .cached_network_sets(std::time::Duration::from_secs(15))
+            .await
+        {
+            Ok(sets) => (true, Some(sets)),
+            Err(_) => (false, None),
         };
-        let live_net_ids: std::collections::HashSet<String> = live_networks.iter().map(|n| n.id.clone()).collect();
-        let live_net_names: std::collections::HashSet<String> = live_networks.iter().map(|n| n.name.clone()).collect();
+        let empty_sets = std::sync::Arc::new((
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        ));
+        let sets_ref = live_sets.as_deref().unwrap_or(&empty_sets);
+        let live_net_ids = &sets_ref.0;
+        let live_net_names = &sets_ref.1;
 
         Ok(list
             .into_iter()
@@ -713,6 +723,20 @@ impl DockerClient {
         timestamps: bool,
         since: Option<i64>,
     ) -> anyhow::Result<String> {
+        self.container_logs_capped(id, tail, timestamps, since, MAX_LOG_BYTES)
+            .await
+    }
+
+    /// [`Self::container_logs_since`] with an explicit byte cap so callers like
+    /// MCP can request smaller tails without allocating a 16 MiB buffer.
+    pub async fn container_logs_capped(
+        &self,
+        id: &str,
+        tail: &str,
+        timestamps: bool,
+        since: Option<i64>,
+        max_bytes: usize,
+    ) -> anyhow::Result<String> {
         let mut builder = bollard::query_parameters::LogsOptionsBuilder::default()
             .stdout(true)
             .stderr(true)
@@ -727,10 +751,16 @@ impl DockerClient {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
             let bytes = chunk.into_bytes();
-            if raw.len() + bytes.len() > MAX_LOG_BYTES {
-                let keep_from = raw.len() + bytes.len() - MAX_LOG_BYTES;
+            if max_bytes == 0 {
+                continue;
+            }
+            if bytes.len() >= max_bytes {
+                raw.clear();
+                raw.extend_from_slice(&bytes[bytes.len() - max_bytes..]);
+            } else if raw.len() + bytes.len() > max_bytes {
+                let overflow = raw.len() + bytes.len() - max_bytes;
+                raw.drain(..overflow);
                 raw.extend_from_slice(&bytes);
-                raw.drain(..keep_from);
             } else {
                 raw.extend_from_slice(&bytes);
             }
@@ -1126,20 +1156,57 @@ impl DockerClient {
                 }
             })
             .collect();
-        *self.network_cache.write().await = Some((std::time::Instant::now(), items.clone()));
+        let ids: std::collections::HashSet<String> = items.iter().map(|n| n.id.clone()).collect();
+        let names: std::collections::HashSet<String> =
+            items.iter().map(|n| n.name.clone()).collect();
+        *self.network_cache.write().await = Some((
+            std::time::Instant::now(),
+            CachedNetworks {
+                items: items.clone(),
+                sets: std::sync::Arc::new((ids, names)),
+            },
+        ));
         Ok(items)
     }
 
     pub async fn cached_networks(&self, ttl: std::time::Duration) -> anyhow::Result<Vec<NetworkItem>> {
         {
             let guard = self.network_cache.read().await;
-            if let Some((ts, ref items)) = *guard {
+            if let Some((ts, ref cached)) = *guard {
                 if ts.elapsed() < ttl {
-                    return Ok(items.clone());
+                    return Ok(cached.items.clone());
                 }
             }
         }
         self.list_networks().await
+    }
+
+    async fn cached_network_sets(
+        &self,
+        ttl: std::time::Duration,
+    ) -> anyhow::Result<
+        std::sync::Arc<(
+            std::collections::HashSet<String>,
+            std::collections::HashSet<String>,
+        )>,
+    > {
+        {
+            let guard = self.network_cache.read().await;
+            if let Some((ts, ref cached)) = *guard {
+                if ts.elapsed() < ttl {
+                    return Ok(cached.sets.clone());
+                }
+            }
+        }
+        let _ = self.list_networks().await?;
+        let guard = self.network_cache.read().await;
+        if let Some((_, ref cached)) = *guard {
+            return Ok(cached.sets.clone());
+        }
+        Ok(std::sync::Arc::new((
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        )))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1595,19 +1662,22 @@ impl DockerClient {
                 .image_usage
                 .as_ref()
                 .and_then(|u| u.total_count)
-                .unwrap_or(0) as usize,
+                .unwrap_or(0)
+                .max(0) as usize,
             images_size,
             containers_count: df
                 .container_usage
                 .as_ref()
                 .and_then(|u| u.total_count)
-                .unwrap_or(0) as usize,
+                .unwrap_or(0)
+                .max(0) as usize,
             containers_size,
             volumes_count: df
                 .volume_usage
                 .as_ref()
                 .and_then(|u| u.total_count)
-                .unwrap_or(0) as usize,
+                .unwrap_or(0)
+                .max(0) as usize,
             volumes_size,
             build_cache_size,
             total_reclaimable,
@@ -1646,6 +1716,14 @@ impl DockerClient {
     }
 
     pub async fn inspect_container(&self, id: &str) -> anyhow::Result<ContainerDetails> {
+        self.inspect_container_with_raw(id, false).await
+    }
+
+    pub async fn inspect_container_with_raw(
+        &self,
+        id: &str,
+        include_raw: bool,
+    ) -> anyhow::Result<ContainerDetails> {
         let info = self
             .docker
             .inspect_container(
@@ -1653,7 +1731,7 @@ impl DockerClient {
                 None::<bollard::query_parameters::InspectContainerOptions>,
             )
             .await?;
-        Ok(container_details_from_inspect(&info))
+        Ok(container_details_from_inspect(&info, include_raw))
     }
 
     /// Unix seconds when the container was (last) started, if it ever was.
@@ -1919,6 +1997,7 @@ impl DockerClient {
 
 fn container_details_from_inspect(
     info: &bollard::models::ContainerInspectResponse,
+    include_raw: bool,
 ) -> ContainerDetails {
     let id = info.id.clone().unwrap_or_default();
     let name = info
@@ -1991,7 +2070,11 @@ fn container_details_from_inspect(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let raw_json = serde_json::to_string_pretty(info).unwrap_or_default();
+    let raw_json = if include_raw {
+        serde_json::to_string_pretty(info).unwrap_or_default()
+    } else {
+        String::new()
+    };
     let mut volume_mounts: Vec<VolumeMount> = info
         .host_config
         .as_ref()
@@ -2291,35 +2374,49 @@ fn build_context_tarball(dir: &std::path::Path, dockerfile: &str) -> anyhow::Res
     Ok(builder.into_inner()?.finish()?)
 }
 
+const MAX_BUILD_CONTEXT_BYTES: u64 = 512 * 1024 * 1024;
+
 fn append_dir_all<W: std::io::Write>(
     builder: &mut tar::Builder<W>,
     root: &std::path::Path,
-    dir: &std::path::Path,
+    start_dir: &std::path::Path,
     ignore: &DockerIgnore,
     keep: &[String],
 ) -> anyhow::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let rel = path.strip_prefix(root).unwrap_or(&path);
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
-            continue;
-        }
-        let excluded = ignore.excludes(&rel_str) && !keep.iter().any(|k| k == &rel_str);
-        if ft.is_dir() {
-            let prefix = format!("{rel_str}/");
-            let holds_kept = keep.iter().any(|k| k.starts_with(&prefix));
-            if excluded && !holds_kept && !ignore.may_reinclude_under(&rel_str) {
+    let mut stack = vec![start_dir.to_path_buf()];
+    let mut total_bytes: u64 = 0;
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
                 continue;
             }
-            if !excluded {
-                builder.append_dir(rel, &path)?;
+            let excluded = ignore.excludes(&rel_str) && !keep.iter().any(|k| k == &rel_str);
+            if ft.is_dir() {
+                let prefix = format!("{rel_str}/");
+                let holds_kept = keep.iter().any(|k| k.starts_with(&prefix));
+                if excluded && !holds_kept && !ignore.may_reinclude_under(&rel_str) {
+                    continue;
+                }
+                if !excluded {
+                    builder.append_dir(rel, &path)?;
+                }
+                stack.push(path);
+            } else if ft.is_file() && !excluded {
+                let len = entry.metadata()?.len();
+                total_bytes = total_bytes.saturating_add(len);
+                if total_bytes > MAX_BUILD_CONTEXT_BYTES {
+                    anyhow::bail!(
+                        "build context exceeds {} MiB limit (add entries to .dockerignore)",
+                        MAX_BUILD_CONTEXT_BYTES / (1024 * 1024)
+                    );
+                }
+                builder.append_path_with_name(&path, rel)?;
             }
-            append_dir_all(builder, root, &path, ignore, keep)?;
-        } else if ft.is_file() && !excluded {
-            builder.append_path_with_name(&path, rel)?;
         }
     }
     Ok(())
@@ -2401,18 +2498,28 @@ impl DockerIgnore {
 }
 
 fn match_segs(pat: &[String], path: &[&str]) -> bool {
-    match pat.split_first() {
-        None => path.is_empty(),
-        Some((first, rest)) if first == "**" => {
-            (0..=path.len()).any(|skip| match_segs(rest, &path[skip..]))
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star, mut mark) = (None, 0usize);
+    while t < path.len() {
+        if p < pat.len() && pat[p] == "**" {
+            star = Some(p);
+            mark = t;
+            p += 1;
+        } else if p < pat.len() && glob_seg(pat[p].as_bytes(), path[t].as_bytes()) {
+            p += 1;
+            t += 1;
+        } else if let Some(s) = star {
+            p = s + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
         }
-        Some((first, rest)) => match path.split_first() {
-            Some((p, prest)) => {
-                glob_seg(first.as_bytes(), p.as_bytes()) && match_segs(rest, prest)
-            }
-            None => false,
-        },
     }
+    while p < pat.len() && pat[p] == "**" {
+        p += 1;
+    }
+    p == pat.len()
 }
 
 /// One path segment against `*` / `?` wildcards (no `/` crossing).

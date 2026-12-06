@@ -49,6 +49,7 @@ import { HistoryPanel } from "./HistoryPanel";
 import { AlertsPanel } from "./AlertsPanel";
 import { parsePodContainerPorts, type ContainerPort } from "../../lib/portForward";
 import { api, disposeListener, events as apiEvents } from "../../lib/api";
+import { useProgressiveList } from "../../hooks/useProgressiveList";
 import { formatBytes, formatRelativeTime } from "../../lib/utils";
 import { stripServerFields } from "../../lib/k8sYaml";
 import { useTranslation, type TranslationKey } from "../../i18n";
@@ -208,6 +209,7 @@ export const ClusterMonitor: React.FC<{
       };
     };
   const logsSeq = useRef(0);
+  const summaryLoadedRef = useRef(false);
   const [tab, setTab] = useState<MonitorTab>(initialTab ?? "overview");
   const [childRefreshKey, setChildRefreshKey] = useState(0);
   const [summary, setSummary] = useState<K8sClusterSummary | null>(null);
@@ -316,6 +318,7 @@ export const ClusterMonitor: React.FC<{
 
   useEffect(() => {
     logsSeq.current += 1;
+    summaryLoadedRef.current = false;
     workloadOpsRef.current.clear();
     setWorkloadOps(new Set());
     setTab(initialTab ?? "overview");
@@ -372,43 +375,80 @@ export const ClusterMonitor: React.FC<{
 
   useEffect(() => {
     if (!live) return;
+    const needPods = tab === "overview" || tab === "podlist";
+    const needMetrics = tab === "overview" || tab === "nodes" || tab === "podlist";
+    const needSummaryInitial = !summaryLoadedRef.current;
+    if (tab !== "overview" && !needPods && !needMetrics && !needSummaryInitial) {
+      return;
+    }
     let alive = true;
-    // Each tick is three `docker exec kubectl` calls; a slow API server must
-    // not let ticks pile up behind it.
+    // A slow API server must not let ticks pile up behind it.
     let inflight = false;
 
     const fast = async () => {
       if (inflight || document.hidden) return;
+      const fetchSummary = tab === "overview" || !summaryLoadedRef.current;
+      if (!fetchSummary && !needPods && !needMetrics) return;
       inflight = true;
-      // Each query settles on its own: without metrics-server only the
-      // metrics call fails, and it must not blank the pods/summary panes.
-      const [s, p, m] = await Promise.allSettled([
-        api.getClusterSummary(cluster),
-        api.getClusterPods(cluster),
-        api.getClusterMetrics(cluster),
-      ]).finally(() => {
+      try {
+        const tasks: Promise<void>[] = [];
+        let firstErr: unknown = null;
+        const recordErr = (e: unknown) => {
+          if (firstErr === null) firstErr = e;
+        };
+        if (fetchSummary) {
+          tasks.push(
+            api
+              .getClusterSummary(cluster)
+              .then((v) => {
+                summaryLoadedRef.current = true;
+                if (alive) setSummary(v);
+              })
+              .catch(recordErr)
+          );
+        }
+        if (needPods) {
+          tasks.push(
+            api
+              .getClusterPods(cluster)
+              .then((v) => {
+                if (alive) setPods(v);
+              })
+              .catch(recordErr)
+          );
+        }
+        if (needMetrics) {
+          tasks.push(
+            api
+              .getClusterMetrics(cluster)
+              .then((v) => {
+                if (alive) setMetrics(v);
+              })
+              .catch(recordErr)
+          );
+        }
+        await Promise.all(tasks);
+        if (alive) {
+          setMonitorError(firstErr !== null ? String(firstErr) : null);
+        }
+      } finally {
         inflight = false;
-      });
-      if (!alive) return;
-      if (s.status === "fulfilled") setSummary(s.value);
-      if (p.status === "fulfilled") setPods(p.value);
-      if (m.status === "fulfilled") setMetrics(m.value);
-      const failed = [s, p, m].find((r) => r.status === "rejected");
-      setMonitorError(
-        failed && failed.status === "rejected" ? String(failed.reason) : null
-      );
+      }
     };
-    fast();
+    void fast();
     // A window hidden to the tray polls nothing; the next visible tick catches up.
-    // 12s: each tick is three kubectl runs in the node container. The inflight flag above skips a tick while one is still running.
-    const t1 = window.setInterval(() => {
-      if (!document.hidden) fast();
-    }, 12000);
+    // 12s: scoped to only the kubectl calls needed by the active tab.
+    const shouldPoll = tab === "overview" || needPods || needMetrics;
+    const t1 = shouldPoll
+      ? window.setInterval(() => {
+          if (!document.hidden) void fast();
+        }, 12000)
+      : undefined;
     return () => {
       alive = false;
-      window.clearInterval(t1);
+      if (t1 !== undefined) window.clearInterval(t1);
     };
-  }, [cluster, live]);
+  }, [cluster, tab, live]);
 
   // Tab-scoped slow poll (15s): only query the kubectl resources needed by the
   // active tab instead of spawning 9 concurrent `docker exec kubectl` calls.
@@ -515,12 +555,16 @@ export const ClusterMonitor: React.FC<{
     };
   }, [cluster, clusterStats?.api_ready, clusterStats?.last_started_at]);
 
-  const namespaces = useMemo(() => {
+  const { namespaces, podCountByNs } = useMemo(() => {
     // Pod namespaces alone would hide kube-system from the filter until a pod
     // exists there; the namespace list keeps the picker complete.
     const set = new Set<string>(namespaceList.map((n) => n.name));
-    for (const p of pods) set.add(p.namespace);
-    return Array.from(set).sort();
+    const counts = new Map<string, number>();
+    for (const p of pods) {
+      set.add(p.namespace);
+      counts.set(p.namespace, (counts.get(p.namespace) ?? 0) + 1);
+    }
+    return { namespaces: Array.from(set).sort(), podCountByNs: counts };
   }, [pods, namespaceList]);
 
   const nodeMetricsByName = useMemo(() => {
@@ -590,7 +634,32 @@ export const ClusterMonitor: React.FC<{
     [metrics]
   );
 
-  const warnings = useMemo(() => events.filter((e) => e.type === "Warning").slice(0, 6), [events]);
+  const { warnings, warningCount } = useMemo(() => {
+    const top: K8sEventInfo[] = [];
+    let count = 0;
+    for (const e of events) {
+      if (e.type === "Warning") {
+        count += 1;
+        if (top.length < 6) top.push(e);
+      }
+    }
+    return { warnings: top, warningCount: count };
+  }, [events]);
+
+  const podsProg = useProgressiveList(filteredPods, `${cluster}|${nsFilter}|${podSearch}`, 100);
+  const workloadsProg = useProgressiveList(filteredWorkloads, `${cluster}|${nsFilter}`, 100);
+  const eventsProg = useProgressiveList(filteredEvents, `${cluster}|${nsFilter}`, 100);
+  const servicesProg = useProgressiveList(filteredServices, `${cluster}|${nsFilter}`, 100);
+  const ingressesProg = useProgressiveList(filteredIngresses, `${cluster}|${nsFilter}`, 100);
+  const configsProg = useProgressiveList(filteredConfigs, `${cluster}|${nsFilter}`, 100);
+  const pvcsProg = useProgressiveList(filteredPvcs, `${cluster}|${nsFilter}`, 100);
+  const pvsProg = useProgressiveList(pvs, cluster, 100);
+  const namespacesProg = useProgressiveList(namespaceList, cluster, 100);
+  const modalEventsProg = useProgressiveList(
+    eventsList,
+    `${cluster}|${eventsFor?.ns ?? ""}|${eventsFor?.name ?? ""}`,
+    100
+  );
 
   // Live counts from the polled lists — used instead of the summary's numbers
   // whenever the lists loaded, so one flaky sub-query can't zero out the tiles.
@@ -1288,9 +1357,9 @@ export const ClusterMonitor: React.FC<{
           >
             <Icon className="h-3.5 w-3.5" />
             {t(labelKey)}
-            {id === "events" && warnings.length > 0 && (
+            {id === "events" && warningCount > 0 && (
               <span className="ml-0.5 rounded-none bg-rose-500/20 px-1.5 text-[10px] text-rose-300">
-                {events.filter((e) => e.type === "Warning").length}
+                {warningCount}
               </span>
             )}
           </button>
@@ -1311,7 +1380,7 @@ export const ClusterMonitor: React.FC<{
             <option value="all">{t("kubernetes.monitor.nsAll", { count: pods.length })}</option>
             {namespaces.map((ns) => (
               <option key={ns} value={ns}>
-                {t("kubernetes.monitor.nsItem", { ns, count: pods.filter((p) => p.namespace === ns).length })}
+                {t("kubernetes.monitor.nsItem", { ns, count: podCountByNs.get(ns) ?? 0 })}
               </option>
             ))}
           </select>
@@ -1781,7 +1850,7 @@ export const ClusterMonitor: React.FC<{
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredPods.map((p) => {
+                  {podsProg.visible.map((p) => {
                     const m = podMetricsByKey.get(`${p.namespace}/${p.name}`);
                     return (
                       <tr
@@ -1915,6 +1984,7 @@ export const ClusterMonitor: React.FC<{
                   )}
                 </tbody>
               </table>
+              {podsProg.hasMore && <div ref={podsProg.sentinelRef} className="h-4" aria-hidden="true" />}
             </div>
           </div>
         )}
@@ -1935,7 +2005,7 @@ export const ClusterMonitor: React.FC<{
                 </tr>
               </thead>
               <tbody>
-                {filteredWorkloads.map((w) => {
+                {workloadsProg.visible.map((w) => {
                   const healthy = w.desired > 0 && w.ready >= w.desired;
                   const wk = w.kind.toLowerCase();
                   return (
@@ -2080,6 +2150,7 @@ export const ClusterMonitor: React.FC<{
                 )}
               </tbody>
             </table>
+            {workloadsProg.hasMore && <div ref={workloadsProg.sentinelRef} className="h-4" aria-hidden="true" />}
           </div>
         )}
 
@@ -2099,7 +2170,7 @@ export const ClusterMonitor: React.FC<{
                 </tr>
               </thead>
               <tbody>
-                {filteredEvents.map((e, i) => (
+                {eventsProg.visible.map((e, i) => (
                   <tr
                     key={i}
                     className="border-b border-zinc-800/50 last:border-0 hover:bg-zinc-800/20"
@@ -2140,6 +2211,7 @@ export const ClusterMonitor: React.FC<{
                 )}
               </tbody>
             </table>
+            {eventsProg.hasMore && <div ref={eventsProg.sentinelRef} className="h-4" aria-hidden="true" />}
           </div>
         )}
         {/* ============ ADDONS ============ */}
@@ -2189,7 +2261,7 @@ export const ClusterMonitor: React.FC<{
                 </tr>
               </thead>
               <tbody>
-                {filteredServices.map((s) => (
+                {servicesProg.visible.map((s) => (
                   <tr
                     key={`${s.namespace}/${s.name}`}
                     className="border-b border-zinc-800/50 last:border-0 hover:bg-zinc-800/20"
@@ -2278,6 +2350,7 @@ export const ClusterMonitor: React.FC<{
                 )}
               </tbody>
             </table>
+            {servicesProg.hasMore && <div ref={servicesProg.sentinelRef} className="h-4" aria-hidden="true" />}
           </div>
 
           <div>
@@ -2301,7 +2374,7 @@ export const ClusterMonitor: React.FC<{
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredIngresses.map((i) => (
+                  {ingressesProg.visible.map((i) => (
                     <tr
                       key={`${i.namespace}/${i.name}`}
                       className="border-b border-zinc-800/50 last:border-0 hover:bg-zinc-800/20"
@@ -2367,6 +2440,7 @@ export const ClusterMonitor: React.FC<{
                   )}
                 </tbody>
               </table>
+              {ingressesProg.hasMore && <div ref={ingressesProg.sentinelRef} className="h-4" aria-hidden="true" />}
             </div>
           </div>
 
@@ -2392,7 +2466,7 @@ export const ClusterMonitor: React.FC<{
                 </tr>
               </thead>
               <tbody>
-                {filteredConfigs.map((c) => (
+                {configsProg.visible.map((c) => (
                   <tr
                     key={`${c.resourceKind}/${c.namespace}/${c.name}`}
                     className="border-b border-zinc-800/50 last:border-0 hover:bg-zinc-800/20"
@@ -2481,6 +2555,7 @@ export const ClusterMonitor: React.FC<{
                 )}
               </tbody>
             </table>
+            {configsProg.hasMore && <div ref={configsProg.sentinelRef} className="h-4" aria-hidden="true" />}
           </div>
         )}
 
@@ -2502,7 +2577,7 @@ export const ClusterMonitor: React.FC<{
                 </tr>
               </thead>
               <tbody>
-                {filteredPvcs.map((p) => (
+                {pvcsProg.visible.map((p) => (
                   <tr
                     key={`${p.namespace}/${p.name}`}
                     className="border-b border-zinc-800/50 last:border-0 hover:bg-zinc-800/20"
@@ -2569,6 +2644,7 @@ export const ClusterMonitor: React.FC<{
                 )}
               </tbody>
             </table>
+            {pvcsProg.hasMore && <div ref={pvcsProg.sentinelRef} className="h-4" aria-hidden="true" />}
           </div>
 
           <div>
@@ -2594,7 +2670,7 @@ export const ClusterMonitor: React.FC<{
                   </tr>
                 </thead>
                 <tbody>
-                  {pvs.map((v) => (
+                  {pvsProg.visible.map((v) => (
                     <tr
                       key={v.name}
                       className="border-b border-zinc-800/50 last:border-0 hover:bg-zinc-800/20"
@@ -2658,6 +2734,7 @@ export const ClusterMonitor: React.FC<{
                   )}
                 </tbody>
               </table>
+              {pvsProg.hasMore && <div ref={pvsProg.sentinelRef} className="h-4" aria-hidden="true" />}
             </div>
           </div>
           </div>
@@ -2691,7 +2768,7 @@ export const ClusterMonitor: React.FC<{
                   </tr>
                 </thead>
                 <tbody>
-                  {namespaceList.map((n) => {
+                  {namespacesProg.visible.map((n) => {
                     const system = ["default", "kube-system", "kube-public", "kube-node-lease"].includes(
                       n.name
                     );
@@ -2761,6 +2838,7 @@ export const ClusterMonitor: React.FC<{
                   )}
                 </tbody>
               </table>
+              {namespacesProg.hasMore && <div ref={namespacesProg.sentinelRef} className="h-4" aria-hidden="true" />}
             </div>
           </div>
         )}
@@ -3000,6 +3078,7 @@ export const ClusterMonitor: React.FC<{
                   {t("kubernetes.monitor.eventsModal.empty")}
                 </p>
               ) : (
+                <>
                 <table className="w-full text-xs">
                   <thead>
                     <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
@@ -3012,7 +3091,7 @@ export const ClusterMonitor: React.FC<{
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-800/60">
-                    {eventsList.map((ev, i) => (
+                    {modalEventsProg.visible.map((ev, i) => (
                       <tr key={i} className="hover:bg-zinc-800/30">
                         <td className="px-3 py-2">
                           <span
@@ -3045,6 +3124,10 @@ export const ClusterMonitor: React.FC<{
                     ))}
                   </tbody>
                 </table>
+                {modalEventsProg.hasMore && (
+                  <div ref={modalEventsProg.sentinelRef} className="h-4" aria-hidden="true" />
+                )}
+                </>
               )}
             </div>
           </>

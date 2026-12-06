@@ -17,8 +17,14 @@ pub struct ExecSession {
     pub task: tokio::task::JoinHandle<()>,
 }
 
+pub type CachedContainers =
+    Arc<RwLock<Option<(std::time::Instant, Vec<crate::docker::models::ContainerItem>)>>>;
+
 pub struct AppState {
     pub client: Arc<RwLock<Option<DockerClient>>>,
+    /// Pooled local-engine Docker client used by local-only subsystems (e.g. kind)
+    /// even when a remote endpoint is active.
+    pub local_client: Arc<RwLock<Option<DockerClient>>>,
     pub engine: Arc<EngineManager>,
     pub config: Arc<RwLock<AppConfig>>,
     /// One build at a time; the guard also drives the UI's Cancel affordance.
@@ -41,6 +47,10 @@ pub struct AppState {
     pub caddy: Arc<crate::docker::caddy::CaddySupervisor>,
     /// Cached live container stats shared across background monitoring and tray
     pub cached_stats: Arc<RwLock<HashMap<String, crate::docker::models::ContainerStats>>>,
+    /// Short-lived snapshot of the latest container list from background monitoring.
+    pub cached_containers: CachedContainers,
+    /// Serializes config disk persistence without holding `self.config` across fsync.
+    config_write_lock: Arc<tokio::sync::Mutex<()>>,
     /// In-flight container/group lifecycle operations (pending spinners).
     pub ops: Arc<crate::ops::OpsRegistry>,
     /// When the cached client last answered a ping. Every command used to
@@ -65,7 +75,7 @@ pub struct AppState {
 }
 
 /// How long a successful ping vouches for the cached client.
-const CLIENT_HEALTH_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+const CLIENT_HEALTH_TTL: std::time::Duration = std::time::Duration::from_secs(8);
 
 impl AppState {
     pub async fn new() -> Self {
@@ -92,7 +102,8 @@ impl AppState {
         let caddy = Arc::new(crate::docker::caddy::CaddySupervisor::new());
 
         Self {
-            client: Arc::new(RwLock::new(client)),
+            client: Arc::new(RwLock::new(client.clone())),
+            local_client: Arc::new(RwLock::new(if is_remote { None } else { client })),
             engine,
             config: Arc::new(RwLock::new(config)),
             build_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -103,6 +114,8 @@ impl AppState {
             mcp_server: Arc::new(RwLock::new(None)),
             caddy,
             cached_stats: Arc::new(RwLock::new(HashMap::new())),
+            cached_containers: Arc::new(RwLock::new(None)),
+            config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             ops: Arc::new(crate::ops::OpsRegistry::default()),
             client_checked: std::sync::Mutex::new(None),
             restart_policy_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -198,10 +211,35 @@ impl AppState {
         Ok(client)
     }
 
-    fn mark_client_checked(&self) {
+    /// Marks the active cached client as healthy right now (e.g. after a
+    /// successful Docker API call) so subsequent `get_client()` calls skip ping.
+    pub fn mark_client_healthy(&self) {
         if let Ok(mut g) = self.client_checked.lock() {
             *g = Some(std::time::Instant::now());
         }
+    }
+
+    fn mark_client_checked(&self) {
+        self.mark_client_healthy();
+    }
+
+    /// Returns a pooled client connected to the local bundled rootless engine
+    /// (independent of `active_endpoint`), reconnecting only when needed.
+    pub async fn get_local_client(&self) -> Result<DockerClient, String> {
+        if let Some(c) = self.local_client.read().await.clone() {
+            if c.is_healthy().await {
+                return Ok(c);
+            }
+        }
+        let socket = self.engine.socket();
+        let client = DockerClient::connect(Some(&socket))
+            .map_err(|e| format!("Docker daemon not reachable: {e}"))?;
+        client
+            .ping()
+            .await
+            .map_err(|e| format!("Docker daemon not reachable: {e}"))?;
+        *self.local_client.write().await = Some(client.clone());
+        Ok(client)
     }
 
     /// Stats for one container: the background monitor's sample when it has
@@ -258,6 +296,12 @@ impl AppState {
         if let Ok(mut guard) = self.client.try_write() {
             *guard = None;
         }
+        if let Ok(mut guard) = self.local_client.try_write() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.cached_containers.try_write() {
+            *guard = None;
+        }
         // Sampled stats belong to the endpoint they were read from. When the
         // lock is busy the monitor clears them on its next pass anyway.
         if let Ok(mut stats) = self.cached_stats.try_write() {
@@ -291,12 +335,17 @@ impl AppState {
 
     /// Persists the in-memory config to disk.
     ///
-    /// The write lock is held across the save. A snapshot taken under a read
-    /// lock could be overtaken by a later save, leaving the older copy on disk.
+    /// Serialized by `config_write_lock` so concurrent saves never overtake one
+    /// another on disk, while `self.config` is released before disk `fsync` so
+    /// readers never stall behind I/O.
     pub async fn save_config(&self) -> Result<(), String> {
-        let config = self.config.write().await;
-        let result = config.save().await.map_err(|e| e.to_string());
-        self.set_close_to_tray(config.close_to_tray);
+        let _write_guard = self.config_write_lock.lock().await;
+        let (snapshot, close_to_tray) = {
+            let config = self.config.read().await;
+            (config.clone(), config.close_to_tray)
+        };
+        let result = snapshot.save().await.map_err(|e| e.to_string());
+        self.set_close_to_tray(close_to_tray);
         result
     }
 
@@ -307,12 +356,16 @@ impl AppState {
         &self,
         change: impl FnOnce(&mut AppConfig) -> Result<T, String>,
     ) -> Result<T, String> {
-        let mut live = self.config.write().await;
-        let mut next = live.clone();
-        let out = change(&mut next)?;
+        let _write_guard = self.config_write_lock.lock().await;
+        let (next, out) = {
+            let live = self.config.read().await;
+            let mut next = live.clone();
+            let out = change(&mut next)?;
+            (next, out)
+        };
         next.save().await.map_err(|e| e.to_string())?;
         self.set_close_to_tray(next.close_to_tray);
-        *live = next;
+        *self.config.write().await = next;
         Ok(out)
     }
 

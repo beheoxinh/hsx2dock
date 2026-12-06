@@ -244,13 +244,38 @@ pub(crate) async fn list_kind_clusters_core(state: &AppState) -> Result<Vec<Kind
     Ok(list)
 }
 
+/// Lightweight cluster summary without expensive disk/node-size walks or
+/// per-cluster `kubectl` / `docker stats` probes.
+pub async fn list_kind_clusters_summary(state: &AppState) -> Result<Vec<KindCluster>, String> {
+    let gen = KIND_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if let Some(cached) = cached_kind_clusters(gen) {
+        return Ok(cached);
+    }
+    let list = list_kind_containers_grouped(state).await?;
+    if list.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut clusters: Vec<KindCluster> = futures_util::future::join_all(list.into_iter().map(
+        |(mut cluster, _)| async move {
+            cluster.has_kubeconfig = kubeconfig_has_context(&state.kind, &cluster.name).await;
+            cluster.host_mem_total_mb = host_memory_total_mb();
+            cluster
+        },
+    ))
+    .await;
+    clusters.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(clusters)
+}
+
 struct ClusterNodeRef {
     id: String,
     role: String,
     running: bool,
 }
 
-async fn list_kind_clusters_uncached(state: &AppState) -> Result<Vec<KindCluster>, String> {
+async fn list_kind_containers_grouped(
+    state: &AppState,
+) -> Result<Vec<(KindCluster, Vec<ClusterNodeRef>)>, String> {
     // kind targets the bundled engine even when a remote endpoint is active.
     let client = local_client(state).await?;
     // Docker's filter grammar: {"label": ["key"]} = "has this label key".
@@ -324,7 +349,15 @@ async fn list_kind_clusters_uncached(state: &AppState) -> Result<Vec<KindCluster
         }
     }
 
-    let mut list: Vec<(KindCluster, Vec<ClusterNodeRef>)> = map.into_values().collect();
+    Ok(map.into_values().collect())
+}
+
+async fn list_kind_clusters_uncached(state: &AppState) -> Result<Vec<KindCluster>, String> {
+    let mut list = list_kind_containers_grouped(state).await?;
+    if list.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = local_client(state).await?;
     // Clusters are enriched concurrently: each one does inspects plus two
     // kubectl execs, and one booting cluster must not delay the others.
     let stats = state.cached_stats.read().await.clone();
@@ -333,7 +366,7 @@ async fn list_kind_clusters_uncached(state: &AppState) -> Result<Vec<KindCluster
     // 60s cache never hit), and right after an image/volume prune the daemon
     // answers it only once the prune releases the layer store, so the
     // cluster list hung behind it. Node sizes come from a background pass.
-    let sizes = kind_node_sizes(&client).await;
+    let sizes = kind_node_sizes(&client, !list.is_empty()).await;
     futures_util::future::join_all(list.iter_mut().map(|(cluster, nodes)| {
         let client = &client;
         let stats = &stats;
@@ -380,11 +413,25 @@ static NODE_SIZES: std::sync::Mutex<Option<NodeSizesState>> = std::sync::Mutex::
 static NODE_SIZES_REFRESHING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+struct ResetFlagOnDrop(&'static std::sync::atomic::AtomicBool);
+
+impl Drop for ResetFlagOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// RW-layer sizes of kind node containers only, stale-while-revalidate: the
 /// list never waits on the size walk. A stale or missing entry starts one
 /// background refresh and the card shows the last known size meanwhile.
-async fn kind_node_sizes(client: &crate::docker::client::DockerClient) -> NodeSizes {
+async fn kind_node_sizes(
+    client: &crate::docker::client::DockerClient,
+    has_clusters: bool,
+) -> NodeSizes {
     use std::sync::atomic::Ordering;
+    if !has_clusters {
+        return NodeSizes::new();
+    }
     let (fresh, last) = {
         let guard = NODE_SIZES.lock().unwrap_or_else(|e| e.into_inner());
         match &*guard {
@@ -400,7 +447,8 @@ async fn kind_node_sizes(client: &crate::docker::client::DockerClient) -> NodeSi
     };
     if !fresh && !NODE_SIZES_REFRESHING.swap(true, Ordering::AcqRel) {
         let client = client.clone();
-        tokio::spawn(async move {
+        crate::runtime::spawn(async move {
+            let _reset_guard = ResetFlagOnDrop(&NODE_SIZES_REFRESHING);
             let filters: HashMap<String, Vec<String>> =
                 HashMap::from([("label".to_string(), vec![CLUSTER_LABEL.to_string()])]);
             let opts = bollard::query_parameters::ListContainersOptionsBuilder::default()
@@ -414,6 +462,15 @@ async fn kind_node_sizes(client: &crate::docker::client::DockerClient) -> NodeSi
             )
             .await;
             if let Ok(Ok(list)) = pass {
+                if list.is_empty() {
+                    let mut guard = NODE_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some(NodeSizesState {
+                        last_ok: Some(std::time::Instant::now()),
+                        last_err: None,
+                        sizes: NodeSizes::new(),
+                    });
+                    return;
+                }
                 // The RW layer is tiny: images, snapshots and container logs
                 // live in the node's containerd state dir on the host (the
                 // d_type bind mount), so that dir is what "disk" must count.
@@ -454,7 +511,6 @@ async fn kind_node_sizes(client: &crate::docker::client::DockerClient) -> NodeSi
                 let st = guard.get_or_insert_with(NodeSizesState::default);
                 st.last_err = Some(std::time::Instant::now());
             }
-            NODE_SIZES_REFRESHING.store(false, Ordering::Release);
         });
     }
     last
@@ -469,6 +525,9 @@ fn dir_allocated_bytes(root: &std::path::Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(root) else {
         return 0;
     };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
     let dev = meta.dev();
     let mut seen_inodes = std::collections::HashSet::new();
     let mut total = meta.blocks() * 512;
@@ -476,6 +535,10 @@ fn dir_allocated_bytes(root: &std::path::Path) -> u64 {
     while let Some(dir) = stack.pop() {
         let Ok(read) = std::fs::read_dir(&dir) else { continue };
         for entry in read.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
             let Ok(m) = entry.metadata() else { continue };
             if m.dev() != dev {
                 continue;
@@ -988,8 +1051,7 @@ pub(crate) fn docker_host_for(state: &AppState) -> String {
 pub(crate) async fn local_client(
     state: &AppState,
 ) -> Result<crate::docker::client::DockerClient, String> {
-    crate::docker::client::DockerClient::connect(Some(&state.engine.socket()))
-        .map_err(|e| format!("Docker daemon not reachable: {e}"))
+    state.get_local_client().await
 }
 
 #[tauri::command]
@@ -2083,10 +2145,25 @@ pub(crate) async fn kubectl_json(
     cluster: &str,
     args: &[&str],
 ) -> Result<serde_json::Value, String> {
+    let arc = kubectl_json_arc(state, cluster, args).await?;
+    Ok(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
+}
+
+/// Shared-reference variant of [`kubectl_json`]: cache hits bump an `Arc`
+/// refcount without deep-cloning large Kubernetes list payloads.
+pub(crate) async fn kubectl_json_arc(
+    state: &AppState,
+    cluster: &str,
+    args: &[&str],
+) -> Result<Arc<serde_json::Value>, String> {
     check_cluster_name(cluster)?;
     if args.first().copied() != Some("get") {
         let out = kubectl_raw(state, cluster, args).await?;
-        return extract_json(&out).ok_or_else(|| format!("bad kubectl JSON from {args:?}"));
+        let parsed = tokio::task::spawn_blocking(move || extract_json(&out))
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("bad kubectl JSON from {args:?}"))?;
+        return Ok(Arc::new(parsed));
     }
     // The monitor asks for the same listing from several commands at once
     // (summary and pods both read every pod each tick). Identical reads share
@@ -2106,14 +2183,16 @@ pub(crate) async fn kubectl_json(
     }
     let gen = kubectl_read_gen(cluster);
     let out = kubectl_raw(state, cluster, args).await?;
-    let parsed = tokio::task::spawn_blocking(move || extract_json(&out))
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("bad kubectl JSON from {args:?}"))?;
+    let parsed = Arc::new(
+        tokio::task::spawn_blocking(move || extract_json(&out))
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("bad kubectl JSON from {args:?}"))?,
+    );
     let mut cache = kubectl_read_cache().lock().unwrap_or_else(|e| e.into_inner());
     cache.entries.retain(|_, (at, _)| at.elapsed() < KUBECTL_READ_TTL * 4);
     if cache.gens.get(cluster).copied().unwrap_or(0) == gen {
-        cache.entries.insert(key, (std::time::Instant::now(), parsed.clone()));
+        cache.entries.insert(key, (std::time::Instant::now(), Arc::clone(&parsed)));
     }
     Ok(parsed)
 }
@@ -2123,7 +2202,7 @@ const KUBECTL_READ_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Default)]
 struct KubectlReadCache {
-    entries: HashMap<String, (std::time::Instant, serde_json::Value)>,
+    entries: HashMap<String, (std::time::Instant, Arc<serde_json::Value>)>,
     gens: HashMap<String, u64>,
 }
 
@@ -2151,13 +2230,13 @@ fn kubectl_read_gen(cluster: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn cached_kubectl_read(key: &str) -> Option<serde_json::Value> {
+fn cached_kubectl_read(key: &str) -> Option<Arc<serde_json::Value>> {
     let cache = kubectl_read_cache().lock().unwrap_or_else(|e| e.into_inner());
     cache
         .entries
         .get(key)
         .filter(|(at, _)| at.elapsed() < KUBECTL_READ_TTL)
-        .map(|(_, v)| v.clone())
+        .map(|(_, v)| Arc::clone(v))
 }
 
 /// Drops every cached read of `cluster` (after a write, or a delete).
@@ -2615,7 +2694,7 @@ pub(crate) async fn get_cluster_jobs_core(
     if !matches!(resource, "jobs" | "cronjobs") {
         return Err(format!("unsupported job resource '{resource}'"));
     }
-    let v = kubectl_json(
+    let v = kubectl_json_arc(
         state,
         &cluster,
         &["get", resource, "--all-namespaces", "-o", "json"],
@@ -2847,7 +2926,7 @@ pub(crate) async fn get_cluster_nodes_core(
     state: &AppState,
     cluster: String,
 ) -> Result<Vec<K8sNodeInfo>, String> {
-    let v = kubectl_json(state, &cluster, &["get", "nodes", "-o", "json"]).await?;
+    let v = kubectl_json_arc(state, &cluster, &["get", "nodes", "-o", "json"]).await?;
     Ok(parse_nodes(&v))
 }
 
@@ -2937,7 +3016,7 @@ pub(crate) async fn get_cluster_pods_core(
     cluster: String,
     namespace: Option<String>,
 ) -> Result<Vec<K8sPodInfo>, String> {
-    let v = kubectl_json(
+    let v = kubectl_json_arc(
         state,
         &cluster,
         &["get", "pods", "--all-namespaces", "-o", "json"],
@@ -2963,7 +3042,7 @@ pub(crate) async fn get_cluster_events_core(
     state: &AppState,
     cluster: String,
 ) -> Result<Vec<K8sEventInfo>, String> {
-    let v = kubectl_json(
+    let v = kubectl_json_arc(
         state,
         &cluster,
         &[
@@ -2996,7 +3075,7 @@ pub(crate) async fn get_cluster_workloads_core(
     state: &AppState,
     cluster: String,
 ) -> Result<Vec<K8sWorkloadInfo>, String> {
-    let v = kubectl_json(
+    let v = kubectl_json_arc(
         state,
         &cluster,
         &[
@@ -3029,18 +3108,18 @@ pub(crate) async fn get_cluster_metrics_core(
     // error. NOTE: `kubectl top` only prints a table — it has no `-o json`
     // flag at all — so asking it for JSON fails even with a healthy
     // metrics-server. The Metrics API returns the same data as real JSON.
-    let nodes_res = kubectl_json(
-        state,
-        &cluster,
-        &["get", "--raw", "/apis/metrics.k8s.io/v1beta1/nodes"],
-    )
-    .await;
-    let pods_res = kubectl_json(
-        state,
-        &cluster,
-        &["get", "--raw", "/apis/metrics.k8s.io/v1beta1/pods"],
-    )
-    .await;
+    let (nodes_res, pods_res) = tokio::join!(
+        kubectl_json_arc(
+            state,
+            &cluster,
+            &["get", "--raw", "/apis/metrics.k8s.io/v1beta1/nodes"],
+        ),
+        kubectl_json_arc(
+            state,
+            &cluster,
+            &["get", "--raw", "/apis/metrics.k8s.io/v1beta1/pods"],
+        ),
+    );
     let error = match (&nodes_res, &pods_res) {
         (Err(a), Err(b)) => Some(format!("{a}; {b}")),
         (Err(a), Ok(_)) => Some(a.clone()),
@@ -3049,10 +3128,13 @@ pub(crate) async fn get_cluster_metrics_core(
     };
     Ok(K8sMetrics {
         nodes: nodes_res
-            .as_ref()
+            .as_deref()
             .map(parse_node_metrics)
             .unwrap_or_default(),
-        pods: pods_res.as_ref().map(parse_pod_metrics).unwrap_or_default(),
+        pods: pods_res
+            .as_deref()
+            .map(parse_pod_metrics)
+            .unwrap_or_default(),
         error,
     })
 }
@@ -3070,10 +3152,16 @@ pub(crate) async fn get_cluster_summary_core(
     state: &AppState,
     cluster: String,
 ) -> Result<K8sClusterSummary, String> {
-    let ver = kubectl_json(state, &cluster, &["version", "-o", "json"])
-        .await
-        .unwrap_or(serde_json::json!({}));
-    let server = ver.get("serverVersion").unwrap_or(&ver);
+    let (ver_res, ready_res, pods_res, nodes_res, ns_res) = tokio::join!(
+        kubectl_json_arc(state, &cluster, &["version", "-o", "json"]),
+        kubectl_raw(state, &cluster, &["get", "--raw", "/readyz?verbose"]),
+        kubectl_json_arc(state, &cluster, &["get", "pods", "--all-namespaces", "-o", "json"]),
+        kubectl_json_arc(state, &cluster, &["get", "nodes", "-o", "json"]),
+        kubectl_json_arc(state, &cluster, &["get", "namespaces", "-o", "json"]),
+    );
+
+    let ver = ver_res.unwrap_or_else(|_| Arc::new(serde_json::json!({})));
+    let server = ver.get("serverVersion").unwrap_or(&*ver);
     let git_version = server
         .get("gitVersion")
         .and_then(|v| v.as_str())
@@ -3087,20 +3175,13 @@ pub(crate) async fn get_cluster_summary_core(
 
     // /readyz is plain text: non-verbose = "ok" or a failure list; verbose
     // = one `[+]check ok` / `[-]check failed: …` line per check.
-    let (ready, ready_message) =
-        match kubectl_raw(state, &cluster, &["get", "--raw", "/readyz?verbose"]).await {
-            Ok(out) => readyz_verdict(&out),
-            Err(e) => (false, Some(e)),
-        };
+    let (ready, ready_message) = match ready_res {
+        Ok(out) => readyz_verdict(&out),
+        Err(e) => (false, Some(e)),
+    };
 
     let mut errors: Vec<String> = Vec::new();
-    let pods = match kubectl_json(
-        state,
-        &cluster,
-        &["get", "pods", "--all-namespaces", "-o", "json"],
-    )
-    .await
-    {
+    let pods = match pods_res {
         Ok(v) => parse_pods(&v),
         Err(e) => {
             errors.push(format!("pods: {e}"));
@@ -3121,7 +3202,7 @@ pub(crate) async fn get_cluster_summary_core(
         }
     }
 
-    let nodes = match kubectl_json(state, &cluster, &["get", "nodes", "-o", "json"]).await {
+    let nodes = match nodes_res {
         Ok(v) => parse_nodes(&v),
         Err(e) => {
             errors.push(format!("nodes: {e}"));
@@ -3130,27 +3211,26 @@ pub(crate) async fn get_cluster_summary_core(
     };
     let ready_nodes = nodes.iter().filter(|n| n.ready).count();
 
-    let namespace_count =
-        match kubectl_json(state, &cluster, &["get", "namespaces", "-o", "json"]).await {
-            Ok(v) => v
-                .get("items")
-                .and_then(|i| i.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter(|n| {
-                            n.get("status")
-                                .and_then(|s| s.get("phase"))
-                                .and_then(|p| p.as_str())
-                                == Some("Active")
-                        })
-                        .count()
-                })
-                .unwrap_or(0),
-            Err(e) => {
-                errors.push(format!("namespaces: {e}"));
-                0
-            }
-        };
+    let namespace_count = match ns_res {
+        Ok(v) => v
+            .get("items")
+            .and_then(|i| i.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter(|n| {
+                        n.get("status")
+                            .and_then(|s| s.get("phase"))
+                            .and_then(|p| p.as_str())
+                            == Some("Active")
+                    })
+                    .count()
+            })
+            .unwrap_or(0),
+        Err(e) => {
+            errors.push(format!("namespaces: {e}"));
+            0
+        }
+    };
 
     Ok(K8sClusterSummary {
         git_version,
@@ -3411,7 +3491,7 @@ async fn metrics_service_selector(
     service: Option<&str>,
 ) -> Option<serde_json::Value> {
     let service = service?;
-    let svc = kubectl_json(
+    let svc = kubectl_json_arc(
         state,
         cluster,
         &["get", "service", service, "-n", namespace, "-o", "json"],
@@ -3433,7 +3513,7 @@ async fn metrics_pods(
     selector: Option<&str>,
 ) -> Vec<MetricsPodStatus> {
     if let Some(selector) = selector {
-        if let Ok(v) = kubectl_json(
+        if let Ok(v) = kubectl_json_arc(
             state,
             cluster,
             &["get", "pods", "-n", namespace, "-l", selector, "-o", "json"],
@@ -3446,7 +3526,7 @@ async fn metrics_pods(
             }
         }
     }
-    if let Ok(v) = kubectl_json(
+    if let Ok(v) = kubectl_json_arc(
         state,
         cluster,
         &[
@@ -3467,7 +3547,7 @@ async fn metrics_pods(
             return pods;
         }
     }
-    let Ok(v) = kubectl_json(
+    let Ok(v) = kubectl_json_arc(
         state,
         cluster,
         &["get", "pods", "-n", namespace, "-o", "json"],
@@ -3498,15 +3578,31 @@ pub(crate) async fn read_metrics_status(
     state: &AppState,
     cluster: &str,
 ) -> Result<MetricsServerStatus, String> {
-    let apiservice = kubectl_json(
-        state,
-        cluster,
-        &["get", "apiservice", "v1beta1.metrics.k8s.io", "-o", "json"],
-    )
-    .await
-    .ok();
+    let (apiservice_res, classic_res) = tokio::join!(
+        kubectl_json_arc(
+            state,
+            cluster,
+            &["get", "apiservice", "v1beta1.metrics.k8s.io", "-o", "json"],
+        ),
+        kubectl_json_arc(
+            state,
+            cluster,
+            &[
+                "get",
+                "deployment",
+                "metrics-server",
+                "-n",
+                "kube-system",
+                "-o",
+                "json",
+            ],
+        ),
+    );
+    let apiservice = apiservice_res.ok();
     let apiservice_found = apiservice.is_some();
-    let apiservice_available = apiservice.as_ref().and_then(apiservice_available_condition);
+    let apiservice_available = apiservice
+        .as_deref()
+        .and_then(apiservice_available_condition);
 
     // Namespace/name the APIService points at; Helm installs can move it.
     let service_ns = apiservice
@@ -3523,22 +3619,9 @@ pub(crate) async fn read_metrics_status(
 
     // 1. Classic manifest name first — cheapest, covers the normal case.
     let mut workload_ns = "kube-system".to_string();
-    let classic = kubectl_json(
-        state,
-        cluster,
-        &[
-            "get",
-            "deployment",
-            "metrics-server",
-            "-n",
-            "kube-system",
-            "-o",
-            "json",
-        ],
-    )
-    .await
-    .ok();
-    let mut deployment = classic;
+    let mut deployment = classic_res
+        .ok()
+        .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()));
     let mut workload = deployment
         .as_ref()
         .map(|_| "kube-system/metrics-server".to_string());
@@ -3552,7 +3635,7 @@ pub(crate) async fn read_metrics_status(
             metrics_service_selector(state, cluster, &service_ns, service_name.as_deref()).await
         {
             if let Some(want) = selector_arg(&selector) {
-                if let Ok(list) = kubectl_json(
+                if let Ok(list) = kubectl_json_arc(
                     state,
                     cluster,
                     &[
@@ -3600,7 +3683,15 @@ pub(crate) async fn read_metrics_status(
         .as_ref()
         .and_then(|d| d.pointer("/spec/selector"))
         .and_then(selector_arg);
-    let pods = metrics_pods(state, cluster, &workload_ns, selector.as_deref()).await;
+    let (pods, top_works_res) = tokio::join!(
+        metrics_pods(state, cluster, &workload_ns, selector.as_deref()),
+        kubectl_json_arc(
+            state,
+            cluster,
+            &["get", "--raw", "/apis/metrics.k8s.io/v1beta1/nodes"],
+        ),
+    );
+    let top_works = top_works_res.is_ok();
 
     let desired_replicas = deployment
         .as_ref()
@@ -3625,15 +3716,6 @@ pub(crate) async fn read_metrics_status(
     let kubelet_insecure_tls = deployment
         .as_ref()
         .map(|d| deployment_has_arg(d, "--kubelet-insecure-tls"));
-    // Measured through the same endpoint the monitoring UI reads, so "top
-    // works" and "usage shows up" can never disagree.
-    let top_works = kubectl_json(
-        state,
-        cluster,
-        &["get", "--raw", "/apis/metrics.k8s.io/v1beta1/nodes"],
-    )
-    .await
-    .is_ok();
     let message = diagnose_metrics(
         true,
         ready,
@@ -3704,7 +3786,7 @@ pub(crate) async fn install_metrics_server_core(
 
     // Only patch when the flag is missing: a second `add` would append a
     // duplicate argument on every re-install.
-    let deployment = kubectl_json(
+    let deployment = kubectl_json_arc(
         state,
         &cluster,
         &[
@@ -3754,7 +3836,7 @@ pub(crate) async fn install_metrics_server_core(
 
     // metrics-server needs one scrape cycle before the Metrics API answers.
     for _ in 0..12 {
-        if kubectl_json(
+        if kubectl_json_arc(
             state,
             &cluster,
             &["get", "--raw", "/apis/metrics.k8s.io/v1beta1/nodes"],
@@ -4477,7 +4559,7 @@ pub(crate) async fn get_resource_events_core(
     k8s_name_check(&name)?;
     k8s_name_check(&namespace)?;
     let selector = format!("involvedObject.name={name}");
-    let v = match kubectl_json(
+    let v = match kubectl_json_arc(
         state,
         &cluster,
         &[
@@ -4502,21 +4584,28 @@ pub(crate) async fn get_resource_events_core(
         // other failure (a timeout, an unreachable cluster) is returned as is:
         // retrying it without the selector would only double the wait.
         Err(e) if selector_unsupported(&e) => {
-            let mut all = kubectl_json(
+            let all = kubectl_json_arc(
                 state,
                 &cluster,
                 &["get", "events", "-n", &namespace, "-o", "json"],
             )
             .await?;
-            if let Some(items) = all.get_mut("items").and_then(|i| i.as_array_mut()) {
-                items.retain(|e| {
-                    e.get("involvedObject")
-                        .and_then(|o| o.get("name"))
-                        .and_then(|n| n.as_str())
-                        == Some(name.as_str())
-                });
-            }
-            all
+            let items: Vec<serde_json::Value> = all
+                .get("items")
+                .and_then(|i| i.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|e| {
+                            e.get("involvedObject")
+                                .and_then(|o| o.get("name"))
+                                .and_then(|n| n.as_str())
+                                == Some(name.as_str())
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            Arc::new(serde_json::json!({ "items": items }))
         }
         Err(e) => return Err(e),
     };
@@ -5091,21 +5180,31 @@ pub(crate) async fn get_cluster_config_resources_core(
     include_secrets: Option<bool>,
 ) -> Result<Vec<K8sConfigInfo>, String> {
     let mut out = Vec::new();
-    let cm = kubectl_json(
-        state,
-        &cluster,
-        &["get", "configmaps", "--all-namespaces", "-o", "json"],
-    )
-    .await?;
-    out.extend(parse_config_resources(&cm, "ConfigMap"));
     if include_secrets.unwrap_or(true) {
-        let sec = kubectl_json(
+        let (cm_res, sec_res) = tokio::join!(
+            kubectl_json_arc(
+                state,
+                &cluster,
+                &["get", "configmaps", "--all-namespaces", "-o", "json"],
+            ),
+            kubectl_json_arc(
+                state,
+                &cluster,
+                &["get", "secrets", "--all-namespaces", "-o", "json"],
+            ),
+        );
+        let cm = cm_res?;
+        let sec = sec_res?;
+        out.extend(parse_config_resources(&cm, "ConfigMap"));
+        out.extend(parse_config_resources(&sec, "Secret"));
+    } else {
+        let cm = kubectl_json_arc(
             state,
             &cluster,
-            &["get", "secrets", "--all-namespaces", "-o", "json"],
+            &["get", "configmaps", "--all-namespaces", "-o", "json"],
         )
         .await?;
-        out.extend(parse_config_resources(&sec, "Secret"));
+        out.extend(parse_config_resources(&cm, "ConfigMap"));
     }
     Ok(out)
 }
@@ -5123,7 +5222,7 @@ pub(crate) async fn get_cluster_pvcs_core(
     state: &AppState,
     cluster: String,
 ) -> Result<Vec<K8sPvcInfo>, String> {
-    let v = kubectl_json(
+    let v = kubectl_json_arc(
         state,
         &cluster,
         &[
@@ -5352,7 +5451,7 @@ pub(crate) async fn get_cluster_namespaces_core(
     state: &AppState,
     cluster: String,
 ) -> Result<Vec<K8sNamespaceInfo>, String> {
-    let v = kubectl_json(state, &cluster, &["get", "namespaces", "-o", "json"]).await?;
+    let v = kubectl_json_arc(state, &cluster, &["get", "namespaces", "-o", "json"]).await?;
     Ok(parse_namespaces(&v))
 }
 
@@ -5369,7 +5468,7 @@ pub(crate) async fn get_cluster_ingresses_core(
     state: &AppState,
     cluster: String,
 ) -> Result<Vec<K8sIngressInfo>, String> {
-    let v = kubectl_json(
+    let v = kubectl_json_arc(
         state,
         &cluster,
         &["get", "ingresses", "--all-namespaces", "-o", "json"],
@@ -5391,7 +5490,7 @@ pub(crate) async fn get_cluster_pvs_core(
     state: &AppState,
     cluster: String,
 ) -> Result<Vec<K8sPvInfo>, String> {
-    let v = kubectl_json(state, &cluster, &["get", "persistentvolumes", "-o", "json"]).await?;
+    let v = kubectl_json_arc(state, &cluster, &["get", "persistentvolumes", "-o", "json"]).await?;
     Ok(parse_pvs(&v))
 }
 

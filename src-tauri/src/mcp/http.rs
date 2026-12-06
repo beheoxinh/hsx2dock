@@ -215,7 +215,7 @@ pub async fn start(
                     )
                 })?;
                 let app = state.ops.app();
-                Ok(McpServer::new(state, app))
+                Ok(McpServer::new(state, app).with_shared_state(true))
             }
         },
         // rmcp ends a session after `keep_alive` without traffic, even while a

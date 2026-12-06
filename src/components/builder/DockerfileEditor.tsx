@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef } from "react";
-import { highlightDockerfile, type TokenKind } from "../../lib/dockerfileHighlight";
+import { tokenizeDockerfileLine, type Token, type TokenKind } from "../../lib/dockerfileHighlight";
 import type { LintSeverity } from "../../types";
 import { cn } from "../../lib/utils";
 import { useTranslation } from "../../i18n";
@@ -23,6 +23,36 @@ const MARK_CLASS: Record<LintSeverity, string> = {
   warning: "bg-amber-400",
   info: "bg-sky-400",
 };
+
+/** Bounded LRU cache for per-line Dockerfile tokenization so edits only tokenize changed lines. */
+const LINE_TOKEN_CACHE_MAX = 1000;
+const lineTokenCache = new Map<string, Token[]>();
+
+function tokenizeLineCached(line: string): Token[] {
+  const hit = lineTokenCache.get(line);
+  if (hit !== undefined) {
+    lineTokenCache.delete(line);
+    lineTokenCache.set(line, hit);
+    return hit;
+  }
+  const tokens = tokenizeDockerfileLine(line);
+  if (lineTokenCache.size >= LINE_TOKEN_CACHE_MAX) {
+    const oldest = lineTokenCache.keys().next().value;
+    if (oldest !== undefined) lineTokenCache.delete(oldest);
+  }
+  lineTokenCache.set(line, tokens);
+  return tokens;
+}
+
+const HighlightedLine = React.memo<{ tokens: Token[] }>(({ tokens }) => (
+  <div className="h-5">
+    {tokens.map((tok, j) => (
+      <span key={j} className={TOKEN_CLASS[tok.kind]}>
+        {tok.text}
+      </span>
+    ))}
+  </div>
+));
 
 export interface EditorMarker {
   line: number;
@@ -65,8 +95,8 @@ export const DockerfileEditor: React.FC<{
   const normalizedValue = useMemo(() => value.replace(/\r\n?/g, "\n"), [value]);
   const lines = useMemo(() => normalizedValue.split("\n"), [normalizedValue]);
   const tokens = useMemo(
-    () => (language === "dockerfile" ? highlightDockerfile(normalizedValue) : null),
-    [normalizedValue, language]
+    () => (language === "dockerfile" ? lines.map(tokenizeLineCached) : null),
+    [lines, language]
   );
   const markAt = useMemo(() => {
     const m = new Map<number, LintSeverity>();
@@ -137,17 +167,13 @@ export const DockerfileEditor: React.FC<{
       </div>
       <div className="relative min-h-full w-max min-w-full">
         <div aria-hidden className="pointer-events-none whitespace-pre px-2">
-          {lines.map((line, i) => (
-            <div key={i} className="h-5">
-              {tokens
-                ? tokens[i].map((tok, j) => (
-                    <span key={j} className={TOKEN_CLASS[tok.kind]}>
-                      {tok.text}
-                    </span>
-                  ))
-                : <span className="text-zinc-200">{line}</span>}
-            </div>
-          ))}
+          {tokens
+            ? tokens.map((lineTokens, i) => <HighlightedLine key={i} tokens={lineTokens} />)
+            : lines.map((line, i) => (
+                <div key={i} className="h-5">
+                  <span className="text-zinc-200">{line}</span>
+                </div>
+              ))}
         </div>
         <textarea
           ref={taRef}

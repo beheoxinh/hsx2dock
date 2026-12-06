@@ -48,6 +48,21 @@ pub fn terminate_tracked(grace: Duration) -> usize {
     terminate(&snapshot(), snapshot, grace)
 }
 
+/// Backoff ceiling for process/pipe polling loops.
+const MAX_POLL_INTERVAL: Duration = Duration::from_millis(160);
+
+/// Sleeps for `*delay` (clamped to `deadline`) and doubles `*delay` up to `MAX_POLL_INTERVAL`.
+/// Returns `false` if `deadline` has already been reached.
+fn sleep_backoff(delay: &mut Duration, deadline: Instant) -> bool {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    std::thread::sleep((*delay).min(remaining));
+    *delay = (*delay * 2).min(MAX_POLL_INTERVAL);
+    true
+}
+
 /// `pids` get SIGTERM; `remaining` reports which are still running and is
 /// polled until empty or `grace` runs out, then those get SIGKILL.
 #[cfg(target_os = "linux")]
@@ -56,9 +71,8 @@ fn terminate(pids: &[u32], remaining: impl Fn() -> Vec<u32>, grace: Duration) ->
         unsafe { libc::kill(*pid as i32, libc::SIGTERM) };
     }
     let deadline = Instant::now() + grace;
-    while Instant::now() < deadline && !remaining().is_empty() {
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let mut poll_delay = Duration::from_millis(10);
+    while !remaining().is_empty() && sleep_backoff(&mut poll_delay, deadline) {}
     for pid in remaining() {
         unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     }
@@ -129,11 +143,12 @@ pub fn output_with_timeout(
     let (out_buf, out_t) = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let (err_buf, err_t) = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let deadline = Instant::now() + limit;
+    let mut poll_delay = Duration::from_millis(10);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if Instant::now() >= deadline {
+        if !sleep_backoff(&mut poll_delay, deadline) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(std::io::Error::new(
@@ -141,15 +156,13 @@ pub fn output_with_timeout(
                 format!("`{label}` did not finish within {}s and was stopped", limit.as_secs()),
             ));
         }
-        std::thread::sleep(Duration::from_millis(50));
     };
     // The child is gone; whatever it wrote is already in the pipe. Give the
     // readers a moment to reach EOF, then take what arrived and let a reader
     // still held open by a leftover process end on its own.
     let grace = Instant::now() + DRAIN_GRACE;
-    while !(out_t.is_finished() && err_t.is_finished()) && Instant::now() < grace {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let mut drain_delay = Duration::from_millis(10);
+    while !(out_t.is_finished() && err_t.is_finished()) && sleep_backoff(&mut drain_delay, grace) {}
     let take = |buf: &Sink| std::mem::take(&mut *buf.lock().unwrap_or_else(|e| e.into_inner()));
     Ok(Output {
         status,

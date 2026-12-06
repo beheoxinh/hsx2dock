@@ -100,6 +100,7 @@ export interface ClusterCardProps {
 
 /** Forward states that still carry traffic or are on their way to doing so. */
 const LIVE_FORWARD_STATES = new Set(["active", "reconnecting", "starting"]);
+const EMPTY_SERIES: number[] = [];
 
 /** Status icon colours: the icon before the name is the status indicator. */
 const STATE_STYLE: Record<ClusterHealthState, { icon: string; box: string }> = {
@@ -168,7 +169,7 @@ const StatTile: React.FC<{
   data: number[];
   max?: number;
   live: boolean;
-}> = ({ label, value, sub, title, color, data, max, live }) => (
+}> = React.memo(({ label, value, sub, title, color, data, max, live }) => (
   <div
     title={title}
     className={cn(
@@ -181,9 +182,9 @@ const StatTile: React.FC<{
       <span className="text-sm font-mono font-semibold text-white shrink-0 tabular-nums">{value}</span>
     </div>
     <div className="h-4 text-[10px] font-mono text-zinc-500 truncate">{sub ?? ""}</div>
-    <ClusterSparkline data={live ? data : []} color={color} max={max} heightClass="mt-auto h-8" />
+    <ClusterSparkline data={live ? data : EMPTY_SERIES} color={color} max={max} heightClass="mt-auto h-8" />
   </div>
-);
+));
 
 /** One cell of the info panel; borders between cells come from the parent. */
 const InfoCell: React.FC<{
@@ -204,7 +205,7 @@ const InfoCell: React.FC<{
  *  - body: a fixed-width info panel beside a 4 → 2 → 1 grid of resource charts;
  *  - footer: the action buttons.
  */
-export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
+export const ClusterCard: React.FC<ClusterCardProps> = React.memo((props) => {
   const {
     cluster: c,
     prefs,
@@ -606,7 +607,7 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
                 : undefined
             }
             color="#34d399"
-            data={history?.pods ?? []}
+            data={history?.pods ?? EMPTY_SERIES}
             max={Math.max(1, c.pod_count ?? 1)}
             live={live}
           />
@@ -616,7 +617,7 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
             sub={running ? t("kubernetes.card.cpuSub") : undefined}
             title={t("kubernetes.card.cpuTitle")}
             color="#60a5fa"
-            data={history?.cpu ?? []}
+            data={history?.cpu ?? EMPTY_SERIES}
             live={running}
           />
           <StatTile
@@ -630,7 +631,7 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
                   : undefined
             }
             color="#a78bfa"
-            data={history?.mem ?? []}
+            data={history?.mem ?? EMPTY_SERIES}
             live={running}
           />
           <StatTile
@@ -639,7 +640,7 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
             sub={disk != null && disk > 0 ? t("kubernetes.card.diskSub") : undefined}
             title={t("kubernetes.card.diskTitle")}
             color="#f59e0b"
-            data={history?.disk ?? []}
+            data={history?.disk ?? EMPTY_SERIES}
             live={disk != null && disk > 0}
           />
         </div>
@@ -771,4 +772,4 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
       )}
     </Card>
   );
-};
+});

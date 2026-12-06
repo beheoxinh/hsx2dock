@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 
@@ -103,7 +103,7 @@ const REMOTE_TTL: Duration = Duration::from_secs(15 * 60);
 /// Failed lookups are cached only briefly so transient network/rate errors recover quickly.
 const REMOTE_ERR_TTL: Duration = Duration::from_secs(60);
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(20);
-const IMAGE_CHECK_CONCURRENCY: usize = 6;
+const IMAGE_CHECK_CONCURRENCY: usize = 4;
 
 type RemoteCache = HashMap<String, (Instant, Result<String, String>)>;
 static REMOTE_DIGESTS: LazyLock<Mutex<RemoteCache>> = LazyLock::new(Default::default);
@@ -204,42 +204,42 @@ pub async fn compose_image_updates(
     let force = force.unwrap_or(false);
 
     // Deduplicate unique non-build images across services in this project and
-    // query them concurrently with a bounded semaphore.
+    // query them concurrently with bounded concurrency.
     let mut unique_images: Vec<String> = Vec::new();
     for spec in &model.services {
         if !spec.image.is_empty() && !spec.build && !unique_images.contains(&spec.image) {
             unique_images.push(spec.image.clone());
         }
     }
-    let sem = Arc::new(tokio::sync::Semaphore::new(IMAGE_CHECK_CONCURRENCY));
     let state_ref = state.inner().clone();
-    let checks = join_all(unique_images.into_iter().map(|image| {
-        let sem = sem.clone();
-        let docker = docker.clone();
-        let state = state_ref.clone();
-        async move {
-            let _permit = sem.acquire_owned().await.ok();
-            let outcome = match docker.inspect_image(&image).await {
-                Err(_) => ImageCheckOutcome::Missing,
-                Ok(i) => {
-                    let local = i.repo_digests.unwrap_or_default();
-                    let local_digest = local
-                        .first()
-                        .and_then(|d| d.rsplit_once('@').map(|(_, h)| h.to_string()))
-                        .unwrap_or_default();
-                    if local.is_empty() {
-                        ImageCheckOutcome::Local
-                    } else {
-                        let remote = remote_digest(&state, &docker, &image, force).await;
-                        let matched = remote.as_ref().is_ok_and(|r| compare_digests(&local, r));
-                        ImageCheckOutcome::Resolved { local_digest, remote, matched }
+    let checks = stream::iter(unique_images)
+        .map(|image| {
+            let docker = docker.clone();
+            let state = state_ref.clone();
+            async move {
+                let outcome = match docker.inspect_image(&image).await {
+                    Err(_) => ImageCheckOutcome::Missing,
+                    Ok(i) => {
+                        let local = i.repo_digests.unwrap_or_default();
+                        let local_digest = local
+                            .first()
+                            .and_then(|d| d.rsplit_once('@').map(|(_, h)| h.to_string()))
+                            .unwrap_or_default();
+                        if local.is_empty() {
+                            ImageCheckOutcome::Local
+                        } else {
+                            let remote = remote_digest(&state, &docker, &image, force).await;
+                            let matched = remote.as_ref().is_ok_and(|r| compare_digests(&local, r));
+                            ImageCheckOutcome::Resolved { local_digest, remote, matched }
+                        }
                     }
-                }
-            };
-            (image, outcome)
-        }
-    }))
-    .await;
+                };
+                (image, outcome)
+            }
+        })
+        .buffer_unordered(IMAGE_CHECK_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
     let by_image: HashMap<String, ImageCheckOutcome> = checks.into_iter().collect();
 
     let mut out = Vec::new();
@@ -1404,129 +1404,138 @@ pub fn render_compose(project: &str, containers: &[ContainerShape]) -> String {
 /// Reads containers into [`ContainerShape`]s, leaving out what the image
 /// already sets (env, command, labels) so the file stays short.
 async fn shapes(docker: &bollard::Docker, ids: &[String]) -> Result<Vec<ContainerShape>, String> {
-    let mut out = Vec::new();
-    for id in ids {
-        let c = docker.inspect_container(id, None).await.map_err(|e| format!("{id}: {e}"))?;
-        let cfg = c.config.clone().unwrap_or_default();
-        let image = cfg.image.clone().unwrap_or_default();
-        let img_cfg = docker.inspect_image(&image).await.ok().and_then(|i| i.config).unwrap_or_default();
-        let img_env = img_cfg.env.unwrap_or_default();
-        let img_labels = img_cfg.labels.unwrap_or_default();
-        let mut shape = ContainerShape {
-            name: c.name.clone().unwrap_or_default().trim_start_matches('/').to_string(),
-            image,
-            ..Default::default()
-        };
-        let cmd = cfg.cmd.clone().unwrap_or_default();
-        if cmd != img_cfg.cmd.unwrap_or_default() {
-            shape.command = cmd;
-        }
-        let ep = cfg.entrypoint.clone().unwrap_or_default();
-        if ep != img_cfg.entrypoint.unwrap_or_default() {
-            shape.entrypoint = ep;
-        }
-        shape.env = cfg.env.clone().unwrap_or_default().into_iter().filter(|e| !img_env.contains(e)).collect();
-        let wd = cfg.working_dir.clone().unwrap_or_default();
-        if wd != img_cfg.working_dir.unwrap_or_default() {
-            shape.working_dir = wd;
-        }
-        let user = cfg.user.clone().unwrap_or_default();
-        if user != img_cfg.user.unwrap_or_default() {
-            shape.user = user;
-        }
-        shape.labels = cfg
-            .labels
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(k, v)| !k.starts_with("com.docker.") && !k.starts_with("org.opencontainers.") && img_labels.get(k) != Some(v))
-            .collect();
-        let mut tmpfs_paths: BTreeSet<String> = BTreeSet::new();
-        if let Some(hc) = &c.host_config {
-            if let Some(rp) = hc.restart_policy.as_ref().and_then(|r| r.name) {
-                shape.restart = serde_json::to_value(rp).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    let owned: Vec<(usize, String)> = ids.iter().cloned().enumerate().collect();
+    let results: Vec<Result<(usize, ContainerShape), String>> = stream::iter(owned)
+        .map(|(idx, id)| {
+            let docker = docker.clone();
+            async move {
+                let c = docker.inspect_container(&id, None).await.map_err(|e| format!("{id}: {e}"))?;
+            let cfg = c.config.clone().unwrap_or_default();
+            let image = cfg.image.clone().unwrap_or_default();
+            let img_cfg = docker.inspect_image(&image).await.ok().and_then(|i| i.config).unwrap_or_default();
+            let img_env = img_cfg.env.unwrap_or_default();
+            let img_labels = img_cfg.labels.unwrap_or_default();
+            let mut shape = ContainerShape {
+                name: c.name.clone().unwrap_or_default().trim_start_matches('/').to_string(),
+                image,
+                ..Default::default()
+            };
+            let cmd = cfg.cmd.clone().unwrap_or_default();
+            if cmd != img_cfg.cmd.unwrap_or_default() {
+                shape.command = cmd;
             }
-            if let Some(nm) = hc.network_mode.as_deref().map(str::trim) {
-                if nm == "host" || nm == "none" || nm.starts_with("container:") {
-                    shape.network_mode = nm.to_string();
+            let ep = cfg.entrypoint.clone().unwrap_or_default();
+            if ep != img_cfg.entrypoint.unwrap_or_default() {
+                shape.entrypoint = ep;
+            }
+            shape.env = cfg.env.clone().unwrap_or_default().into_iter().filter(|e| !img_env.contains(e)).collect();
+            let wd = cfg.working_dir.clone().unwrap_or_default();
+            if wd != img_cfg.working_dir.unwrap_or_default() {
+                shape.working_dir = wd;
+            }
+            let user = cfg.user.clone().unwrap_or_default();
+            if user != img_cfg.user.unwrap_or_default() {
+                shape.user = user;
+            }
+            shape.labels = cfg
+                .labels
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(k, v)| !k.starts_with("com.docker.") && !k.starts_with("org.opencontainers.") && img_labels.get(k) != Some(v))
+                .collect();
+            let mut tmpfs_paths: BTreeSet<String> = BTreeSet::new();
+            if let Some(hc) = &c.host_config {
+                if let Some(rp) = hc.restart_policy.as_ref().and_then(|r| r.name) {
+                    shape.restart = serde_json::to_value(rp).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
                 }
-            }
-            if let Some(tmpfs) = &hc.tmpfs {
-                for (path, opts) in tmpfs {
-                    tmpfs_paths.insert(path.clone());
-                    let entry = if opts.trim().is_empty() {
-                        path.clone()
-                    } else {
-                        format!("{path}:{opts}")
-                    };
-                    shape.tmpfs.push(entry);
-                }
-            }
-            let mut ports: Vec<String> = Vec::new();
-            for (cport, binds) in hc.port_bindings.clone().unwrap_or_default() {
-                for b in binds.unwrap_or_default() {
-                    let host = b.host_port.unwrap_or_default();
-                    if host.is_empty() {
-                        continue;
-                    }
-                    let ip = b.host_ip.unwrap_or_default();
-                    let (num, proto) = cport.split_once('/').unwrap_or((cport.as_str(), "tcp"));
-                    let ip_part = if ip.is_empty() || ip == "0.0.0.0" || ip == "::" {
-                        String::new()
-                    } else if ip.contains(':') && !ip.starts_with('[') {
-                        format!("[{ip}]:")
-                    } else {
-                        format!("{ip}:")
-                    };
-                    let suffix = if proto == "tcp" { String::new() } else { format!("/{proto}") };
-                    let spec = format!("{ip_part}{host}:{num}{suffix}");
-                    if !ports.contains(&spec) {
-                        ports.push(spec);
+                if let Some(nm) = hc.network_mode.as_deref().map(str::trim) {
+                    if nm == "host" || nm == "none" || nm.starts_with("container:") {
+                        shape.network_mode = nm.to_string();
                     }
                 }
-            }
-            ports.sort();
-            shape.ports = ports;
-        }
-        for m in c.mounts.clone().unwrap_or_default() {
-            let kind = m.typ.and_then(|t| serde_json::to_value(t).ok()).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-            let dst = m.destination.unwrap_or_default();
-            let ro = m.rw == Some(false);
-            match kind.as_str() {
-                "volume" => {
-                    if let Some(n) = m.name.filter(|n| !n.is_empty()) {
-                        // Anonymous volumes (64-hex names) start fresh instead.
-                        if !(n.len() == 64 && n.chars().all(|c| c.is_ascii_hexdigit())) {
-                            shape.mounts.push((n, dst, ro, true));
+                if let Some(tmpfs) = &hc.tmpfs {
+                    for (path, opts) in tmpfs {
+                        tmpfs_paths.insert(path.clone());
+                        let entry = if opts.trim().is_empty() {
+                            path.clone()
+                        } else {
+                            format!("{path}:{opts}")
+                        };
+                        shape.tmpfs.push(entry);
+                    }
+                }
+                let mut ports: Vec<String> = Vec::new();
+                for (cport, binds) in hc.port_bindings.clone().unwrap_or_default() {
+                    for b in binds.unwrap_or_default() {
+                        let host = b.host_port.unwrap_or_default();
+                        if host.is_empty() {
+                            continue;
+                        }
+                        let ip = b.host_ip.unwrap_or_default();
+                        let (num, proto) = cport.split_once('/').unwrap_or((cport.as_str(), "tcp"));
+                        let ip_part = if ip.is_empty() || ip == "0.0.0.0" || ip == "::" {
+                            String::new()
+                        } else if ip.contains(':') && !ip.starts_with('[') {
+                            format!("[{ip}]:")
+                        } else {
+                            format!("{ip}:")
+                        };
+                        let suffix = if proto == "tcp" { String::new() } else { format!("/{proto}") };
+                        let spec = format!("{ip_part}{host}:{num}{suffix}");
+                        if !ports.contains(&spec) {
+                            ports.push(spec);
                         }
                     }
                 }
-                "bind" => {
-                    if let Some(src) = m.source.filter(|s| !s.is_empty()) {
-                        shape.mounts.push((src, dst, ro, false));
+                ports.sort();
+                shape.ports = ports;
+            }
+            for m in c.mounts.clone().unwrap_or_default() {
+                let kind = m.typ.and_then(|t| serde_json::to_value(t).ok()).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+                let dst = m.destination.unwrap_or_default();
+                let ro = m.rw == Some(false);
+                match kind.as_str() {
+                    "volume" => {
+                        if let Some(n) = m.name.filter(|n| !n.is_empty()) {
+                            // Anonymous volumes (64-hex names) start fresh instead.
+                            if !(n.len() == 64 && n.chars().all(|c| c.is_ascii_hexdigit())) {
+                                shape.mounts.push((n, dst, ro, true));
+                            }
+                        }
                     }
+                    "bind" => {
+                        if let Some(src) = m.source.filter(|s| !s.is_empty()) {
+                            shape.mounts.push((src, dst, ro, false));
+                        }
+                    }
+                    "tmpfs" if !dst.is_empty() && !tmpfs_paths.contains(&dst) => {
+                        tmpfs_paths.insert(dst.clone());
+                        shape.tmpfs.push(dst);
+                    }
+                    _ => {}
                 }
-                "tmpfs" if !dst.is_empty() && !tmpfs_paths.contains(&dst) => {
-                    tmpfs_paths.insert(dst.clone());
-                    shape.tmpfs.push(dst);
+            }
+            shape.tmpfs.sort();
+            if shape.network_mode.is_empty() {
+                if let Some(nets) = c.network_settings.as_ref().and_then(|n| n.networks.clone()) {
+                    let mut names: Vec<String> = nets
+                        .into_keys()
+                        .filter(|n| !matches!(n.as_str(), "bridge" | "host" | "none"))
+                        .collect();
+                    names.sort();
+                    shape.networks = names;
                 }
-                _ => {}
             }
-        }
-        shape.tmpfs.sort();
-        if shape.network_mode.is_empty() {
-            if let Some(nets) = c.network_settings.as_ref().and_then(|n| n.networks.clone()) {
-                let mut names: Vec<String> = nets
-                    .into_keys()
-                    .filter(|n| !matches!(n.as_str(), "bridge" | "host" | "none"))
-                    .collect();
-                names.sort();
-                shape.networks = names;
+                Ok((idx, shape))
             }
-        }
-        out.push(shape);
-    }
-    Ok(out)
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+    let mut indexed: Vec<(usize, ContainerShape)> = results.into_iter().collect::<Result<Vec<_>, _>>()?;
+    indexed.sort_by_key(|(idx, _)| *idx);
+    Ok(indexed.into_iter().map(|(_, s)| s).collect())
 }
 
 /// A compose file describing the given containers, for review before it is

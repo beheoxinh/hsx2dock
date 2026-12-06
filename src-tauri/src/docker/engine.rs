@@ -850,7 +850,10 @@ pub fn sanitize_containers_on_disk(data_root: &Path) {
         }
 
         let cid = entry.file_name().to_string_lossy().to_string();
-        let short_id = if cid.len() >= 12 { &cid[..12] } else { &cid };
+        let short_id = cid
+            .char_indices()
+            .nth(12)
+            .map_or(cid.as_str(), |(idx, _)| &cid[..idx]);
         let name = cfg_json
             .get("Name")
             .and_then(|n| n.as_str())
@@ -1715,7 +1718,10 @@ fn pasta_selinux_blocked(paths: &EnginePaths, err: &anyhow::Error) -> bool {
         return false;
     };
     // The log accumulates across runs; only the tail is this run's verdict.
-    let tail_start = log.len().saturating_sub(16 * 1024);
+    let mut tail_start = log.len().saturating_sub(16 * 1024);
+    while tail_start < log.len() && !log.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
     if !log_shows_pasta_netns_denial(&log[tail_start..]) {
         return false;
     }

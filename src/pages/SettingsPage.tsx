@@ -1186,7 +1186,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
 
         {/* Sticky action bar — pinned below the scroll region, so Save stays
             reachable no matter how tall the active tab grows. */}
-        <div className="shrink-0 border-t border-zinc-800 bg-zinc-950/90 px-8 py-3 backdrop-blur-xl">
+        <div className="shrink-0 border-t border-zinc-800 bg-zinc-950/95 px-8 py-3">
           <div className="max-w-4xl mx-auto flex items-center justify-between gap-4">
             <p className="text-xs text-zinc-500">
               {saved
@@ -1205,7 +1205,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
 
       {/* Change Data Root Interactive Wizard Modal */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-in fade-in duration-200">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 animate-in fade-in duration-200">
           <div className="bg-zinc-900 border border-zinc-800 rounded-none w-full max-w-xl overflow-hidden shadow-2xl flex flex-col">
             {/* Modal Header */}
             <div className="h-14 px-6 border-b border-zinc-800 flex items-center justify-between">

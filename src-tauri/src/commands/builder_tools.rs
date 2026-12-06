@@ -3,7 +3,7 @@
 //! scans / SBOMs. Everything here runs only when the user asks for it —
 //! `buildx du` and scans are far too costly to poll.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -625,15 +625,15 @@ pub(crate) async fn scan_core(
     let app_handle = app.cloned();
     let img = image.clone();
     let err_task = tokio::spawn(async move {
-        let mut tail: Vec<String> = Vec::new();
+        let mut tail: VecDeque<String> = VecDeque::with_capacity(31);
         let mut lines = tokio::io::BufReader::new(stderr).lines();
         while let Ok(Some(l)) = lines.next_line().await {
             if let Some(a) = &app_handle {
                 let _ = a.emit("builder-scan-progress", serde_json::json!({ "image": img, "line": l }));
             }
-            tail.push(l);
+            tail.push_back(l);
             if tail.len() > 30 {
-                tail.remove(0);
+                tail.pop_front();
             }
         }
         tail
@@ -679,7 +679,7 @@ pub(crate) async fn scan_core(
             .rev()
             .find(|l| l.contains("FATAL") || l.contains("ERROR") || l.contains("error"))
             .cloned()
-            .unwrap_or_else(|| tail.last().cloned().unwrap_or_else(|| "Trivy failed".into()));
+            .unwrap_or_else(|| tail.back().cloned().unwrap_or_else(|| "Trivy failed".into()));
         return Err(msg);
     }
     let out = out.map_err(|e| e.to_string())?;

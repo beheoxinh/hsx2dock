@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
-use super::kind::{control_plane_node, kubectl_json, kubectl_raw, local_client};
+use super::kind::{control_plane_node, kubectl_json_arc, kubectl_raw, local_client};
 use crate::state::AppState;
 
 pub(crate) struct Addon {
@@ -148,12 +148,24 @@ fn try_begin_op(cluster: &str, addon: &Addon, install: bool) -> Result<(), Strin
 }
 
 /// Ready/total of the named deployments in a `kubectl get deploy -o json` list.
+#[cfg(test)]
 pub(crate) fn deployments_ready(list: &serde_json::Value, names: &[&str]) -> (usize, usize) {
-    let items = list["items"].as_array().cloned().unwrap_or_default();
+    deployments_ready_ns(list, None, names)
+}
+
+fn deployments_ready_ns(
+    list: &serde_json::Value,
+    namespace: Option<&str>,
+    names: &[&str],
+) -> (usize, usize) {
+    let items = list["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let mut found = 0;
     let mut ready = 0;
     for n in names {
-        if let Some(d) = items.iter().find(|d| d["metadata"]["name"].as_str() == Some(n)) {
+        if let Some(d) = items.iter().find(|d| {
+            d["metadata"]["name"].as_str() == Some(*n)
+                && namespace.is_none_or(|ns| d["metadata"]["namespace"].as_str() == Some(ns))
+        }) {
             found += 1;
             let want = d["spec"]["replicas"].as_i64().unwrap_or(1);
             if d["status"]["availableReplicas"].as_i64().unwrap_or(0) >= want.max(1) {
@@ -174,20 +186,14 @@ pub async fn list_cluster_addons(
 
 pub(crate) async fn list_cluster_addons_core(state: &AppState, cluster: &str) -> Result<Vec<AddonStatus>, String> {
     super::kind::check_cluster_name(cluster)?;
-    let deploys = kubectl_json(state, cluster, &["get", "deployments", "-A", "-o", "json"]).await?;
-    let ingress_port = ingress_http_port(state, cluster).await;
+    let (deploys_res, ingress_port) = tokio::join!(
+        kubectl_json_arc(state, cluster, &["get", "deployments", "-A", "-o", "json"]),
+        ingress_http_port(state, cluster),
+    );
+    let deploys = deploys_res?;
 
     // Inspect addon-specific CRs only when their deployments are ready.
-    let readiness_for = |a: &Addon| {
-        let scoped = serde_json::json!({
-            "items": deploys["items"].as_array().map(|v| v
-                .iter()
-                .filter(|d| d["metadata"]["namespace"].as_str() == Some(a.namespace))
-                .cloned()
-                .collect::<Vec<_>>()).unwrap_or_default()
-        });
-        deployments_ready(&scoped, a.deployments)
-    };
+    let readiness_for = |a: &Addon| deployments_ready_ns(&deploys, Some(a.namespace), a.deployments);
     let metallb_ready = find_addon("metallb").ok().is_some_and(|a| {
         let (r, f) = readiness_for(a);
         f > 0 && r == a.deployments.len()
@@ -342,10 +348,16 @@ async fn fetch_manifest(a: &Addon) -> Result<Vec<u8>, String> {
         .map(|p| p.join("manifests"))
         .ok_or("no data dir")?;
     let cached = dir.join(format!("{}.yaml", a.sha256));
-    if let Ok(b) = std::fs::read(&cached) {
-        if sha256_hex(&b) == a.sha256 {
-            return Ok(b);
-        }
+    let expected = a.sha256;
+    let cached_read = cached.clone();
+    if let Ok(Some(b)) = tokio::task::spawn_blocking(move || {
+        std::fs::read(&cached_read)
+            .ok()
+            .filter(|b| sha256_hex(b) == expected)
+    })
+    .await
+    {
+        return Ok(b);
     }
     let resp = crate::docker::engine::http_get(a.url).await.map_err(|e| format!("{e:#}"))?;
     let body = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
@@ -353,8 +365,12 @@ async fn fetch_manifest(a: &Addon) -> Result<Vec<u8>, String> {
     if got != a.sha256 {
         return Err(format!("{} manifest checksum mismatch (got {got})", a.name));
     }
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(&cached, &body);
+    let body_clone = body.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&cached, &body_clone);
+    })
+    .await;
     Ok(body)
 }
 
@@ -539,7 +555,7 @@ pub(crate) fn start_addon_op(
     super::kind::check_cluster_name(&cluster)?;
     let a = find_addon(&addon)?;
     try_begin_op(&cluster, a, install)?;
-    tauri::async_runtime::spawn(async move {
+    crate::runtime::spawn(async move {
         let r = if install {
             install_addon(&state, app.as_ref(), &cluster, a).await
         } else {
@@ -615,7 +631,7 @@ pub(crate) async fn install_addon(
     log(&format!("{} objects applied", out.lines().count()));
     if a.id == "metrics-server" {
         let patch = r#"[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]"#;
-        let args = kubectl_json(state, cluster, &["get", "deploy", "metrics-server", "-n", "kube-system", "-o", "json"]).await?;
+        let args = kubectl_json_arc(state, cluster, &["get", "deploy", "metrics-server", "-n", "kube-system", "-o", "json"]).await?;
         let has = args["spec"]["template"]["spec"]["containers"][0]["args"]
             .as_array()
             .is_some_and(|v| v.iter().any(|x| x.as_str() == Some("--kubelet-insecure-tls")));
@@ -833,7 +849,7 @@ async fn used_metallb_blocks(
     subnet: &str,
 ) -> std::collections::HashSet<u8> {
     let mut used = std::collections::HashSet::new();
-    let clusters = super::kind::list_kind_clusters_core(state)
+    let clusters = super::kind::list_kind_clusters_summary(state)
         .await
         .unwrap_or_default();
     let existing_names: std::collections::HashSet<&str> =
@@ -854,7 +870,7 @@ async fn used_metallb_blocks(
     }
 
     for c in clusters.iter().filter(|c| c.running && c.name != except) {
-        let Ok(v) = kubectl_json(
+        let Ok(v) = kubectl_json_arc(
             state,
             &c.name,
             &["get", "ipaddresspools.metallb.io", "-n", "metallb-system", "-o", "json"],
@@ -926,11 +942,30 @@ pub(crate) async fn kind_subnet(state: &AppState) -> Result<String, String> {
         .ok_or_else(|| "the kind network has no IPv4 subnet".into())
 }
 
-/// Host port mapped to container port 80 on this cluster's nodes.
+/// Host port mapped to container port 80 on this cluster's control-plane node.
 pub(crate) async fn ingress_http_port(state: &AppState, cluster: &str) -> Option<u16> {
-    let clusters = super::kind::list_kind_clusters_core(state).await.ok()?;
-    let c = clusters.into_iter().find(|c| c.name == cluster)?;
-    c.published_ports.iter().find(|p| p.container_port == 80).map(|p| p.host_port)
+    let client = local_client(state).await.ok()?;
+    let info = client
+        .docker()
+        .inspect_container(&control_plane_node(cluster), None)
+        .await
+        .ok()?;
+    let from_network = info
+        .network_settings
+        .as_ref()
+        .and_then(|ns| ns.ports.as_ref())
+        .and_then(|m| m.get("80/tcp").and_then(|v| v.as_deref()))
+        .filter(|b| !b.is_empty());
+    let from_host = info
+        .host_config
+        .as_ref()
+        .and_then(|hc| hc.port_bindings.as_ref())
+        .and_then(|m| m.get("80/tcp").and_then(|v| v.as_deref()));
+    from_network
+        .or(from_host)?
+        .iter()
+        .find_map(|b| b.host_port.as_deref().and_then(|p| p.parse::<u16>().ok()))
+        .filter(|&p| p > 0)
 }
 
 #[tauri::command]
@@ -1015,8 +1050,11 @@ pub async fn list_cluster_ingresses(
 
 pub(crate) async fn list_cluster_ingresses_core(state: &AppState, cluster: &str) -> Result<Vec<IngressInfo>, String> {
     super::kind::check_cluster_name(cluster)?;
-    let v = kubectl_json(state, cluster, &["get", "ingress", "-A", "-o", "json"]).await?;
-    let port = ingress_http_port(state, cluster).await;
+    let (v_res, port) = tokio::join!(
+        kubectl_json_arc(state, cluster, &["get", "ingress", "-A", "-o", "json"]),
+        ingress_http_port(state, cluster),
+    );
+    let v = v_res?;
     let (routes, gw_http) = {
         let cfg = state.config.read().await;
         (cfg.gateway_routes.clone(), cfg.gateway_http_port)

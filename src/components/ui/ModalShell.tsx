@@ -91,7 +91,7 @@ export function ModalShell({
   ariaLabel,
   children,
   className = "w-full max-w-lg bg-zinc-900 border border-zinc-800 rounded-none shadow-2xl",
-  backdropClassName = "bg-black/65 backdrop-blur-sm",
+  backdropClassName = "bg-black/75",
   zIndexClass = "z-50",
 }: ModalShellProps) {
   const dialogRef = useRef<HTMLDivElement>(null);

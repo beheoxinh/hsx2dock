@@ -69,11 +69,12 @@ impl AlertRules {
     /// `stopping` entry for the life of the app, and every crashed container
     /// kept an empty-ish crash list forever.
     fn prune(&mut self, now: Instant) {
-        self.stopping.retain(|_, t| now.duration_since(*t) < STOP_GRACE);
+        self.stopping.retain(|_, t| now.saturating_duration_since(*t) < STOP_GRACE);
         self.crashes.retain(|_, list| {
-            list.retain(|t| now.duration_since(*t) < LOOP_WINDOW);
+            list.retain(|t| now.saturating_duration_since(*t) < LOOP_WINDOW);
             !list.is_empty()
         });
+        self.last_alert.retain(|_, t| now.saturating_duration_since(*t) < ALERT_COOLDOWN);
     }
 
     pub fn observe(&mut self, ev: &ComposeEvent, now: Instant) -> Option<ComposeAlert> {
@@ -87,6 +88,7 @@ impl AlertRules {
             "destroy" => {
                 self.stopping.remove(&id);
                 self.crashes.remove(&id);
+                self.last_alert.retain(|(cid, _), _| cid != &id);
                 None
             }
             "health_status: unhealthy" => Some(("unhealthy", format!("{} is unhealthy", ev.service))),
@@ -95,12 +97,12 @@ impl AlertRules {
                 let asked = self
                     .stopping
                     .get(&id)
-                    .is_some_and(|t| now.duration_since(*t) < STOP_GRACE);
+                    .is_some_and(|t| now.saturating_duration_since(*t) < STOP_GRACE);
                 if code == 0 || asked {
                     None
                 } else {
                     let list = self.crashes.entry(id.clone()).or_default();
-                    list.retain(|t| now.duration_since(*t) < LOOP_WINDOW);
+                    list.retain(|t| now.saturating_duration_since(*t) < LOOP_WINDOW);
                     list.push(now);
                     if list.len() >= LOOP_CRASHES {
                         Some((
@@ -115,11 +117,10 @@ impl AlertRules {
             _ => None,
         }?;
         let key = (id, alert.0.to_string());
-        if self.last_alert.get(&key).is_some_and(|t| now.duration_since(*t) < ALERT_COOLDOWN) {
+        if self.last_alert.get(&key).is_some_and(|t| now.saturating_duration_since(*t) < ALERT_COOLDOWN) {
             return None;
         }
         self.last_alert.insert(key, now);
-        self.last_alert.retain(|_, t| now.duration_since(*t) < ALERT_COOLDOWN * 3);
         Some(ComposeAlert {
             project: ev.project.clone(),
             service: ev.service.clone(),
@@ -199,7 +200,7 @@ fn notify(app: &AppHandle, a: &ComposeAlert) {
 /// as the app runs, reconnecting when the engine restarts or the endpoint
 /// changes.
 pub fn spawn_compose_event_watch(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
+    crate::runtime::spawn(async move {
         let mut rules = AlertRules::default();
         let mut last_gen: Option<u64> = None;
         loop {
@@ -213,6 +214,20 @@ pub fn spawn_compose_event_watch(app: AppHandle) {
                 compose_clear_alerts(None);
             }
             last_gen = Some(cur_gen);
+
+            if !state.remote_endpoint_active().await
+                && state.daemon_state() != crate::docker::models::DaemonState::Running
+            {
+                rules.prune(Instant::now());
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = state.endpoint_changed.notified() => {
+                        rules = AlertRules::default();
+                        compose_clear_alerts(None);
+                    }
+                }
+                continue;
+            }
 
             let client = tokio::select! {
                 res = state.get_client() => match res {
@@ -641,6 +656,14 @@ mod tests {
         r.observe(&later, late);
         assert!(r.stopping.is_empty());
         assert!(r.crashes.is_empty());
+        // Cooldown entries are pruned once ALERT_COOLDOWN passes, and immediately on destroy.
+        let after_cooldown = t + ALERT_COOLDOWN + Duration::from_secs(1);
+        r.observe(&later, after_cooldown);
+        assert!(r.last_alert.is_empty());
+        r.observe(&ev("health_status: unhealthy", None), after_cooldown);
+        assert_eq!(r.last_alert.len(), 1);
+        r.observe(&ev("destroy", None), after_cooldown);
+        assert!(r.last_alert.is_empty());
     }
 
     #[test]

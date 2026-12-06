@@ -211,7 +211,7 @@ export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) =
                     : false
                 )
               }
-              className="absolute inset-0 bg-black/60 backdrop-blur-sm"
+              className="absolute inset-0 bg-black/70"
             />
 
             {/* Dialog Content */}

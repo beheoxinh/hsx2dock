@@ -22,9 +22,18 @@ function splitLines(text: string): string[] {
 }
 
 export function diffLines(oldText: string, newText: string): DiffLine[] {
+  if (oldText === newText) {
+    return splitLines(oldText).map((text, i) => ({
+      kind: "same",
+      text,
+      oldNo: i + 1,
+      newNo: i + 1,
+    }));
+  }
+
   const a = splitLines(oldText);
   const b = splitLines(newText);
-  // Common prefix and suffix need no table.
+  // Trim common prefix and suffix lines BEFORE allocating any DP matrix.
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) start++;
   let endA = a.length;
@@ -36,34 +45,46 @@ export function diffLines(oldText: string, newText: string): DiffLine[] {
   const out: DiffLine[] = [];
   for (let i = 0; i < start; i++) out.push({ kind: "same", text: a[i], oldNo: i + 1, newNo: i + 1 });
 
-  const midA = a.slice(start, endA);
-  const midB = b.slice(start, endB);
-  const n = midA.length;
-  const m = midB.length;
-  if (n * m > MAX_CELLS) {
-    midA.forEach((t, i) => out.push({ kind: "del", text: t, oldNo: start + i + 1 }));
-    midB.forEach((t, j) => out.push({ kind: "add", text: t, newNo: start + j + 1 }));
+  const n = endA - start;
+  const m = endB - start;
+  if (n === 0 && m === 0) {
+    // Only formatting/trailing-newline differences between identical lines.
+  } else if (n === 0) {
+    for (let j = 0; j < m; j++) out.push({ kind: "add", text: b[start + j], newNo: start + j + 1 });
+  } else if (m === 0) {
+    for (let i = 0; i < n; i++) out.push({ kind: "del", text: a[start + i], oldNo: start + i + 1 });
+  } else if (n * m > MAX_CELLS) {
+    for (let i = 0; i < n; i++) out.push({ kind: "del", text: a[start + i], oldNo: start + i + 1 });
+    for (let j = 0; j < m; j++) out.push({ kind: "add", text: b[start + j], newNo: start + j + 1 });
   } else {
-    // lcs[i][j] = LCS length of midA[i..] and midB[j..]
-    const lcs: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+    // lcs[i * stride + j] = LCS length of a[start+i..endA) and b[start+j..endB).
+    // Since n * m <= MAX_CELLS (4M), Math.min(n, m) <= 2000, so Uint16Array never overflows.
+    const stride = m + 1;
+    const lcs = new Uint16Array((n + 1) * stride);
     for (let i = n - 1; i >= 0; i--) {
+      const row = i * stride;
+      const nextRow = (i + 1) * stride;
+      const ai = a[start + i];
       for (let j = m - 1; j >= 0; j--) {
-        lcs[i][j] = midA[i] === midB[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+        lcs[row + j] =
+          ai === b[start + j]
+            ? lcs[nextRow + j + 1] + 1
+            : Math.max(lcs[nextRow + j], lcs[row + j + 1]);
       }
     }
     let i = 0;
     let j = 0;
     while (i < n || j < m) {
-      if (i < n && j < m && midA[i] === midB[j]) {
-        out.push({ kind: "same", text: midA[i], oldNo: start + i + 1, newNo: start + j + 1 });
+      if (i < n && j < m && a[start + i] === b[start + j]) {
+        out.push({ kind: "same", text: a[start + i], oldNo: start + i + 1, newNo: start + j + 1 });
         i++;
         j++;
-      } else if (i < n && (j === m || lcs[i + 1][j] >= lcs[i][j + 1])) {
+      } else if (i < n && (j === m || lcs[(i + 1) * stride + j] >= lcs[i * stride + j + 1])) {
         // Removals before additions, like unified diffs.
-        out.push({ kind: "del", text: midA[i], oldNo: start + i + 1 });
+        out.push({ kind: "del", text: a[start + i], oldNo: start + i + 1 });
         i++;
       } else {
-        out.push({ kind: "add", text: midB[j], newNo: start + j + 1 });
+        out.push({ kind: "add", text: b[start + j], newNo: start + j + 1 });
         j++;
       }
     }

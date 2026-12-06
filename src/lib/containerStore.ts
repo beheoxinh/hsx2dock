@@ -394,3 +394,23 @@ export function startContainerStoreSync() {
 export function useContainerStore(): ContainerStoreSnapshot {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
+
+function countRunningContainers(containers: readonly ContainerItem[]): number {
+  let count = 0;
+  for (let i = 0; i < containers.length; i++) {
+    if (containers[i].state === "running") count++;
+  }
+  return count;
+}
+
+/**
+ * Narrow selector returning only the running container count.
+ * Re-renders the subscriber only when the running count actually changes.
+ */
+export function useRunningContainersCount(): number {
+  return useSyncExternalStore(
+    subscribe,
+    () => countRunningContainers(snapshot.containers),
+    () => countRunningContainers(snapshot.containers)
+  );
+}

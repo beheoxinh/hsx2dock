@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
-use super::kind::kubectl_json;
+use super::kind::kubectl_json_arc;
 use crate::state::AppState;
 
 const TICK: Duration = Duration::from_secs(30);
@@ -268,9 +268,13 @@ fn spike_alerts(
 async fn collect(state: &AppState, cluster: &str) -> Vec<ClusterAlert> {
     let now = now_unix();
     let (nodes_res, pods_res, pvcs_res) = tokio::join!(
-        kubectl_json(state, cluster, &["get", "nodes", "-o", "json", "--request-timeout=10s"]),
-        kubectl_json(state, cluster, &["get", "pods", "-A", "-o", "json", "--request-timeout=15s"]),
-        kubectl_json(state, cluster, &["get", "pvc", "-A", "-o", "json", "--request-timeout=10s"]),
+        kubectl_json_arc(state, cluster, &["get", "nodes", "-o", "json"]),
+        kubectl_json_arc(state, cluster, &["get", "pods", "--all-namespaces", "-o", "json"]),
+        kubectl_json_arc(
+            state,
+            cluster,
+            &["get", "persistentvolumeclaims", "--all-namespaces", "-o", "json"],
+        ),
     );
     if let (Err(e), Err(_)) = (&nodes_res, &pods_res) {
         let mut w = watch().lock().unwrap_or_else(|e| e.into_inner());
@@ -319,13 +323,21 @@ async fn collect(state: &AppState, cluster: &str) -> Vec<ClusterAlert> {
 /// Starts the watcher; one tick every 30 s while the engine runs.
 pub fn spawn_watcher(app: AppHandle) {
     WATCHER_RUNNING.store(true, std::sync::atomic::Ordering::Relaxed);
-    tauri::async_runtime::spawn(async move {
+    crate::runtime::spawn(async move {
         let mut ticks: u64 = 0;
         loop {
             tokio::time::sleep(TICK).await;
             ticks += 1;
             let Some(state) = app.try_state::<Arc<AppState>>().map(|s| s.inner().clone()) else { continue };
             if super::kind::local_client(&state).await.is_err() {
+                continue;
+            }
+            let Ok(summary) = super::kind::list_kind_clusters_summary(&state).await else { continue };
+            if !summary.iter().any(|c| c.running) {
+                let mut w = watch().lock().unwrap_or_else(|e| e.into_inner());
+                w.alerts.clear();
+                w.api_failures.clear();
+                w.restarts.clear();
                 continue;
             }
             let Ok(clusters) = super::kind::list_kind_clusters_core(&state).await else { continue };
@@ -453,7 +465,7 @@ pub(crate) async fn scan_cluster_alerts(state: &AppState, cluster: Option<&str>)
     if WATCHER_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
         return list_cluster_alerts_core(cluster);
     }
-    let Ok(clusters) = super::kind::list_kind_clusters_core(state).await else {
+    let Ok(clusters) = super::kind::list_kind_clusters_summary(state).await else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -495,6 +507,8 @@ pub struct HistorySample {
 pub(crate) struct HistoryFile {
     pub minute: VecDeque<HistorySample>,
     pub quarter: VecDeque<HistorySample>,
+    #[serde(skip)]
+    pub samples_since_flush: u8,
 }
 
 fn history_dir() -> PathBuf {
@@ -572,7 +586,12 @@ pub(crate) fn push_sample(h: &mut HistoryFile, s: HistorySample) -> bool {
     while h.minute.len() > MINUTE_CAP {
         h.minute.pop_front();
     }
-    prev_bucket.is_some_and(|pb| pb != bucket) || h.minute.len().is_multiple_of(5)
+    h.samples_since_flush = h.samples_since_flush.saturating_add(1);
+    let flush = prev_bucket.is_some_and(|pb| pb != bucket) || h.samples_since_flush >= 5;
+    if flush {
+        h.samples_since_flush = 0;
+    }
+    flush
 }
 
 /// Appends this tick's samples and writes the files that reached a flush
@@ -892,5 +911,22 @@ mod tests {
         // Out-of-order push_sample is ignored.
         assert!(!push_sample(&mut h, HistorySample { t: base - 60, cpu_percent: 1.0, ..Default::default() }));
         assert_eq!(h.minute.len(), 1);
+    }
+
+    #[test]
+    fn flush_cadence_stays_every_five_samples_after_24h_cap() {
+        let mut h = HistoryFile::default();
+        let base = 1_800_000_000 / 900 * 900;
+        for i in 0..(MINUTE_CAP as i64) {
+            push_sample(&mut h, HistorySample { t: base + i * 60, ..Default::default() });
+        }
+        assert_eq!(h.minute.len(), MINUTE_CAP);
+        // Align to a fresh quarter boundary so bucket folds don't mask the 5-sample check.
+        let q_base = base + ((MINUTE_CAP as i64 + 15) / 15) * 900;
+        assert!(push_sample(&mut h, HistorySample { t: q_base, ..Default::default() }));
+        let flushes: Vec<bool> = (1..=6)
+            .map(|i| push_sample(&mut h, HistorySample { t: q_base + i * 60, ..Default::default() }))
+            .collect();
+        assert_eq!(flushes, vec![false, false, false, false, true, false]);
     }
 }

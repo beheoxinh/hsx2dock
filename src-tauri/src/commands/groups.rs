@@ -133,6 +133,31 @@ fn auto_start_for(groups: &[ContainerGroup], allowed: &HashSet<&str>, c: &Contai
     })
 }
 
+/// Cap on remembered container restart policies so long-lived sessions never
+/// grow `restart_policy_seen` without bound.
+const RESTART_POLICY_MAX_ENTRIES: usize = 2048;
+
+/// Removes expired entries, any container ids not in `live_ids` (when known),
+/// and evicts the oldest entries if the map still exceeds `RESTART_POLICY_MAX_ENTRIES`.
+fn prune_restart_policy_seen(
+    seen: &mut std::collections::HashMap<String, (String, std::time::Instant)>,
+    live_ids: Option<&HashSet<&str>>,
+) {
+    seen.retain(|id, (_, at)| {
+        at.elapsed() < RESTART_POLICY_RECHECK
+            && live_ids.is_none_or(|live| live.contains(id.as_str()))
+    });
+    if seen.len() > RESTART_POLICY_MAX_ENTRIES {
+        let mut by_age: Vec<(String, std::time::Instant)> =
+            seen.iter().map(|(id, (_, at))| (id.clone(), *at)).collect();
+        by_age.sort_by_key(|(_, at)| *at);
+        let to_drop = by_age.len() - RESTART_POLICY_MAX_ENTRIES;
+        for (id, _) in by_age.into_iter().take(to_drop) {
+            seen.remove(&id);
+        }
+    }
+}
+
 /// Enforces Docker restart policy (`"unless-stopped"`) for containers whose group
 /// has auto-start enabled. Containers whose group has auto-start OFF keep
 /// their existing user or Compose restart policy (`unless-stopped`, `always`,
@@ -146,9 +171,15 @@ pub async fn enforce_groups_restart_policy(
     groups: &[ContainerGroup],
 ) -> Result<(), String> {
     let Ok(client) = state.get_client().await else {
+        if let Ok(mut seen) = state.restart_policy_seen.lock() {
+            prune_restart_policy_seen(&mut seen, None);
+        }
         return Ok(());
     };
     let Ok(containers) = client.list_containers(true).await else {
+        if let Ok(mut seen) = state.restart_policy_seen.lock() {
+            prune_restart_policy_seen(&mut seen, None);
+        }
         return Ok(());
     };
 
@@ -157,9 +188,12 @@ pub async fn enforce_groups_restart_policy(
         .filter(|g| g.auto_start)
         .map(|g| g.id.as_str())
         .collect();
+    let live: HashSet<&str> = containers.iter().map(|c| c.id.as_str()).collect();
 
     let work: Vec<(String, &'static str)> = {
-        let seen = state.restart_policy_seen.lock().map_err(|e| e.to_string())?;
+        let mut seen = state.restart_policy_seen.lock().map_err(|e| e.to_string())?;
+        // Prune dead/expired entries up front so early-return paths also clean up.
+        prune_restart_policy_seen(&mut seen, Some(&live));
         containers
             .iter()
             .filter_map(|c| {
@@ -207,15 +241,13 @@ pub async fn enforce_groups_restart_policy(
         stream::iter(futs).buffer_unordered(8).collect().await;
 
     if let Ok(mut seen) = state.restart_policy_seen.lock() {
-        // Ids of removed containers would otherwise accumulate forever.
-        let live: HashSet<&str> = containers.iter().map(|c| c.id.as_str()).collect();
-        seen.retain(|id, _| live.contains(id.as_str()));
         let now = std::time::Instant::now();
         for (id, policy) in results {
             if let Some(p) = policy {
                 seen.insert(id, (p, now));
             }
         }
+        prune_restart_policy_seen(&mut seen, Some(&live));
     }
     Ok(())
 }

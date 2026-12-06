@@ -764,7 +764,9 @@ pub(crate) fn preview_build_command_core(req: BuildOptions) -> Result<String, St
 /// Dockerfiles it found without a native folder picker.
 #[tauri::command]
 pub async fn validate_build_context(path: String) -> Result<BuildContextInfo, String> {
-    validate_build_context_core(&path)
+    tokio::task::spawn_blocking(move || validate_build_context_core(&path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// App-free core of [`validate_build_context`].

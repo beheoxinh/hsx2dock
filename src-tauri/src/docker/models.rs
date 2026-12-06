@@ -29,7 +29,7 @@ pub struct ContainerItem {
     /// Structured form of `ports`, so the UI can distinguish a loopback-only
     /// mapping from one published on every interface. The display string above
     /// stays authoritative for rendering; this is only for the exposure check.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub published_ports: Vec<PublishedPort>,
     /// Compose project name from the `com.docker.compose.project` label —
     /// `None` for containers that were not created by docker compose.
@@ -42,10 +42,10 @@ pub struct ContainerItem {
     #[serde(default)]
     pub kind_cluster: Option<String>,
     /// Primary or active network name(s).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub networks: Vec<String>,
     /// Broken network names (networks referenced in container settings whose NetworkID does not exist on daemon).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broken_networks: Vec<String>,
 }
 
@@ -531,6 +531,7 @@ pub struct ContainerDetails {
     pub auto_remove: bool,
     pub read_only_rootfs: bool,
     pub ip_address: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub raw_json: String,
     /// Current resource limits, prefilled from the engine for editing.
     pub limits: ResourceLimits,

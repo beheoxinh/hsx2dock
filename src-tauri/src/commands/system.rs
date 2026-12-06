@@ -395,7 +395,10 @@ pub async fn apply_engine_limits_now(state: &AppState) -> Result<String, String>
     if memory_mb == 0 && cpu_cores <= 0.0 && state.engine.child_pid().is_none() {
         return Ok(String::new());
     }
-    state.engine.apply_resource_limits(memory_mb, cpu_cores)
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.apply_resource_limits(memory_mb, cpu_cores))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -413,13 +416,14 @@ pub struct CliBridgeStatus {
 pub async fn get_cli_bridge_status(
     state: State<'_, Arc<AppState>>,
 ) -> Result<CliBridgeStatus, String> {
-    let config = state.config.read().await;
-    let engine_paths = state.engine.paths();
-    let engine_socket = &engine_paths.socket;
-    let link_state = xdg_symlink_state(engine_socket);
+    let enabled = state.config.read().await.cli_bridge_enabled;
+    let engine_socket = state.engine.paths().socket.clone();
+    let link_state = tokio::task::spawn_blocking(move || xdg_symlink_state(&engine_socket))
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(CliBridgeStatus {
-        enabled: config.cli_bridge_enabled,
+        enabled,
         link_state,
     })
 }
@@ -506,7 +510,10 @@ pub async fn apply_cli_bridge(state: &AppState) -> Option<bool> {
             }
         }
     }
-    xdg_symlink_state(&engine_socket)
+    tokio::task::spawn_blocking(move || xdg_symlink_state(&engine_socket))
+        .await
+        .ok()
+        .flatten()
 }
 
 #[derive(serde::Serialize)]
@@ -702,17 +709,25 @@ pub(crate) async fn migrate_data_root_core(
     if clear_old && !move_data {
         tracing::warn!("clear_old ignored: the data was not moved, so the old root is kept");
     }
-    if move_data && clear_old && old_data_root.exists() {
-        let still_disjoint = !paths_overlap(
-            &resolve_for_overlap(&target),
-            &resolve_for_overlap(&old_data_root),
-        );
-        if still_disjoint {
-            tracing::info!("Clearing old data root directory: {:?}", old_data_root);
-            if let Err(e) = tokio::fs::remove_dir_all(&old_data_root).await {
-                tracing::warn!("could not clear the old data root: {e}");
+    if move_data && clear_old {
+        let old_dir = old_data_root.clone();
+        let new_dir = target.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if !old_dir.exists() {
+                return;
             }
-        }
+            let still_disjoint = !paths_overlap(
+                &resolve_for_overlap(&new_dir),
+                &resolve_for_overlap(&old_dir),
+            );
+            if still_disjoint {
+                tracing::info!("Clearing old data root directory: {:?}", old_dir);
+                if let Err(e) = std::fs::remove_dir_all(&old_dir) {
+                    tracing::warn!("could not clear the old data root: {e}");
+                }
+            }
+        })
+        .await;
     }
 
     Ok(())
@@ -758,7 +773,10 @@ async fn move_data_root(
         .await
         .map_err(|e| format!("Failed to create target directory: {e}"))?;
 
-    if move_data && old_data_root.exists() && old_data_root != target {
+    if move_data
+        && old_data_root != target
+        && tokio::fs::try_exists(old_data_root).await.unwrap_or(false)
+    {
         tracing::info!("Copying data from {:?} to {:?}", old_data_root, target);
         // `cp -a` keeps the rootless layer's ownership, modes and symlinks.
         // Async so a multi-GB copy does not pin a runtime worker.

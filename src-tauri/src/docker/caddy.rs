@@ -195,14 +195,23 @@ pub async fn check_caddy_update(paths: &CaddyPaths) -> Result<CaddyUpdateInfo> {
     })
 }
 
-async fn fetch_latest_caddy_release() -> Result<String> {
-    let client = reqwest::Client::builder()
+fn shared_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
         .user_agent("hsx2dock-caddy-updater")
         .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(20))
-        .build()?;
-    let resp = client
+        .build()
+        .context("build Caddy HTTP client")?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
+async fn fetch_latest_caddy_release() -> Result<String> {
+    let resp = shared_http_client()?
         .get("https://api.github.com/repos/caddyserver/caddy/releases/latest")
+        .timeout(std::time::Duration::from_secs(20))
         .send()
         .await?;
     if !resp.status().is_success() {
@@ -414,11 +423,9 @@ fn extract_caddy_binary(archive_path: &std::path::Path, dest: &std::path::Path) 
 
 async fn fetch_caddy_checksum(version: &str, asset: &str) -> Result<String> {
     let url = format!("{CADDY_BASE}/v{version}/caddy_{version}_checksums.txt");
-    let text = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?
+    let text = shared_http_client()?
         .get(&url)
+        .timeout(std::time::Duration::from_secs(30))
         .send()
         .await?
         .error_for_status()?
@@ -521,6 +528,7 @@ impl CaddySupervisor {
                 }
             }
         }
+        drop(guard);
         // A Caddy this app configured in an earlier session (e.g. after a
         // crash) is adopted; any other Caddy on :2019 is not ours.
         is_gateway_live().await
@@ -611,6 +619,7 @@ impl CaddySupervisor {
         let _op = self.ops.lock().await;
         let mut guard = self.child.lock().await;
         let child = guard.take();
+        drop(guard);
         // Ask Caddy to stop itself first (it closes listeners and finishes
         // in-flight requests), and only kill it when that does not work. The
         // request goes out for our own child, or for a Caddy adopted after a
@@ -619,11 +628,12 @@ impl CaddySupervisor {
         let had_child = child.is_some();
         let was_adopted = !had_child && is_gateway_live().await;
         if had_child || was_adopted {
-            if let Ok(client) = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(3))
-                .build()
-            {
-                let _ = client.post("http://127.0.0.1:2019/stop").send().await;
+            if let Ok(client) = shared_http_client() {
+                let _ = client
+                    .post("http://127.0.0.1:2019/stop")
+                    .timeout(std::time::Duration::from_secs(3))
+                    .send()
+                    .await;
             }
         }
         if let Some(mut child) = child {
@@ -662,12 +672,9 @@ impl CaddySupervisor {
         let bin = self.paths.binary();
         let bind_http = self.bind_http_async(&bin, http_port, true).await;
         let json_body = generate_caddy_json(http_port, https_port, routes, bind_http)?;
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()?;
-
-        let resp = client
+        let resp = shared_http_client()?
             .post("http://127.0.0.1:2019/load")
+            .timeout(std::time::Duration::from_secs(5))
             .header("Content-Type", "application/json")
             .body(json_body)
             .send()
@@ -719,26 +726,41 @@ impl Default for CaddySupervisor {
     }
 }
 
+/// Fast TCP pre-check on Caddy's admin port so offline checks fail in
+/// microseconds without allocating HTTP connection machinery.
+async fn is_admin_port_open() -> bool {
+    tokio::task::spawn_blocking(|| {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 2019));
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(50)).is_ok()
+    })
+    .await
+    .unwrap_or(false)
+}
+
 pub async fn is_admin_api_live() -> bool {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(500))
-        .build();
-    if let Ok(c) = client {
-        c.get("http://127.0.0.1:2019/config/").send().await.is_ok_and(|r| r.status().is_success())
-    } else {
-        false
+    if !is_admin_port_open().await {
+        return false;
     }
+    let Ok(c) = shared_http_client() else {
+        return false;
+    };
+    c.get("http://127.0.0.1:2019/config/")
+        .timeout(std::time::Duration::from_millis(500))
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
 }
 
 /// True when the Caddy on :2019 carries this app's gateway config.
 pub async fn is_gateway_live() -> bool {
-    let Ok(c) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(500))
-        .build()
-    else {
+    if !is_admin_port_open().await {
+        return false;
+    }
+    let Ok(c) = shared_http_client() else {
         return false;
     };
     c.get(format!("http://127.0.0.1:2019/id/{GATEWAY_ID}"))
+        .timeout(std::time::Duration::from_millis(500))
         .send()
         .await
         .is_ok_and(|r| r.status().is_success())

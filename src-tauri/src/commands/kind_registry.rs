@@ -137,7 +137,7 @@ pub(crate) async fn registry_status_core(state: &AppState) -> Result<RegistrySta
         .is_some_and(|n| n.contains_key(KIND_NETWORK));
     let mut connected = Vec::new();
     if on_kind {
-        let running_clusters: Vec<String> = super::kind::list_kind_clusters_core(state)
+        let running_clusters: Vec<String> = super::kind::list_kind_clusters_summary(state)
             .await
             .unwrap_or_default()
             .into_iter()
@@ -628,9 +628,7 @@ pub(crate) async fn push_to_local_registry_core(
         let (r, t) = base.rsplit_once(':').ok_or("bad target ref")?;
         (r, t.to_string())
     } else if let Some(d) = digest {
-        let hex = d.split(':').nth(1).unwrap_or(d);
-        let short = &hex[..hex.len().min(12)];
-        (base, format!("sha256-{short}"))
+        (base, short_digest_tag(d))
     } else {
         return Err("bad target ref".into());
     };
@@ -647,6 +645,12 @@ pub(crate) async fn push_to_local_registry_core(
         .map_err(|e| format!("tag {image} as {push_ref}: {e}"))?;
     super::images::push_image_core(state, app, push_ref.clone()).await?;
     Ok(push_ref)
+}
+
+fn short_digest_tag(digest: &str) -> String {
+    let hex = digest.split(':').nth(1).unwrap_or(digest);
+    let short: String = hex.chars().take(12).collect();
+    format!("sha256-{short}")
 }
 
 #[cfg(test)]
@@ -674,5 +678,11 @@ mod tests {
         let cm = hosting_configmap();
         assert!(cm.contains("namespace: kube-public") && cm.contains("host: \"localhost:5001\""));
         assert!(is_local_registry_host("localhost:5001") && !is_local_registry_host("docker.io"));
+    }
+
+    #[test]
+    fn short_digest_tag_handles_multibyte_utf8_safely() {
+        assert_eq!(short_digest_tag("sha256:abcdef0123456789"), "sha256-abcdef012345");
+        assert_eq!(short_digest_tag("sha256:ééééééééééééé"), "sha256-éééééééééééé");
     }
 }

@@ -80,7 +80,7 @@ export interface ContainerDetails {
   networks?: string[];
   env: string[];
   command: string;
-  raw_json: string;
+  raw_json?: string;
   limits: ResourceLimits;
   /** Current restart policy as inspect reports it ("" when unknown). */
   restart_policy?: string;

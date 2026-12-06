@@ -154,6 +154,12 @@ const kindClusters = createCoalescedFetch(() => invoke<KindCluster[]>("list_kind
 const kindChanged = <T,>(pending: Promise<T>): Promise<T> =>
   pending.finally(() => kindClusters.invalidate());
 
+const appConfig = createCoalescedFetch(() => invoke<AppConfig>("get_app_config"), 5_000);
+
+/** Runs a config-mutating call and drops the shared AppConfig cache once it settles. */
+const configChanged = <T,>(pending: Promise<T>): Promise<T> =>
+  pending.finally(() => appConfig.invalidate());
+
 export const api = {
   // System
   getEngineStatus: () => invoke<DaemonState>("get_engine_status"),
@@ -164,7 +170,8 @@ export const api = {
   checkCliUpdate: () => invoke<CliUpdateInfo>("check_cli_update"),
   installCliUpdate: (version: string) =>
     invoke<string>("install_cli_update", { version }),
-  toggleCliShim: (enabled: boolean) => invoke<CliShimStatus>("toggle_cli_shim", { enabled }),
+  toggleCliShim: (enabled: boolean) =>
+    configChanged(invoke<CliShimStatus>("toggle_cli_shim", { enabled })),
   checkComposeUpdate: () => invoke<ComposeUpdateInfo>("check_compose_update"),
   installComposeUpdate: (version: string) =>
     invoke<string>("install_compose_update", { version }),
@@ -182,17 +189,19 @@ export const api = {
   /** `fresh` bypasses the backend's 30s cache (after a prune or a manual refresh). */
   getDiskUsage: (fresh = false) => invoke<DfReport>("get_disk_usage", { fresh }),
   pruneSystem: () => invoke<number>("prune_system"),
-  getAppConfig: () => invoke<AppConfig>("get_app_config"),
-  saveAppConfig: (config: AppConfig) => invoke<void>("save_app_config", { config }),
+  getAppConfig: () => appConfig.get(),
+  saveAppConfig: (config: AppConfig) =>
+    configChanged(invoke<void>("save_app_config", { config })),
   /** Saves only these fields, merged into the live config on the backend. */
-  patchAppConfig: (patch: Partial<AppConfig>) => invoke<void>("patch_app_config", { patch }),
+  patchAppConfig: (patch: Partial<AppConfig>) =>
+    configChanged(invoke<void>("patch_app_config", { patch })),
 
   // MCP front-end (Settings → MCP, and the MCP page)
   mcpStatus: () => invoke<McpStatus>("mcp_status"),
   /** Enables/disables the loopback HTTP transport; `port` omitted = keep current. */
   mcpSetEnabled: (enabled: boolean, port?: number) =>
-    invoke<McpStatus>("mcp_set_enabled", { enabled, port }),
-  mcpRotateToken: () => invoke<McpStatus>("mcp_rotate_token"),
+    configChanged(invoke<McpStatus>("mcp_set_enabled", { enabled, port })),
+  mcpRotateToken: () => configChanged(invoke<McpStatus>("mcp_rotate_token")),
   mcpSetReadOnly: (readOnly: boolean) => invoke<McpStatus>("mcp_set_read_only", { readOnly }),
   /** Returns the bearer token itself — call only when the user asks to see it. */
   mcpToken: () => invoke<string>("mcp_token"),
@@ -270,7 +279,8 @@ export const api = {
   unpauseContainer: (id: string) => invoke<void>("unpause_container", { id }),
   removeContainer: (id: string, force: boolean = false) => invoke<void>("remove_container", { id, force }),
   renameContainer: (id: string, newName: string) => invoke<void>("rename_container", { id, newName }),
-  inspectContainer: (id: string) => invoke<ContainerDetails>("inspect_container", { id }),
+  inspectContainer: (id: string, includeRaw = false) =>
+    invoke<ContainerDetails>("inspect_container", { id, includeRaw }),
   getContainerLogs: (id: string, tail: string = "200", timestamps?: boolean, since?: number) =>
     invoke<string>("get_container_logs", { id, tail, timestamps, since }),
   getContainerStats: (id: string) => invoke<ContainerStats>("get_container_stats", { id }),

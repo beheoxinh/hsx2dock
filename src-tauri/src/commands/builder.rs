@@ -8,7 +8,8 @@
 //! - `runs/<id>.json` steps and log lines of one finished run
 //! - `tmp/<id>/`    per-run DOCKER_CONFIG holding registry logins (removed after)
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -293,8 +294,11 @@ struct Inner {
 
 static INNER: LazyLock<Mutex<Inner>> = LazyLock::new(Default::default);
 
-/// Serialises writes of the JSON files (they are rewritten whole).
-static FILE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Default::default);
+/// Serialises `state.json` snapshot + disk persistence (never held inside `INNER`).
+static STATE_SAVE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Default::default);
+/// Serialises `runs.json` snapshot + disk persistence (never held inside `INNER`).
+static HISTORY_SAVE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Default::default);
+static JSON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Where run events go: the window when there is one. The standalone MCP
 /// binary has no window, and builds still run there.
@@ -346,22 +350,31 @@ fn load_into(g: &mut Inner, dir: &Path) {
         .unwrap_or_default();
 }
 
-/// Writes `value` next to `path` and renames it into place. The failure is
-/// logged here and returned, so a caller that must not report success for an
-/// unsaved change (saving a project) can pass it on.
+/// Writes `value` next to `path` atomically (`fsync` + rename). The failure
+/// is logged here and returned, so a caller that must not report success for
+/// an unsaved change (saving a project) can pass it on.
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let result = (|| {
+        use std::io::Write as _;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let tmp = path.with_extension("json.tmp");
+        let seq = JSON_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
         let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, path).map_err(|e| {
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)
+        })();
+        if let Err(e) = write_res {
             let _ = std::fs::remove_file(&tmp);
-            e.to_string()
-        })
+            return Err(e.to_string());
+        }
+        Ok(())
     })();
     if let Err(e) = &result {
         tracing::warn!("builder: could not write {}: {e}", path.display());
@@ -369,11 +382,12 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     result.map_err(|e| format!("could not save {}: {e}", path.display()))
 }
 
-fn save_state(g: &Inner) -> Result<(), String> {
-    let file = StateFile { max_parallel: g.max_parallel, projects: g.projects.clone() };
-    let path = root().join("state.json");
-    // Small file; written off the async runtime by the callers that can.
-    write_json(&path, &file)
+fn snapshot_state(g: &Inner) -> StateFile {
+    StateFile { max_parallel: g.max_parallel, projects: g.projects.clone() }
+}
+
+fn save_state_snapshot(file: &StateFile) -> Result<(), String> {
+    write_json(&root().join("state.json"), file)
 }
 
 fn save_history(history: Vec<BuildRun>) {
@@ -698,29 +712,37 @@ pub(crate) fn save_project_core(mut project: BuildProject) -> Result<BuildProjec
     for t in &project.tags {
         buildx::expand_tag(t, &probe)?;
     }
-    let mut g = lock();
-    if g
-        .projects
-        .iter()
-        .any(|p| p.id != project.id && p.name.eq_ignore_ascii_case(&project.name))
-    {
-        return Err(format!("A project named '{}' already exists", project.name));
+    let _save_guard = STATE_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (snapshot, prev_projects) = {
+        let mut g = lock();
+        if g
+            .projects
+            .iter()
+            .any(|p| p.id != project.id && p.name.eq_ignore_ascii_case(&project.name))
+        {
+            return Err(format!("A project named '{}' already exists", project.name));
+        }
+        let prev = g.projects.clone();
+        let now = now_ms();
+        project.updated_at = now;
+        if project.id.is_empty() {
+            project.id = uuid::Uuid::new_v4().to_string();
+            project.created_at = now;
+            g.projects.push(project.clone());
+        } else {
+            safe_id(&project.id)?;
+            let Some(slot) = g.projects.iter_mut().find(|p| p.id == project.id) else {
+                return Err("Project not found".to_string());
+            };
+            project.created_at = slot.created_at;
+            *slot = project.clone();
+        }
+        (snapshot_state(&g), prev)
+    };
+    if let Err(e) = save_state_snapshot(&snapshot) {
+        lock().projects = prev_projects;
+        return Err(e);
     }
-    let now = now_ms();
-    project.updated_at = now;
-    if project.id.is_empty() {
-        project.id = uuid::Uuid::new_v4().to_string();
-        project.created_at = now;
-        g.projects.push(project.clone());
-    } else {
-        safe_id(&project.id)?;
-        let Some(slot) = g.projects.iter_mut().find(|p| p.id == project.id) else {
-            return Err("Project not found".to_string());
-        };
-        project.created_at = slot.created_at;
-        *slot = project.clone();
-    }
-    save_state(&g)?;
     Ok(project)
 }
 
@@ -732,26 +754,43 @@ pub async fn builder_delete_project(
 ) -> Result<(), String> {
     REBUILD_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     tokio::task::spawn_blocking(move || {
-        let mut g = lock();
-        if g.active.values().any(|a| a.run.project_id == id) {
-            return Err("Cancel this project's running builds first".to_string());
+        {
+            let _save_guard = STATE_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (snapshot, idx, removed_proj) = {
+                let mut g = lock();
+                if g.active.values().any(|a| a.run.project_id == id) {
+                    return Err("Cancel this project's running builds first".to_string());
+                }
+                let Some(idx) = g.projects.iter().position(|p| p.id == id) else {
+                    return Err("Project not found".to_string());
+                };
+                let removed_proj = g.projects.remove(idx);
+                (snapshot_state(&g), idx, removed_proj)
+            };
+            if let Err(e) = save_state_snapshot(&snapshot) {
+                let mut g = lock();
+                let pos = idx.min(g.projects.len());
+                g.projects.insert(pos, removed_proj);
+                return Err(e);
+            }
         }
-        let before = g.projects.len();
-        g.projects.retain(|p| p.id != id);
-        if g.projects.len() == before {
-            return Err("Project not found".to_string());
-        }
-        let (gone, kept): (Vec<BuildRun>, Vec<BuildRun>) =
-            std::mem::take(&mut g.history).into_iter().partition(|r| r.project_id == id);
-        g.history = kept;
-        let saved = save_state(&g);
-        let history = g.history.clone();
-        drop(g);
-        save_history(history);
+        let gone = {
+            let _hist_guard = HISTORY_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (gone, history) = {
+                let mut g = lock();
+                let (gone, kept): (Vec<BuildRun>, Vec<BuildRun>) =
+                    std::mem::take(&mut g.history).into_iter().partition(|r| r.project_id == id);
+                g.history = kept;
+                let history = g.history.clone();
+                (gone, history)
+            };
+            save_history(history);
+            gone
+        };
         for r in gone {
             let _ = std::fs::remove_file(detail_path(&r.id));
         }
-        saved
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -858,9 +897,18 @@ pub async fn builder_set_max_parallel(
 ) -> Result<u32, String> {
     let v = value.clamp(1, MAX_PARALLEL);
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let mut g = lock();
-        g.max_parallel = v;
-        save_state(&g)
+        let _save_guard = STATE_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (snapshot, prev) = {
+            let mut g = lock();
+            let prev = g.max_parallel;
+            g.max_parallel = v;
+            (snapshot_state(&g), prev)
+        };
+        if let Err(e) = save_state_snapshot(&snapshot) {
+            lock().max_parallel = prev;
+            return Err(e);
+        }
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1155,7 +1203,7 @@ fn pump(sink: &Sink, state: &Arc<AppState>) {
         sink.emit("builder-run", &run);
         let sink = sink.clone();
         let state = state.clone();
-        tokio::spawn(async move {
+        crate::runtime::spawn(async move {
             execute(sink, state, run, prepared, cancel, cancel_notify).await;
         });
     }
@@ -1699,17 +1747,20 @@ pub async fn builder_compose_attach(file_path: String, service: String, image: S
 /// start whatever is queued next.
 async fn finish(sink: &Sink, state: &Arc<AppState>, run: BuildRun, steps: Vec<BuildStepState>, logs: Vec<BuildLogLine>) {
     debug_assert!(run.status.finished());
-    let (history, dropped) = {
+    let dropped = {
         let mut g = lock();
         g.active.remove(&run.id);
         g.history.insert(0, run.clone());
-        let dropped = prune_history(&mut g.history);
-        (g.history.clone(), dropped)
+        prune_history(&mut g.history)
     };
     let detail = BuildRunDetail { run: run.clone(), steps, logs };
     let _ = tokio::task::spawn_blocking(move || {
         let _ = write_json(&detail_path(&detail.run.id), &detail);
-        save_history(history);
+        {
+            let _hist_guard = HISTORY_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let history = lock().history.clone();
+            save_history(history);
+        }
         for id in dropped {
             let _ = std::fs::remove_file(detail_path(&id));
         }
@@ -1724,7 +1775,7 @@ async fn finish(sink: &Sink, state: &Arc<AppState>, run: BuildRun, steps: Vec<Bu
     if again && run.status != RunStatus::Cancelled {
         let (sink, state, id) = (sink.clone(), state.clone(), run.project_id.clone());
         // Spawned: awaiting `start_core` here would make `finish` recursive.
-        tokio::spawn(async move {
+        crate::runtime::spawn(async move {
             if let Err(e) = start_core(sink.0.as_ref(), &state, &id, None, None, "watch").await {
                 tracing::warn!("builder watch rebuild failed to start: {e}");
             }
@@ -1853,13 +1904,15 @@ pub async fn builder_run_detail(run_id: String) -> Result<BuildRunDetail, String
 pub async fn builder_delete_run(run_id: String) -> Result<(), String> {
     safe_id(&run_id)?;
     tokio::task::spawn_blocking(move || {
-        let mut g = lock();
-        if g.active.contains_key(&run_id) {
-            return Err("Cancel the build before deleting it".to_string());
-        }
-        g.history.retain(|r| r.id != run_id);
-        let history = g.history.clone();
-        drop(g);
+        let _hist_guard = HISTORY_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let history = {
+            let mut g = lock();
+            if g.active.contains_key(&run_id) {
+                return Err("Cancel the build before deleting it".to_string());
+            }
+            g.history.retain(|r| r.id != run_id);
+            g.history.clone()
+        };
         save_history(history);
         let _ = std::fs::remove_file(detail_path(&run_id));
         Ok(())
@@ -1871,13 +1924,16 @@ pub async fn builder_delete_run(run_id: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn builder_clear_history(project_id: Option<String>) -> Result<usize, String> {
     tokio::task::spawn_blocking(move || {
-        let mut g = lock();
-        let (gone, kept): (Vec<BuildRun>, Vec<BuildRun>) = std::mem::take(&mut g.history)
-            .into_iter()
-            .partition(|r| project_id.as_deref().is_none_or(|p| r.project_id == p));
-        g.history = kept;
-        let history = g.history.clone();
-        drop(g);
+        let _hist_guard = HISTORY_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (gone, history) = {
+            let mut g = lock();
+            let (gone, kept): (Vec<BuildRun>, Vec<BuildRun>) = std::mem::take(&mut g.history)
+                .into_iter()
+                .partition(|r| project_id.as_deref().is_none_or(|p| r.project_id == p));
+            g.history = kept;
+            let history = g.history.clone();
+            (gone, history)
+        };
         save_history(history);
         for r in &gone {
             let _ = std::fs::remove_file(detail_path(&r.id));
@@ -2015,6 +2071,7 @@ pub struct ContextSize {
 }
 
 const SIZE_WALK_LIMIT: u64 = 200_000;
+const TOP_LARGEST_FILES: usize = 20;
 
 pub(crate) fn context_size(dir: &Path, dockerfile: &str) -> Result<ContextSize, String> {
     use crate::docker::client::DockerIgnore;
@@ -2025,7 +2082,7 @@ pub(crate) fn context_size(dir: &Path, dockerfile: &str) -> Result<ContextSize, 
     let ignore = text.as_deref().map(DockerIgnore::parse).unwrap_or_default();
     let keep = [dockerfile.trim_start_matches("./").to_string(), ".dockerignore".to_string()];
     let mut out = ContextSize { has_dockerignore: text.is_some(), ..Default::default() };
-    let mut largest: Vec<SizedPath> = Vec::new();
+    let mut largest: BinaryHeap<Reverse<(u64, String)>> = BinaryHeap::with_capacity(TOP_LARGEST_FILES + 1);
     let mut top: HashMap<String, u64> = HashMap::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -2059,15 +2116,21 @@ pub(crate) fn context_size(dir: &Path, dockerfile: &str) -> Result<ContextSize, 
                 out.file_count += 1;
                 let head = rel.split('/').next().unwrap_or(&rel).to_string();
                 *top.entry(head).or_default() += size;
-                if largest.len() < 20 || largest.last().is_some_and(|l| l.size < size) {
-                    largest.push(SizedPath { path: rel, size });
-                    largest.sort_by_key(|l| std::cmp::Reverse(l.size));
-                    largest.truncate(20);
+                if largest.len() < TOP_LARGEST_FILES {
+                    largest.push(Reverse((size, rel)));
+                } else if largest.peek().is_some_and(|top| size > (top.0).0) {
+                    largest.pop();
+                    largest.push(Reverse((size, rel)));
                 }
             }
         }
     }
-    out.largest = largest;
+    let mut largest_vec: Vec<SizedPath> = largest
+        .into_iter()
+        .map(|Reverse((size, path))| SizedPath { path, size })
+        .collect();
+    largest_vec.sort_by(|a, b| b.size.cmp(&a.size).then(a.path.cmp(&b.path)));
+    out.largest = largest_vec;
     let mut top: Vec<SizedPath> = top.into_iter().map(|(path, size)| SizedPath { path, size }).collect();
     top.sort_by(|a, b| b.size.cmp(&a.size).then(a.path.cmp(&b.path)));
     top.truncate(15);
@@ -2186,7 +2249,7 @@ pub(crate) fn sync_watches(app: Option<&AppHandle>, state: &Arc<AppState>) {
         let state = state.clone();
         let task_info = info.clone();
         let project = p.clone();
-        tokio::spawn(async move { watch_task(sink, state, project, task_info, rx).await });
+        crate::runtime::spawn(async move { watch_task(sink, state, project, task_info, rx).await });
         g.insert(p.id.clone(), WatchHandle { fingerprint: fp, _stop: tx, info });
     }
 }
@@ -2364,15 +2427,95 @@ pub fn stop_watches() {
     WATCHES.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
-/// Remove per-run config dirs a crash may have left behind (they hold
-/// registry logins). Called once at startup.
+/// Remove per-run config dirs (which hold registry logins), `.tmp` files,
+/// orphan `runs/` entries, and orphan/stale `scans/` entries left behind by
+/// crashes. Called once at startup.
 pub fn sweep_tmp() {
-    let dir = root().join("tmp");
-    if let Ok(entries) = std::fs::read_dir(&dir) {
+    let known_run_ids: HashSet<String> = {
+        let g = lock();
+        g.history
+            .iter()
+            .map(|r| r.id.clone())
+            .chain(g.active.keys().cloned())
+            .collect()
+    };
+    sweep_tmp_in(&root(), &known_run_ids);
+}
+
+fn sweep_tmp_in(base: &Path, known_run_ids: &HashSet<String>) {
+    const SCAN_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+    // 1. Per-run DOCKER_CONFIG dirs under `tmp/`.
+    let tmp_dir = base.join("tmp");
+    if let Ok(entries) = std::fs::read_dir(&tmp_dir) {
         for e in entries.flatten() {
             let p = e.path();
-            let _ = std::fs::remove_file(p.join("buildx"));
-            let _ = std::fs::remove_dir_all(&p);
+            if p.is_dir() {
+                let _ = std::fs::remove_file(p.join("buildx"));
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+
+    // 2. Leftover atomic write `.tmp` files in `builder/`.
+    if let Ok(entries) = std::fs::read_dir(base) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            if name.to_string_lossy().ends_with(".tmp") && e.file_type().is_ok_and(|t| t.is_file()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
+    // 3. Orphan build run directories / `.tmp` / unreferenced `<id>.json` under `runs/`.
+    let runs_dir = base.join("runs");
+    if let Ok(entries) = std::fs::read_dir(&runs_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".tmp") {
+                let _ = std::fs::remove_file(&p);
+                continue;
+            }
+            if let Some(stem) = name.strip_suffix(".json") {
+                if !known_run_ids.contains(stem) {
+                    let _ = std::fs::remove_file(&p);
+                }
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+
+    // 4. Orphan scan directories / `.tmp` / expired scan reports under `scans/`.
+    let scans_dir = base.join("scans");
+    if let Ok(entries) = std::fs::read_dir(&scans_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".tmp") || !name.ends_with(".json") {
+                let _ = std::fs::remove_file(&p);
+                continue;
+            }
+            let stale = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age > SCAN_MAX_AGE);
+            if stale {
+                let _ = std::fs::remove_file(&p);
+            }
         }
     }
 }
@@ -2451,5 +2594,49 @@ mod tests {
         load_into(&mut g, Path::new("/nonexistent/hsx2dock-builder"));
         assert_eq!(g.max_parallel, DEFAULT_PARALLEL);
         assert!(g.projects.is_empty());
+    }
+
+    #[test]
+    fn context_size_returns_top_largest_descending() {
+        let dir = std::env::temp_dir().join(format!("hsx2dock-ctx-size-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for i in 0..30usize {
+            let data = vec![b'a'; (i + 1) * 10];
+            std::fs::write(dir.join(format!("sub/f{i:02}.bin")), data).unwrap();
+        }
+        let res = context_size(&dir, "Dockerfile").unwrap();
+        assert_eq!(res.file_count, 30);
+        assert_eq!(res.largest.len(), TOP_LARGEST_FILES);
+        assert_eq!(res.largest[0].size, 300);
+        assert_eq!(res.largest[TOP_LARGEST_FILES - 1].size, 110);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_tmp_cleans_orphans_and_preserves_known_runs() {
+        let dir = std::env::temp_dir().join(format!("hsx2dock-sweep-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("tmp/run-1")).unwrap();
+        std::fs::create_dir_all(dir.join("runs/orphan-dir")).unwrap();
+        std::fs::create_dir_all(dir.join("scans/orphan-scan-dir")).unwrap();
+        std::fs::write(dir.join(".state.json.1.0.tmp"), b"{}").unwrap();
+        std::fs::write(dir.join("runs/known.json"), b"{}").unwrap();
+        std::fs::write(dir.join("runs/orphan.json"), b"{}").unwrap();
+        std::fs::write(dir.join("runs/.known.json.1.0.tmp"), b"{}").unwrap();
+        std::fs::write(dir.join("scans/keep.json"), b"{}").unwrap();
+        std::fs::write(dir.join("scans/partial.tmp"), b"{}").unwrap();
+
+        let known = HashSet::from(["known".to_string()]);
+        sweep_tmp_in(&dir, &known);
+
+        assert!(!dir.join("tmp/run-1").exists());
+        assert!(!dir.join(".state.json.1.0.tmp").exists());
+        assert!(!dir.join("runs/orphan-dir").exists());
+        assert!(!dir.join("runs/orphan.json").exists());
+        assert!(!dir.join("runs/.known.json.1.0.tmp").exists());
+        assert!(dir.join("runs/known.json").exists());
+        assert!(!dir.join("scans/orphan-scan-dir").exists());
+        assert!(!dir.join("scans/partial.tmp").exists());
+        assert!(dir.join("scans/keep.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

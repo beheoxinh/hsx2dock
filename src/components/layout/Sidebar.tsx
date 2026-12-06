@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { motion } from "framer-motion";
 import { cn } from "../../lib/utils";
+import { useRunningContainersCount } from "../../lib/containerStore";
 import { useTranslation, type TranslationKey } from "../../i18n";
 import type { DaemonState } from "../../types";
 
@@ -148,10 +149,17 @@ export const Sidebar = React.memo<SidebarProps>(function Sidebar({
   activeTab,
   setActiveTab,
   daemonState = "Stopped",
-  runningContainersCount = 0,
+  runningContainersCount: runningContainersCountProp,
   builderBadge = null,
 }) {
   const { t } = useTranslation();
+  const storeRunningCount = useRunningContainersCount();
+  const runningContainersCount =
+    runningContainersCountProp !== undefined
+      ? runningContainersCountProp
+      : daemonState === "Running"
+        ? storeRunningCount
+        : 0;
   const footerStatus =
     daemonState === "Running"
       ? { iconClass: "text-emerald-400", text: t("common.sidebar.footer.running") }
