@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { X } from "lucide-react";
 import { Button } from "../ui/Button";
+import { ModalShell } from "../ui/ModalShell";
 import { useModal } from "../ui/ModalContext";
 import { useToast } from "../ui/Toast";
 import { api, disposeListener } from "../../lib/api";
@@ -45,7 +46,7 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
   // Mirrors `busy` for handlers that run before React re-renders.
   const busyRef = useRef(false);
   // Confirm dialogs open on top; Escape must not close this modal under them.
-  const dialogOpen = useRef(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const [note, setNote] = useState("");
   const [progress, setProgress] = useState<{ line: string; error: string | null } | null>(null);
   // The cluster whose progress events are shown: this one, or a clone target.
@@ -82,20 +83,12 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
     [cluster]
   );
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busyRef.current && !dialogOpen.current) onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
   const confirmAction = async (message: string, title: string, type: "warning" | "danger") => {
-    dialogOpen.current = true;
+    setConfirmOpen(true);
     try {
       return await modal.showConfirm(message, title, type);
     } finally {
-      dialogOpen.current = false;
+      setConfirmOpen(false);
     }
   };
 
@@ -152,9 +145,7 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
     });
   };
 
-  const openClone = async (snap: ClusterSnapshot) => {
-    setCloneOf(snap.id);
-    setCloneName("");
+  const loadClusterNames = useCallback(async () => {
     setNamesLoading(true);
     setClusterNames(null);
     try {
@@ -165,6 +156,12 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
     } finally {
       setNamesLoading(false);
     }
+  }, [toast]);
+
+  const openClone = async (snap: ClusterSnapshot) => {
+    setCloneOf(snap.id);
+    setCloneName("");
+    await loadClusterNames();
   };
 
   const cloneIssue =
@@ -201,18 +198,14 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
-      onClick={() => !locked && onClose()}
+    <ModalShell
+      open
+      onClose={onClose}
+      busy={locked || confirmOpen}
+      ariaLabel={`Snapshots: ${cluster}`}
+      className="flex max-h-[90vh] w-full max-w-3xl flex-col rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="snapshots-title"
-        onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[90vh] w-full max-w-3xl flex-col rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
-      >
-        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
+      <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
           <div>
             <h2 id="snapshots-title" className="text-sm font-semibold text-white">
               Snapshots: {cluster}
@@ -268,7 +261,7 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
             </div>
           </section>
 
-          {busy && (
+          {(busy || progress?.error) && (
             <div
               role="status"
               className={`min-h-9 break-all rounded-none border px-3 py-2 font-mono text-xs ${
@@ -384,7 +377,17 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
                             {namesLoading ? (
                               <span className="text-zinc-500">Checking existing clusters…</span>
                             ) : clusterNames === null ? (
-                              <span className="text-rose-400">Cluster names are unavailable, so a clone cannot be checked.</span>
+                              <span className="inline-flex items-center gap-2 text-rose-400">
+                                <span>Cluster names are unavailable, so a clone cannot be checked.</span>
+                                <button
+                                  type="button"
+                                  disabled={locked || namesLoading}
+                                  onClick={() => void loadClusterNames()}
+                                  className="underline hover:text-rose-200 disabled:opacity-50"
+                                >
+                                  Retry
+                                </button>
+                              </span>
                             ) : cloneIssue ? (
                               <span className="text-rose-400">{cloneIssue}</span>
                             ) : (
@@ -402,7 +405,6 @@ export const SnapshotsModal: React.FC<SnapshotsModalProps> = ({
             )}
           </section>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 };

@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Link2, Loader2, X } from "lucide-react";
 import { api } from "../../lib/api";
 import type { K8sServiceInfo, KindCluster, ServiceLink, ServiceLinkCheck } from "../../types";
 import { Button } from "../ui/Button";
+import { ModalShell } from "../ui/ModalShell";
 import { useModal } from "../ui/ModalContext";
 import { useToast } from "../ui/Toast";
 
@@ -24,9 +25,15 @@ interface CheckState {
 }
 
 /** Service links on one cluster: list, per-row port check and unlink, plus a link dialog. */
-export const ServiceLinksPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
+export const ServiceLinksPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
+  cluster,
+  refreshKey: parentRefreshKey = 0,
+}) => {
   const toast = useToast();
   const modal = useModal();
+  const activeClusterRef = useRef(cluster);
+  activeClusterRef.current = cluster;
+
   const [links, setLinks] = useState<ServiceLink[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -34,6 +41,11 @@ export const ServiceLinksPanel: React.FC<{ cluster: string }> = ({ cluster }) =>
   const [checks, setChecks] = useState<Record<string, CheckState>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
+
+  useEffect(() => {
+    setDialogOpen(false);
+    setBusyKey(null);
+  }, [cluster]);
 
   useEffect(() => {
     let alive = true;
@@ -56,43 +68,56 @@ export const ServiceLinksPanel: React.FC<{ cluster: string }> = ({ cluster }) =>
     return () => {
       alive = false;
     };
-  }, [cluster, refreshKey]);
+  }, [cluster, refreshKey, parentRefreshKey]);
 
   // Check results belong to one cluster's rows; drop them when the cluster or list changes.
   useEffect(() => {
     setChecks({});
-  }, [cluster, refreshKey]);
+  }, [cluster, refreshKey, parentRefreshKey]);
 
   const runCheck = async (l: ServiceLink) => {
+    const target = cluster;
     const key = rowKey(l);
     setBusyKey(key);
     try {
-      const results = await api.checkServiceLink(cluster, l.namespace, l.name);
-      setChecks((prev) => ({ ...prev, [key]: { results } }));
+      const results = await api.checkServiceLink(target, l.namespace, l.name);
+      if (activeClusterRef.current === target) {
+        setChecks((prev) => ({ ...prev, [key]: { results } }));
+      }
     } catch (e) {
-      setChecks((prev) => ({ ...prev, [key]: { error: errText(e) } }));
+      if (activeClusterRef.current === target) {
+        setChecks((prev) => ({ ...prev, [key]: { error: errText(e) } }));
+      }
     } finally {
-      setBusyKey(null);
+      if (activeClusterRef.current === target) {
+        setBusyKey(null);
+      }
     }
   };
 
   const runUnlink = async (l: ServiceLink) => {
+    const target = cluster;
     const ok = await modal.showConfirm(
-      `Unlink ${l.namespace}/${l.name} (source ${l.source}) from ${cluster}?`,
+      `Unlink ${l.namespace}/${l.name} (source ${l.source}) from ${target}?`,
       "Unlink service",
       "danger"
     );
-    if (!ok) return;
+    if (!ok || activeClusterRef.current !== target) return;
     const key = rowKey(l);
     setBusyKey(key);
     try {
-      await api.unlinkClusterService(cluster, l.namespace, l.name);
+      await api.unlinkClusterService(target, l.namespace, l.name);
+      if (activeClusterRef.current !== target) return;
       toast.success("Service unlinked", key);
       setRefreshKey((k) => k + 1);
     } catch (e) {
-      toast.error("Unlink failed", errText(e));
+      if (activeClusterRef.current === target) {
+        toast.error("Unlink failed", errText(e));
+      }
     } finally {
-      setBusyKey(null);
+      if (activeClusterRef.current === target) {
+        setBusyKey(null);
+      }
     }
   };
 
@@ -353,27 +378,15 @@ export const LinkServiceDialog: React.FC<LinkServiceDialogProps> = ({ cluster, o
     }
   };
 
-  const onKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Escape" && !busy) {
-      e.preventDefault();
-      onClose();
-    }
-  };
-
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
-      onClick={() => !busy && onClose()}
+    <ModalShell
+      open
+      onClose={onClose}
+      busy={busy}
+      ariaLabel={`Link service into ${cluster}`}
+      className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="link-service-title"
-        onKeyDown={onKeyDown}
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
-      >
-        <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-800">
+      <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-800">
           <div>
             <span id="link-service-title" className="text-sm font-semibold text-white">
               Link service into {cluster}
@@ -541,7 +554,6 @@ export const LinkServiceDialog: React.FC<LinkServiceDialogProps> = ({ cluster, o
             Link service
           </Button>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 };

@@ -4,7 +4,6 @@ import { Card } from "../ui/Card";
 import { Switch } from "../ui/Switch";
 import { api } from "../../lib/api";
 import { useToast } from "../ui/Toast";
-import { cn } from "../../lib/utils";
 import type { ComposeAlertPrefs, ComposeProjectInfo, K8sAlertPrefs, KindCluster, NotificationPrefs } from "../../types";
 
 /** Matches the Rust `NotificationPrefs::default()` — all notifications on. */
@@ -75,7 +74,7 @@ const K8S_ROWS: { key: keyof Omit<K8sAlertPrefs, "enabled" | "muted_clusters">; 
  * menu reads the same config, so the two stay in sync), and saving always
  * re-reads the config first so it can never clobber the Settings page form.
  */
-export const NotificationsCard: React.FC = () => {
+export const NotificationsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0 }) => {
   const toast = useToast();
   const [prefs, setPrefs] = useState<NotificationPrefs | null>(null);
   const [busy, setBusy] = useState(false);
@@ -97,23 +96,32 @@ export const NotificationsCard: React.FC = () => {
       .listComposeProjects()
       .then(setProjects)
       .catch(() => setProjects([]));
-  }, []);
+  }, [refreshKey]);
 
-  const toggle = async (key: keyof NotificationPrefs) => {
+  /** Reads the latest config from disk before patching so tray changes are preserved. */
+  const patchNotifications = async (
+    merge: (live: NotificationPrefs) => NotificationPrefs
+  ): Promise<NotificationPrefs> => {
+    const cfg = await api.getAppConfig();
+    const live: NotificationPrefs = { ...DEFAULTS, ...(cfg.notifications ?? {}) };
+    const next = merge(live);
+    await api.patchAppConfig({ notifications: next });
+    return next;
+  };
+
+  const toggle = async (key: keyof NotificationPrefs, nextVal: boolean) => {
     if (!prefs || busy) return;
-    const next = { ...prefs, [key]: !prefs[key] };
-    setPrefs(next);
+    setPrefs({ ...prefs, [key]: nextVal });
     try {
       setBusy(true);
-      // Only this field: the Settings form may have saved others since this
-      // card mounted, and they must not be clobbered.
-      await api.patchAppConfig({ notifications: next });
+      const updated = await patchNotifications((live) => ({ ...live, [key]: nextVal }));
+      setPrefs(updated);
       toast.success(
-        next[key] ? "Notifications enabled" : "Notifications muted",
+        nextVal ? "Notifications enabled" : "Notifications muted",
         ROWS.find((r) => r.key === key)?.label ?? ""
       );
     } catch (e) {
-      setPrefs((prev) => (prev ? { ...prev, [key]: !next[key] } : prev));
+      setPrefs((prev) => (prev ? { ...prev, [key]: !nextVal } : prev));
       toast.error("Could not save notification settings", String(e));
     } finally {
       setBusy(false);
@@ -130,7 +138,8 @@ export const NotificationsCard: React.FC = () => {
     setPrefs({ ...prefs, k8s_alerts: next });
     try {
       setBusy(true);
-      await api.patchAppConfig({ notifications: { ...prefs, k8s_alerts: next } });
+      const updated = await patchNotifications((live) => ({ ...live, k8s_alerts: next }));
+      setPrefs(updated);
       toast.success(okTitle);
     } catch (e) {
       setPrefs((cur) => (cur ? { ...cur, k8s_alerts: prevK8s } : cur));
@@ -159,7 +168,8 @@ export const NotificationsCard: React.FC = () => {
     setPrefs({ ...prefs, compose_alerts: next });
     try {
       setBusy(true);
-      await api.patchAppConfig({ notifications: { ...prefs, compose_alerts: next } });
+      const updated = await patchNotifications((live) => ({ ...live, compose_alerts: next }));
+      setPrefs(updated);
       toast.success(okTitle);
     } catch (e) {
       setPrefs((cur) => (cur ? { ...cur, compose_alerts: prevCompose } : cur));
@@ -177,7 +187,7 @@ export const NotificationsCard: React.FC = () => {
   return (
     <Card className="space-y-4">
       <div className="flex items-start gap-3">
-        <div className="w-8 h-8 rounded-lg bg-blue-500/10 border border-blue-500/30 flex items-center justify-center shrink-0">
+        <div className="w-8 h-8 rounded-none bg-blue-500/10 border border-blue-500/30 flex items-center justify-center shrink-0">
           <Bell className="w-4 h-4 text-blue-400" />
         </div>
         <div>
@@ -191,37 +201,24 @@ export const NotificationsCard: React.FC = () => {
 
       <div className="space-y-1">
         {ROWS.map((row) => {
-          const on = prefs ? prefs[row.key] : DEFAULTS[row.key];
+          const on = prefs ? !!prefs[row.key] : !!DEFAULTS[row.key];
           return (
-            <button
+            <div
               key={row.key}
-              type="button"
-              role="switch"
-              aria-checked={!!on}
-              onClick={() => toggle(row.key)}
-              className="w-full flex items-center justify-between gap-4 px-3 py-2.5 rounded-xl hover:bg-zinc-900/60 transition-colors text-left"
+              className="w-full flex items-center justify-between gap-4 px-3 py-2.5 rounded-none hover:bg-zinc-900/60 transition-colors"
             >
-              <span className="min-w-0">
+              <div className="min-w-0">
                 <span className="block text-sm text-white">{row.label}</span>
                 <span className="block text-xs text-zinc-500 mt-0.5">{row.desc}</span>
-              </span>
-              <span
-                className={cn(
-                  "relative w-10 h-5.5 rounded-none border transition-colors shrink-0",
-                  on
-                    ? "bg-emerald-500/30 border-emerald-500/50"
-                    : "bg-zinc-800 border-zinc-700"
-                )}
-                style={{ height: "1.375rem" }}
-              >
-                <span
-                  className={cn(
-                    "absolute top-1/2 -translate-y-1/2 w-4 h-4 rounded-none transition-all",
-                    on ? "left-[1.3rem] bg-emerald-400" : "left-0.5 bg-zinc-500"
-                  )}
-                />
-              </span>
-            </button>
+              </div>
+              <Switch
+                label={row.label}
+                hideLabel
+                checked={on}
+                disabled={!mutable || busy}
+                onChange={(next) => void toggle(row.key, next)}
+              />
+            </div>
           );
         })}
       </div>

@@ -14,6 +14,7 @@ import {
 import { cn } from "../../lib/utils";
 import type { HelmChart, HelmRelease, HelmReleaseDetail, HelmRepo } from "../../types";
 import { Button } from "../ui/Button";
+import { ModalShell } from "../ui/ModalShell";
 import { useModal } from "../ui/ModalContext";
 import { StatusBadge } from "../ui/StatusBadge";
 import { useToast } from "../ui/Toast";
@@ -105,6 +106,27 @@ const UpgradeForm: React.FC<UpgradeFormProps> = ({
   const [version, setVersion] = useState("");
   const [values, setValues] = useState(() => cleanValuesText(initialValues));
   const [error, setError] = useState<string | null>(null);
+  const [repos, setRepos] = useState<HelmRepo[]>([]);
+
+  useEffect(() => {
+    let alive = true;
+    api
+      .helmRepoList()
+      .then((list) => {
+        if (alive) setRepos(list);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const trimmedChart = chart.trim();
+  const missingRepoPrefix =
+    trimmedChart !== "" &&
+    !trimmedChart.includes("/") &&
+    !trimmedChart.startsWith("oci://") &&
+    !trimmedChart.startsWith(".");
 
   const submit = async () => {
     const ref = chart.trim();
@@ -143,8 +165,33 @@ const UpgradeForm: React.FC<UpgradeFormProps> = ({
             disabled={!!busy}
             onChange={(e) => setChart(e.target.value)}
             placeholder="bitnami/redis"
-            className={INPUT_CLASS}
+            className={cn(INPUT_CLASS, missingRepoPrefix && "border-amber-500/60")}
           />
+          {missingRepoPrefix && (
+            <div className="mt-1.5 space-y-1 text-[11px] text-amber-300">
+              <p>
+                Helm upgrades require a repository prefix (for example{" "}
+                <span className="font-mono">bitnami/{trimmedChart}</span>) unless using an{" "}
+                <span className="font-mono">oci://</span> or local chart path.
+              </p>
+              {repos.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="text-zinc-500">Prefix with:</span>
+                  {repos.map((r) => (
+                    <button
+                      key={r.name}
+                      type="button"
+                      disabled={!!busy}
+                      onClick={() => setChart(`${r.name}/${trimmedChart}`)}
+                      className="rounded-none border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
+                    >
+                      {r.name}/{trimmedChart}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </label>
         <label className="block">
           <span className="mb-1 block text-xs text-zinc-400">Version (optional)</span>
@@ -219,11 +266,14 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
 
   const [picked, setPicked] = useState<HelmChart | null>(null);
   const [valuesText, setValuesText] = useState("");
+  const [valuesLoading, setValuesLoading] = useState(false);
   const [valuesError, setValuesError] = useState<string | null>(null);
   const [releaseName, setReleaseName] = useState("");
   const [namespace, setNamespace] = useState("default");
   const [version, setVersion] = useState("");
   const [installError, setInstallError] = useState<string | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const pickSeqRef = useRef(0);
 
   const loadRepos = useCallback(async () => {
     const r = await run("repos", () => api.helmRepoList());
@@ -261,11 +311,17 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
   };
 
   const removeRepo = async (name: string) => {
-    const ok = await modal.showConfirm(
-      `Remove the Helm repository "${name}"? Charts from it will no longer be searchable until it is added back.`,
-      "Remove repository",
-      "warning"
-    );
+    setConfirmOpen(true);
+    let ok = false;
+    try {
+      ok = await modal.showConfirm(
+        `Remove the Helm repository "${name}"? Charts from it will no longer be searchable until it is added back.`,
+        "Remove repository",
+        "warning"
+      );
+    } finally {
+      setConfirmOpen(false);
+    }
     if (!ok) return;
     const r = await run("repo-remove", () => api.helmRepoRemove(name));
     if (!r) return;
@@ -303,6 +359,7 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
   };
 
   const pick = async (chart: HelmChart) => {
+    const seq = ++pickSeqRef.current;
     setPicked(chart);
     setVersion(chart.version);
     setReleaseName("");
@@ -310,10 +367,15 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
     setValuesText("");
     setValuesError(null);
     setInstallError(null);
-    const r = await run("values", () => api.helmShowValues(chart.name, chart.version || undefined));
-    if (!r) return;
-    if (r.ok) setValuesText(r.value);
-    else setValuesError(r.error);
+    setValuesLoading(true);
+    try {
+      const defaults = await api.helmShowValues(chart.name, chart.version || undefined);
+      if (seq === pickSeqRef.current) setValuesText(defaults);
+    } catch (e) {
+      if (seq === pickSeqRef.current) setValuesError(errorMessage(e));
+    } finally {
+      if (seq === pickSeqRef.current) setValuesLoading(false);
+    }
   };
 
   const trimmedName = releaseName.trim();
@@ -346,18 +408,14 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
   const repoNames = new Set((repos ?? []).map((r) => r.name));
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
-      onClick={() => !busy && onClose()}
+    <ModalShell
+      open
+      onClose={onClose}
+      busy={!!busy || confirmOpen}
+      ariaLabel="Install Helm chart"
+      className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="helm-install-title"
-        onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
-      >
-        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
+      <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
           <div>
             <span id="helm-install-title" className="text-sm font-semibold text-white">
               Install Helm chart
@@ -599,11 +657,11 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
 
               <label className="block">
                 <span className="mb-1 block text-xs text-zinc-400">
-                  Values (YAML){busy === "values" && " · loading chart defaults…"}
+                  Values (YAML){valuesLoading && " · loading chart defaults…"}
                 </span>
                 <textarea
                   value={valuesText}
-                  disabled={!!busy}
+                  disabled={!!busy || valuesLoading}
                   onChange={(e) => setValuesText(e.target.value)}
                   rows={12}
                   spellCheck={false}
@@ -641,9 +699,8 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
               </div>
             </section>
           )}
-        </div>
       </div>
-    </div>
+    </ModalShell>
   );
 };
 
@@ -651,7 +708,10 @@ const InstallDialog: React.FC<InstallDialogProps> = ({ cluster, busy, run, onClo
 // Panel
 // ---------------------------------------------------------------------------
 
-export const HelmPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
+export const HelmPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
+  cluster,
+  refreshKey,
+}) => {
   const toast = useToast();
   const modal = useModal();
   const { busy, run } = useHelmOps();
@@ -713,6 +773,10 @@ export const HelmPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
     void refreshReleases();
   }, [refreshReleases]);
 
+  useEffect(() => {
+    if (refreshKey) void refreshReleases();
+  }, [refreshKey, refreshReleases]);
+
   const openRelease = (rel: HelmRelease) => {
     const ref = { namespace: rel.namespace, name: rel.name };
     setSelected(ref);
@@ -745,7 +809,7 @@ export const HelmPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
     if (!ok) return;
     const c = cluster;
     const r = await run("uninstall", () => api.helmUninstall(c, ref.namespace, ref.name));
-    if (!r) return;
+    if (!r || clusterRef.current !== c) return;
     if (!r.ok) {
       setActionError(r.error);
       return;
@@ -764,7 +828,7 @@ export const HelmPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
     if (!ok) return;
     const c = cluster;
     const r = await run("rollback", () => api.helmRollback(c, ref.namespace, ref.name, revision));
-    if (!r) return;
+    if (!r || clusterRef.current !== c) return;
     if (!r.ok) {
       setActionError(r.error);
       return;

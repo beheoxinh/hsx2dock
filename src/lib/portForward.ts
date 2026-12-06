@@ -6,14 +6,17 @@
  *   node --test src/lib/portForward.test.ts
  */
 
-/** Ports 32768 and up are rejected because they are not reachable on this host. */
+/** Ports below the ephemeral range are always reachable on this host. */
 export const MAX_LOCAL_PORT = 32767;
+/** Ephemeral port range not forwarded to the host by pasta (mirrors backend `port_is_ephemeral`). */
+export const EPHEMERAL_PORT_MIN = 32768;
+export const EPHEMERAL_PORT_MAX = 60999;
 
 export type PortParse = { ok: true; port: number } | { ok: false; error: string };
 
 /**
  * Parses the local port field. Empty or whitespace means 0 (auto-pick).
- * 0 is also auto. 1..32767 is a fixed port.
+ * 0 is also auto. 1..32767 and 61000..65535 are valid fixed ports; 32768..60999 are ephemeral.
  */
 export function parseLocalPort(input: string): PortParse {
   const text = input.trim();
@@ -23,8 +26,11 @@ export function parseLocalPort(input: string): PortParse {
   }
   const port = Number(text);
   if (port === 0) return { ok: true, port: 0 };
-  if (port > MAX_LOCAL_PORT) {
-    return { ok: false, error: "Ports 32768 and up are not reachable on this host." };
+  if (port > 65535) {
+    return { ok: false, error: "Local port must be between 1 and 65535." };
+  }
+  if (port >= EPHEMERAL_PORT_MIN && port <= EPHEMERAL_PORT_MAX) {
+    return { ok: false, error: "Ports 32768–60999 are in the ephemeral range and not reachable on this host." };
   }
   return { ok: true, port };
 }

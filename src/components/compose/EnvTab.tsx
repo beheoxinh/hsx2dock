@@ -1,11 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Eye, EyeOff, FileText, Loader2, Play, Plus, RefreshCw, RotateCcw, Save, Table2, Trash2 } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Eye, EyeOff, FileText, Loader2, Play, Plus, RefreshCw, RotateCcw, Save, Table2, Trash2 } from "lucide-react";
 import { Button } from "../ui/Button";
 import { useToast } from "../ui/Toast";
 import { api } from "../../lib/api";
+import { clearEditorDraft, saveEditorDraft, takeEditorDraft } from "../../lib/composeStore";
 import { duplicateKeys, isSecretKey, isValidEnvKey, parseEnv, serializeEnv, type EnvRow } from "../../lib/dotenv";
 import { cn } from "../../lib/utils";
 import { inputClass } from "./composeUi";
+
+/** How often the open env file is checked for changes made outside the editor. */
+const POLL_MS = 3000;
 
 /** A row with an id that survives edits, deletes and inserts. */
 type KeyedRow = EnvRow & { uid: number };
@@ -15,7 +19,7 @@ const keyed = (rows: EnvRow[]): KeyedRow[] => rows.map((r) => ({ ...r, uid: next
 /**
  * The project's env file as an editable key/value table (comments and other
  * lines are kept as they are), or as raw text. Secret-looking values are
- * hidden until revealed.
+ * hidden until revealed. Polls every 3s while active to detect external edits.
  */
 export const EnvTab: React.FC<{
   filePath: string;
@@ -23,7 +27,9 @@ export const EnvTab: React.FC<{
   onSaved: () => void;
   onApply: () => void;
   onDirtyChange: (dirty: boolean) => void;
-}> = ({ filePath, busy, onSaved, onApply, onDirtyChange }) => {
+  /** False while another drawer tab is shown: pauses conflict polling. */
+  active?: boolean;
+}> = ({ filePath, busy, onSaved, onApply, onDirtyChange, active = true }) => {
   const toast = useToast();
   const [envName, setEnvName] = useState(".env");
   const [nameDraft, setNameDraft] = useState(".env");
@@ -37,39 +43,169 @@ export const EnvTab: React.FC<{
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [diskConflict, setDiskConflict] = useState<{ content: string; exists: boolean } | null>(null);
+  const [reloadedNote, setReloadedNote] = useState(false);
+
+  const draftKey = `env:${filePath}|${envName}`;
+  const draftKeyRef = useRef(draftKey);
+  draftKeyRef.current = draftKey;
+  const originalRef = useRef<string | null>(null);
+  const diskRef = useRef<string | null>(null);
+  const currentRef = useRef<string>("");
+  const dirtyRef = useRef<boolean>(false);
+
+  const applyLoaded = useCallback((content: string, fileExists: boolean, filePathResolved: string) => {
+    setPath(filePathResolved);
+    setExists(fileExists);
+    setOriginal(content);
+    originalRef.current = content;
+    diskRef.current = content;
+    setRows(keyed(parseEnv(content)));
+    setRaw(content);
+    setRevealed(new Set());
+    setDiskConflict(null);
+    clearEditorDraft(draftKeyRef.current);
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const env = await api.composeReadEnv(filePath, envName);
-      setPath(env.path);
-      setExists(env.exists);
-      setOriginal(env.content);
-      setRows(keyed(parseEnv(env.content)));
-      setRaw(env.content);
-      setRevealed(new Set());
+      const saved = takeEditorDraft(draftKey);
+      if (saved && saved.draft !== saved.original) {
+        const base = saved.original ?? env.content;
+        setPath(env.path);
+        setExists(env.exists);
+        setOriginal(base);
+        originalRef.current = base;
+        diskRef.current = env.content;
+        setRaw(saved.draft);
+        setRows(keyed(parseEnv(saved.draft)));
+        setRevealed(new Set());
+        setDiskConflict(
+          saved.original !== null && env.content !== saved.original
+            ? { content: env.content, exists: env.exists }
+            : null
+        );
+      } else {
+        applyLoaded(env.content, env.exists, env.path);
+      }
       setError(null);
     } catch (e) {
+      setOriginal(null);
+      originalRef.current = null;
+      diskRef.current = null;
+      setExists(false);
+      setRows([]);
+      setRaw("");
+      setDiskConflict(null);
       setError(String(e));
     } finally {
       setLoading(false);
     }
-  }, [filePath, envName]);
+  }, [filePath, envName, draftKey, applyLoaded]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  const current = mode === "table" ? serializeEnv(rows) : raw;
-  const dirty = original !== null && current !== original && !(original === "" && current === "");
+  // Poll the env file every 3s while active and visible.
+  useEffect(() => {
+    let timer: number | null = null;
+    let reading = false;
+    const tick = async () => {
+      if (reading || originalRef.current === null) return;
+      reading = true;
+      try {
+        const disk = await api.composeReadEnv(filePath, envName);
+        if (disk.content === diskRef.current) return;
+        diskRef.current = disk.content;
+        if (disk.content === originalRef.current) {
+          setDiskConflict(null);
+        } else if (!dirtyRef.current) {
+          applyLoaded(disk.content, disk.exists, disk.path);
+          setReloadedNote(true);
+        } else {
+          setDiskConflict({ content: disk.content, exists: disk.exists });
+        }
+      } catch {
+        // Transient read failure: retry on next tick.
+      } finally {
+        reading = false;
+      }
+    };
+    const stop = () => {
+      if (timer !== null) window.clearInterval(timer);
+      timer = null;
+    };
+    const start = () => {
+      if (timer === null) timer = window.setInterval(() => void tick(), POLL_MS);
+    };
+    const onVisibility = () => {
+      if (active && document.visibilityState === "visible") {
+        void tick();
+        start();
+      } else {
+        stop();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    onVisibility();
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      stop();
+    };
+  }, [filePath, envName, active, applyLoaded]);
+
+  useEffect(() => {
+    if (!reloadedNote) return;
+    const t = window.setTimeout(() => setReloadedNote(false), 3000);
+    return () => window.clearTimeout(t);
+  }, [reloadedNote]);
+
+  // Normalized baseline for table mode so untouched files with CRLF, spaces
+  // around `=`, or missing trailing newlines are not marked dirty on open.
+  const tableBaseline = useMemo(
+    () => (original === null ? null : serializeEnv(parseEnv(original))),
+    [original]
+  );
+  const tableSerialized = useMemo(() => (mode === "table" ? serializeEnv(rows) : ""), [mode, rows]);
+
+  const dirty =
+    original !== null &&
+    (mode === "table" ? tableSerialized !== tableBaseline : raw !== original);
+  const current = mode === "table" ? (dirty ? tableSerialized : original ?? "") : raw;
+
+  currentRef.current = current;
+  dirtyRef.current = dirty;
+
   useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const onUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onUnload);
+    return () => window.removeEventListener("beforeunload", onUnload);
+  }, [dirty]);
+
+  useEffect(() => {
+    return () => {
+      if (dirtyRef.current && originalRef.current !== null) {
+        saveEditorDraft(draftKeyRef.current, currentRef.current, originalRef.current);
+      }
+      onDirtyChange(false);
+    };
+  }, [onDirtyChange]);
 
   const dups = useMemo(() => duplicateKeys(rows), [rows]);
   const invalid = rows.some((r) => r.kind === "var" && !isValidEnvKey(r.key));
 
   const switchMode = (next: "table" | "raw") => {
     if (next === mode) return;
-    if (next === "raw") setRaw(serializeEnv(rows));
+    if (next === "raw") setRaw(dirty ? tableSerialized : original ?? "");
     else setRows(keyed(parseEnv(raw)));
     setMode(next);
   };
@@ -86,8 +222,12 @@ export const EnvTab: React.FC<{
     setSaving(true);
     try {
       await api.composeSaveEnv(filePath, envName, current, exists ? original : null);
+      diskRef.current = current;
+      originalRef.current = current;
       setOriginal(current);
       setExists(true);
+      setDiskConflict(null);
+      clearEditorDraft(draftKey);
       toast.success("Env file saved", path);
       onSaved();
       if (apply) onApply();
@@ -114,7 +254,7 @@ export const EnvTab: React.FC<{
             }}
             title={dirty ? "Save or revert before opening another env file" : "Env file, relative to the project folder"}
             disabled={dirty}
-            className={cn(inputClass, "w-44 font-mono")}
+            className={cn(inputClass, "w-44 rounded-none font-mono")}
             aria-label="Env file name"
           />
         </div>
@@ -122,22 +262,24 @@ export const EnvTab: React.FC<{
           <button
             type="button"
             onClick={() => switchMode("table")}
-            className={cn("flex items-center gap-1 px-2 py-1 text-xs", mode === "table" ? "bg-zinc-800 text-white" : "text-zinc-400")}
+            className={cn("flex items-center gap-1 rounded-none px-2 py-1 text-xs", mode === "table" ? "bg-zinc-800 text-white" : "text-zinc-400")}
           >
             <Table2 className="h-3.5 w-3.5" /> Table
           </button>
           <button
             type="button"
             onClick={() => switchMode("raw")}
-            className={cn("flex items-center gap-1 border-l border-zinc-700 px-2 py-1 text-xs", mode === "raw" ? "bg-zinc-800 text-white" : "text-zinc-400")}
+            className={cn("flex items-center gap-1 rounded-none border-l border-zinc-700 px-2 py-1 text-xs", mode === "raw" ? "bg-zinc-800 text-white" : "text-zinc-400")}
           >
             <FileText className="h-3.5 w-3.5" /> Raw
           </button>
         </div>
         <Button
+          className="rounded-none"
           size="sm"
           variant="ghost"
           onClick={() => {
+            clearEditorDraft(draftKey);
             setRows(keyed(parseEnv(original ?? "")));
             setRevealed(new Set());
             setRaw(original ?? "");
@@ -146,15 +288,16 @@ export const EnvTab: React.FC<{
         >
           <RotateCcw className="h-3.5 w-3.5" /> Revert
         </Button>
-        <Button size="sm" variant="ghost" onClick={() => void load()} disabled={dirty}>
+        <Button className="rounded-none" size="sm" variant="ghost" onClick={() => void load()} disabled={dirty}>
           <RefreshCw className="h-3.5 w-3.5" /> Reload
         </Button>
         <div className="ml-auto flex gap-2">
-          <Button size="sm" onClick={() => void save(false)} disabled={!dirty || saving}>
+          <Button className="rounded-none" size="sm" onClick={() => void save(false)} disabled={!dirty || saving}>
             {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
             Save
           </Button>
           <Button
+            className="rounded-none"
             size="sm"
             variant="primary"
             onClick={() => void save(true)}
@@ -165,6 +308,39 @@ export const EnvTab: React.FC<{
           </Button>
         </div>
       </div>
+
+      {diskConflict !== null && (
+        <div className="flex flex-wrap items-center gap-2 border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span className="mr-auto">Env file changed on disk. Your unsaved edits are kept until you choose.</span>
+          <Button
+            className="rounded-none"
+            size="sm"
+            variant="outline"
+            title="Replace your unsaved edits with the text now on disk"
+            onClick={() => {
+              applyLoaded(diskConflict.content, diskConflict.exists, path);
+              setReloadedNote(true);
+            }}
+          >
+            Reload (discard mine)
+          </Button>
+          <Button
+            className="rounded-none"
+            size="sm"
+            variant="outline"
+            title="Keep your edits. The disk text becomes the save baseline, so the next Save overwrites it"
+            onClick={() => {
+              originalRef.current = diskConflict.content;
+              setOriginal(diskConflict.content);
+              setExists(diskConflict.exists);
+              setDiskConflict(null);
+            }}
+          >
+            Keep mine
+          </Button>
+        </div>
+      )}
 
       {error ? (
         <p className="border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{error}</p>
@@ -179,7 +355,7 @@ export const EnvTab: React.FC<{
           spellCheck={false}
           aria-label="Env file"
           placeholder="KEY=value"
-          className="min-h-0 flex-1 resize-none border border-zinc-800 bg-zinc-950 p-3 font-mono text-[11px] leading-5 text-zinc-100 outline-none"
+          className="min-h-0 flex-1 resize-none rounded-none border border-zinc-800 bg-zinc-950 p-3 font-mono text-[11px] leading-5 text-zinc-100 outline-none"
         />
       ) : (
         <div className="min-h-0 flex-1 overflow-auto border border-zinc-800">
@@ -188,33 +364,50 @@ export const EnvTab: React.FC<{
               {envName} does not exist yet. Add a variable and save to create it.
             </p>
           )}
-          {rows.map((r) =>
-            r.kind === "raw" ? (
-              <div key={r.uid} className="truncate border-b border-zinc-800/60 px-3 py-1 font-mono text-[11px] text-zinc-600" title={r.text}>
-                {r.text || " "}
-              </div>
-            ) : (
-              <div key={r.uid} className="flex items-center gap-2 border-b border-zinc-800/60 px-2 py-1">
+          {rows.map((r) => {
+            if (r.kind === "raw") {
+              return (
+                <div key={r.uid} className="truncate border-b border-zinc-800/60 px-3 py-1 font-mono text-[11px] text-zinc-600" title={r.text}>
+                  {r.text || " "}
+                </div>
+              );
+            }
+            const secret = isSecretKey(r.key);
+            const masked = secret && !revealed.has(r.uid);
+            const multiline = r.value.includes("\n");
+            return (
+              <div key={r.uid} className="flex items-start gap-2 border-b border-zinc-800/60 px-2 py-1">
                 <input
                   value={r.key}
                   onChange={(e) => update(r.uid, { key: e.target.value })}
                   aria-label="Variable name"
                   className={cn(
                     inputClass,
-                    "h-7 w-56 shrink-0 font-mono",
+                    "h-7 w-56 shrink-0 rounded-none font-mono",
                     (!isValidEnvKey(r.key) || dups.has(r.key)) && "border-amber-500/60"
                   )}
                   title={dups.has(r.key) ? "Defined more than once; the last one wins" : undefined}
                 />
-                <span className="text-zinc-600">=</span>
-                <input
-                  value={r.value}
-                  type={isSecretKey(r.key) && !revealed.has(r.uid) ? "password" : "text"}
-                  onChange={(e) => update(r.uid, { value: e.target.value })}
-                  aria-label={`Value of ${r.key}`}
-                  className={cn(inputClass, "h-7 min-w-0 flex-1 font-mono")}
-                />
-                {isSecretKey(r.key) && (
+                <span className="pt-1 text-zinc-600">=</span>
+                {multiline && !masked ? (
+                  <textarea
+                    value={r.value}
+                    rows={Math.min(6, r.value.split("\n").length)}
+                    onChange={(e) => update(r.uid, { value: e.target.value })}
+                    aria-label={`Value of ${r.key}`}
+                    spellCheck={false}
+                    className={cn(inputClass, "h-auto min-h-[3.5rem] min-w-0 flex-1 resize-y rounded-none py-1 font-mono leading-4")}
+                  />
+                ) : (
+                  <input
+                    value={r.value}
+                    type={masked ? "password" : "text"}
+                    onChange={(e) => update(r.uid, { value: e.target.value })}
+                    aria-label={`Value of ${r.key}`}
+                    className={cn(inputClass, "h-7 min-w-0 flex-1 rounded-none font-mono")}
+                  />
+                )}
+                {secret && (
                   <button
                     type="button"
                     onClick={() =>
@@ -227,7 +420,7 @@ export const EnvTab: React.FC<{
                     }
                     title={revealed.has(r.uid) ? "Hide value" : "Show value"}
                     aria-label={revealed.has(r.uid) ? "Hide value" : "Show value"}
-                    className="p-1 text-zinc-500 hover:text-zinc-200"
+                    className="rounded-none p-1 text-zinc-500 hover:text-zinc-200"
                   >
                     {revealed.has(r.uid) ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                   </button>
@@ -237,15 +430,16 @@ export const EnvTab: React.FC<{
                   onClick={() => setRows((prev) => prev.filter((x) => x.uid !== r.uid))}
                   title={`Remove ${r.key}`}
                   aria-label={`Remove ${r.key}`}
-                  className="p-1 text-zinc-500 hover:text-rose-300"
+                  className="rounded-none p-1 text-zinc-500 hover:text-rose-300"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
               </div>
-            )
-          )}
+            );
+          })}
           <div className="p-2">
             <Button
+              className="rounded-none"
               size="sm"
               variant="outline"
               onClick={() => setRows((prev) => [...prev, { kind: "var", key: "", value: "", exported: false, uid: nextUid++ }])}
@@ -255,9 +449,12 @@ export const EnvTab: React.FC<{
           </div>
         </div>
       )}
-      <p className="text-[10px] text-zinc-600">
-        {path || envName} · values are used for <code>${"{VAR}"}</code> interpolation in the compose file; recreate
-        containers (Save &amp; apply) for changes to take effect.
+      <p className="flex flex-wrap items-center gap-x-1 text-[10px] text-zinc-600">
+        <span>
+          {path || envName} · values are used for <code>${"{VAR}"}</code> interpolation in the compose file; recreate
+          containers (Save &amp; apply) for changes to take effect.
+        </span>
+        {reloadedNote && <span className="text-emerald-400">· Reloaded from disk</span>}
       </p>
     </div>
   );

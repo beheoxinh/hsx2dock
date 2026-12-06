@@ -114,18 +114,7 @@ fn pod_is_broken(p: &K8sPodInfo) -> bool {
     )
 }
 
-/// A kind release tag the installer accepts: `[v]MAJOR.MINOR.PATCH` with an
-/// optional `-suffix` of `[A-Za-z0-9.]`. The version becomes a directory name
-/// and part of a download URL, so `..` or `/` must never reach it.
-fn valid_kind_version(v: &str) -> bool {
-    let v = v.trim().strip_prefix('v').unwrap_or(v.trim());
-    let (core, suffix) = v.split_once('-').unwrap_or((v, ""));
-    let parts: Vec<&str> = core.split('.').collect();
-    parts.len() == 3
-        && parts.iter().all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|b| b.is_ascii_digit()))
-        && suffix.len() <= 32
-        && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
-}
+use crate::docker::kind::valid_kind_version;
 
 async fn run_kind_install(app: &AppHandle, paths: &KindPaths, version: &str) -> Result<(), String> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -186,14 +175,23 @@ pub async fn list_kind_clusters(
 
 type KindCache = Option<(std::time::Instant, u64, Vec<KindCluster>)>;
 
-static KIND_CLUSTERS_CACHE: std::sync::OnceLock<tokio::sync::Mutex<KindCache>> =
+static KIND_CLUSTERS_CACHE: std::sync::OnceLock<std::sync::Mutex<KindCache>> =
+    std::sync::OnceLock::new();
+/// Single-flight gate for uncached cluster-list refreshes so concurrent pollers
+/// coalesce into one Docker/kubectl pass while `KIND_CLUSTERS_CACHE` is never
+/// held across async I/O.
+static KIND_LIST_FLIGHT: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 /// Bumped by every mutation. A cached list, or a pass that was already running
 /// when the mutation landed, is only trusted while its generation matches.
 static KIND_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn kind_clusters_cache() -> &'static tokio::sync::Mutex<KindCache> {
-    KIND_CLUSTERS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None))
+fn kind_clusters_cache() -> &'static std::sync::Mutex<KindCache> {
+    KIND_CLUSTERS_CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn kind_list_flight() -> &'static tokio::sync::Mutex<()> {
+    KIND_LIST_FLIGHT.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 /// Lock-free: create/delete/power flows used to wait here behind a running
@@ -202,23 +200,31 @@ pub(crate) async fn invalidate_kind_clusters_cache() {
     KIND_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
-/// App-free core of [`list_kind_clusters`], shared with the MCP server.
-/// Cached behind a mutex so concurrent pollers (Header, Dashboard,
-/// KubernetesPage) share one `docker exec kubectl` pass instead of spawning
-/// duplicate processes.
-pub(crate) async fn list_kind_clusters_core(state: &AppState) -> Result<Vec<KindCluster>, String> {
-    let mut guard = kind_clusters_cache().lock().await;
-    let gen = KIND_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
+fn cached_kind_clusters(gen: u64) -> Option<Vec<KindCluster>> {
+    let guard = kind_clusters_cache().lock().unwrap_or_else(|e| e.into_inner());
     if let Some((ts, cached_gen, ref cached)) = *guard {
         // Header, Dashboard and the Kubernetes page each poll every 10s; a
         // 9s window lets them share one pass instead of each missing.
         if cached_gen == gen && ts.elapsed() < std::time::Duration::from_secs(9) {
-            return Ok(cached.clone());
+            return Some(cached.clone());
         }
     }
-    // The pass holds the shared list lock, so a wedged daemon must not hold
-    // every poller behind it forever: the per-card budgets bound the kubectl
-    // work, this bounds the rest (list, kubeconfig probe, engine client).
+    None
+}
+
+/// App-free core of [`list_kind_clusters`], shared with the MCP server.
+/// Coalesces concurrent misses via `KIND_LIST_FLIGHT` without holding the
+/// cache mutex across I/O.
+pub(crate) async fn list_kind_clusters_core(state: &AppState) -> Result<Vec<KindCluster>, String> {
+    let gen = KIND_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if let Some(cached) = cached_kind_clusters(gen) {
+        return Ok(cached);
+    }
+    let _flight = kind_list_flight().lock().await;
+    let gen = KIND_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if let Some(cached) = cached_kind_clusters(gen) {
+        return Ok(cached);
+    }
     let list = tokio::time::timeout(LIST_PASS_BUDGET, list_kind_clusters_uncached(state))
         .await
         .map_err(|_| {
@@ -229,12 +235,19 @@ pub(crate) async fn list_kind_clusters_core(state: &AppState) -> Result<Vec<Kind
         })??;
     // A mutation during the pass may have made this list stale: hand it to
     // this caller but don't let it serve the next one.
+    let mut guard = kind_clusters_cache().lock().unwrap_or_else(|e| e.into_inner());
     if KIND_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) == gen {
         *guard = Some((std::time::Instant::now(), gen, list.clone()));
     } else {
         *guard = None;
     }
     Ok(list)
+}
+
+struct ClusterNodeRef {
+    id: String,
+    role: String,
+    running: bool,
 }
 
 async fn list_kind_clusters_uncached(state: &AppState) -> Result<Vec<KindCluster>, String> {
@@ -254,7 +267,7 @@ async fn list_kind_clusters_uncached(state: &AppState) -> Result<Vec<KindCluster
         .await
         .map_err(|e| e.to_string())?;
 
-    let mut map: HashMap<String, KindCluster> = HashMap::new();
+    let mut map: HashMap<String, (KindCluster, Vec<ClusterNodeRef>)> = HashMap::new();
     for c in containers {
         let labels = c.labels.unwrap_or_default();
         let Some(name) = labels.get(CLUSTER_LABEL).cloned() else {
@@ -266,40 +279,52 @@ async fn list_kind_clusters_uncached(state: &AppState) -> Result<Vec<KindCluster
             .map(|s| format!("{:?}", s).to_lowercase())
             .as_deref()
             == Some("running");
-        let entry = map.entry(name.clone()).or_insert_with(|| KindCluster {
-            name: name.clone(),
-            running: false,
-            node_count: 0,
-            running_nodes: 0,
-            created: None,
-            has_kubeconfig: false,
-            uptime_seconds: None,
-            last_started_at: None,
-            pod_count: None,
-            running_pod_count: None,
-            api_ready: None,
-            cpu_percent: None,
-            mem_used_mb: None,
-            host_mem_total_mb: None,
-            disk_size_bytes: None,
-            published_ports: Vec::new(),
-            cpu_quota_m: None,
-            mem_limit_mb: None,
+        let role = labels
+            .get("io.x-k8s.kind.role")
+            .cloned()
+            .unwrap_or_else(|| "worker".into());
+        let entry = map.entry(name.clone()).or_insert_with(|| {
+            (
+                KindCluster {
+                    name: name.clone(),
+                    running: false,
+                    node_count: 0,
+                    running_nodes: 0,
+                    created: None,
+                    has_kubeconfig: false,
+                    uptime_seconds: None,
+                    last_started_at: None,
+                    pod_count: None,
+                    running_pod_count: None,
+                    api_ready: None,
+                    cpu_percent: None,
+                    mem_used_mb: None,
+                    host_mem_total_mb: None,
+                    disk_size_bytes: None,
+                    published_ports: Vec::new(),
+                    cpu_quota_m: None,
+                    mem_limit_mb: None,
+                },
+                Vec::new(),
+            )
         });
-        entry.node_count += 1;
+        entry.0.node_count += 1;
         if running {
-            entry.running_nodes += 1;
-            entry.running = true;
+            entry.0.running_nodes += 1;
+            entry.0.running = true;
         }
         let ts = c.created.unwrap_or(0);
-        entry.created = Some(match entry.created {
+        entry.0.created = Some(match entry.0.created {
             Some(prev) if prev > 0 && prev < ts => prev,
             _ if ts > 0 => ts,
-            _ => entry.created.unwrap_or(0),
+            _ => entry.0.created.unwrap_or(0),
         });
+        if let Some(id) = c.id {
+            entry.1.push(ClusterNodeRef { id, role, running });
+        }
     }
 
-    let mut list: Vec<KindCluster> = map.into_values().collect();
+    let mut list: Vec<(KindCluster, Vec<ClusterNodeRef>)> = map.into_values().collect();
     // Clusters are enriched concurrently: each one does inspects plus two
     // kubectl execs, and one booting cluster must not delay the others.
     let stats = state.cached_stats.read().await.clone();
@@ -309,18 +334,19 @@ async fn list_kind_clusters_uncached(state: &AppState) -> Result<Vec<KindCluster
     // answers it only once the prune releases the layer store, so the
     // cluster list hung behind it. Node sizes come from a background pass.
     let sizes = kind_node_sizes(&client).await;
-    futures_util::future::join_all(list.iter_mut().map(|cluster| {
+    futures_util::future::join_all(list.iter_mut().map(|(cluster, nodes)| {
         let client = &client;
         let stats = &stats;
         let sizes = &sizes;
         async move {
             cluster.has_kubeconfig = kubeconfig_has_context(&state.kind, &cluster.name).await;
-            enrich_cluster_card(client, cluster, stats, sizes).await;
+            enrich_cluster_card(client, cluster, nodes, stats, sizes).await;
         }
     }))
     .await;
-    list.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(list)
+    let mut clusters: Vec<KindCluster> = list.into_iter().map(|(c, _)| c).collect();
+    clusters.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(clusters)
 }
 
 /// Upper bound for one whole cluster-list pass (see `list_kind_clusters_core`).
@@ -339,9 +365,18 @@ const NODE_SIZES_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 /// the refresh flag set forever.
 const NODE_SIZES_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// Backoff after a failed/timed-out node-size walk so a busy daemon isn't
+/// re-walked on every 10s poll.
+const NODE_SIZES_ERR_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
+
 type NodeSizes = HashMap<String, u64>;
-static NODE_SIZES: std::sync::Mutex<Option<(std::time::Instant, NodeSizes)>> =
-    std::sync::Mutex::new(None);
+#[derive(Default)]
+struct NodeSizesState {
+    last_ok: Option<std::time::Instant>,
+    last_err: Option<std::time::Instant>,
+    sizes: NodeSizes,
+}
+static NODE_SIZES: std::sync::Mutex<Option<NodeSizesState>> = std::sync::Mutex::new(None);
 static NODE_SIZES_REFRESHING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -353,7 +388,13 @@ async fn kind_node_sizes(client: &crate::docker::client::DockerClient) -> NodeSi
     let (fresh, last) = {
         let guard = NODE_SIZES.lock().unwrap_or_else(|e| e.into_inner());
         match &*guard {
-            Some((ts, map)) => (ts.elapsed() < NODE_SIZES_TTL, map.clone()),
+            Some(st) => {
+                let ok_fresh = st.last_ok.is_some_and(|ts| ts.elapsed() < NODE_SIZES_TTL);
+                let err_backoff = st
+                    .last_err
+                    .is_some_and(|ts| ts.elapsed() < NODE_SIZES_ERR_BACKOFF);
+                (ok_fresh || err_backoff, st.sizes.clone())
+            }
             None => (false, NodeSizes::new()),
         }
     };
@@ -402,8 +443,16 @@ async fn kind_node_sizes(client: &crate::docker::client::DockerClient) -> NodeSi
                 })
                 .await
                 .unwrap_or_default();
-                *NODE_SIZES.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((std::time::Instant::now(), map));
+                let mut guard = NODE_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(NodeSizesState {
+                    last_ok: Some(std::time::Instant::now()),
+                    last_err: None,
+                    sizes: map,
+                });
+            } else {
+                let mut guard = NODE_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+                let st = guard.get_or_insert_with(NodeSizesState::default);
+                st.last_err = Some(std::time::Instant::now());
             }
             NODE_SIZES_REFRESHING.store(false, Ordering::Release);
         });
@@ -469,6 +518,7 @@ async fn card_kubectl(
 async fn enrich_cluster_card(
     client: &crate::docker::client::DockerClient,
     cluster: &mut KindCluster,
+    nodes: &[ClusterNodeRef],
     cached_stats: &HashMap<String, crate::docker::models::ContainerStats>,
     sizes: &HashMap<String, u64>,
 ) {
@@ -477,10 +527,7 @@ async fn enrich_cluster_card(
     // number is available as soon as it starts.
     cluster.host_mem_total_mb = host_memory_total_mb();
 
-    let Ok(ids) = cluster_node_ids(client, &cluster.name).await else {
-        return;
-    };
-    if ids.is_empty() {
+    if nodes.is_empty() {
         return;
     }
 
@@ -498,7 +545,8 @@ async fn enrich_cluster_card(
     let mut published_ports: Vec<PublishedPort> = Vec::new();
     // Nodes are inspected concurrently; a multi-node cluster paid one
     // round-trip per node in series on every poll.
-    let inspected = futures_util::future::join_all(ids.iter().map(|id| async move {
+    let inspected = futures_util::future::join_all(nodes.iter().map(|n| async move {
+        let id = n.id.as_str();
         let details = client
             .docker()
             .inspect_container(
@@ -516,9 +564,9 @@ async fn enrich_cluster_card(
         };
         // Inspect without `size=true` never carries SizeRw; the 60s-cached
         // size pass does, without walking the node's layer on every poll.
-        let full_id = details.id.clone().unwrap_or_else(|| id.clone());
+        let full_id = details.id.clone().unwrap_or_else(|| id.to_string());
         if let Some(bytes) = sizes.get(&full_id).copied().or_else(|| {
-            sizes.iter().find(|(k, _)| k.starts_with(id.as_str())).map(|(_, v)| *v)
+            sizes.iter().find(|(k, _)| k.starts_with(id)).map(|(_, v)| *v)
         }) {
             disk_size_bytes += bytes;
         }
@@ -598,13 +646,14 @@ async fn enrich_cluster_card(
     let mut cpu_pct = 0.0f64;
     let mut mem_mb = 0.0f64;
     let mut any_stats = false;
-    let samples = futures_util::future::join_all(ids.iter().map(|id| async move {
+    let samples = futures_util::future::join_all(nodes.iter().map(|n| async move {
+        let id = n.id.as_str();
         // The background monitor already samples every running container
         // (with a correct CPU delta); only fall back to a fresh sample when
         // it has not caught up with a node yet.
         let cached = cached_stats
-            .get(id.as_str())
-            .or_else(|| cached_stats.iter().find(|(k, _)| k.starts_with(id.as_str())).map(|(_, v)| v))
+            .get(id)
+            .or_else(|| cached_stats.iter().find(|(k, _)| k.starts_with(id)).map(|(_, v)| v))
             .cloned();
         match cached {
             Some(s) => Some(s),
@@ -625,20 +674,27 @@ async fn enrich_cluster_card(
         cluster.mem_used_mb = Some(mem_mb);
     }
 
-    // Pod counts and /readyz via the control-plane node's bundled kubectl,
+    // Pod counts and /readyz via a running control-plane node's bundled kubectl,
     // asked together: in series a slow API server cost both budgets.
-    let cp = format!("{}-control-plane", cluster.name);
-    let (pods, ready) = tokio::join!(
-        card_kubectl(client, &cp, &["get", "pods", "-A", "--no-headers"]),
-        card_kubectl(client, &cp, &["get", "--raw", "/readyz"]),
-    );
-    if let Some(out) = pods {
-        let (total, running) = count_pods(&out);
-        cluster.pod_count = Some(total);
-        cluster.running_pod_count = Some(running);
+    if let Some(cp) = nodes
+        .iter()
+        .find(|n| n.running && n.role == "control-plane")
+        .map(|n| n.id.as_str())
+    {
+        let (pods, ready) = tokio::join!(
+            card_kubectl(client, cp, &["get", "pods", "-A", "--no-headers"]),
+            card_kubectl(client, cp, &["get", "--raw", "/readyz"]),
+        );
+        if let Some(out) = pods {
+            let (total, running) = count_pods(&out);
+            cluster.pod_count = Some(total);
+            cluster.running_pod_count = Some(running);
+        }
+        // API not answering (still booting or unhealthy) — Detail must stay shut.
+        cluster.api_ready = Some(ready.is_some());
+    } else {
+        cluster.api_ready = Some(false);
     }
-    // API not answering (still booting or unhealthy) — Detail must stay shut.
-    cluster.api_ready = Some(ready.is_some());
 }
 
 /// Total physical memory of the host in MiB, from `/proc/meminfo`.
@@ -700,9 +756,10 @@ mod cluster_card_tests {
         assert_eq!(kubectl_request_timeout(&["patch", "node", "x"]), Some("--request-timeout=60s"));
         assert_eq!(kubectl_request_timeout(&["exec", "-n", "a", "p"]), None);
         assert_eq!(kubectl_request_timeout(&["drain", "n", "--timeout=120s"]), None);
-        assert!(apply_script("QUJD").contains("--kubeconfig=/etc/kubernetes/admin.conf"));
-        assert!(apply_script("QUJD").contains(" apply -f -"));
-        assert!(!apply_script("QUJD").starts_with("kubectl"));
+        assert!(apply_file_script("/tmp/a.yaml").contains("--kubeconfig=/etc/kubernetes/admin.conf"));
+        assert!(apply_file_script("/tmp/a.yaml").contains("--request-timeout=60s"));
+        assert!(apply_file_script("/tmp/a.yaml").contains(" apply -f "));
+        assert!(apply_file_script("/tmp/a.yaml").contains("rm -f"));
     }
 
     #[test]
@@ -990,6 +1047,7 @@ pub(crate) async fn create_kind_cluster_core(
     // way it is finalized again below, which forces in the state mounts and
     // the API port, so an edit cannot drop them.
     let raw_config = raw_config.filter(|c| !c.trim().is_empty());
+    let custom_yaml = raw_config.is_some();
     let user_config = match &raw_config {
         Some(text) => text.clone(),
         None => {
@@ -1000,7 +1058,11 @@ pub(crate) async fn create_kind_cluster_core(
             spec_to_yaml(&spec)
         }
     };
-    let registry = spec.local_registry || config_uses_registry(&user_config);
+    let registry = if custom_yaml {
+        config_uses_registry(&user_config)
+    } else {
+        spec.local_registry || config_uses_registry(&user_config)
+    };
     // Dry run: node count and published host ports, before touching disk.
     let probe = finalize_config(&user_config, |i| format!("/probe/node{i}"), None, registry)?;
     let taken_by_kind = super::kind_access::kind_published_ports(state).await;
@@ -1049,7 +1111,7 @@ pub(crate) async fn create_kind_cluster_core(
         .ok_or_else(|| "kind data directory is unavailable".to_string())?;
     // A fixed API port the host can reach (kind's random one lands in the
     // range the engine's network never forwards — see `kind_access`).
-    let bound = super::kind_access::bound_api_ports(state).await;
+    let bound = super::kind_access::kind_published_ports(state).await;
     let state_for = |i: usize| cluster_state.join(format!("node{i}")).display().to_string();
     let api_port = super::kind_access::write_config_with(paths, &config_path, &bound, |port| {
         finalize_config(&user_config, state_for, port, registry).map(|f| f.yaml)
@@ -1250,6 +1312,8 @@ pub(crate) async fn delete_kind_cluster_core(
 /// inherits its settings.
 async fn forget_cluster_leftovers(state: &AppState, name: &str) {
     super::kind_addons::forget_cluster(name);
+    super::kind_portforward::forget_cluster_forwards(name).await;
+    let _ = super::kind_addons::purge_cluster_ingress_routes(state, name).await;
     let had_prefs = state.config.read().await.kind_cluster_prefs.contains_key(name);
     if had_prefs {
         let name = name.to_string();
@@ -1391,7 +1455,7 @@ pub(crate) async fn cluster_state_dirs(state: &AppState, name: &str) -> Vec<std:
 /// cannot unlink. Both are removable as root of a user namespace mapped like
 /// the engine's (`unshare --map-auto --map-root-user`, uid 0 → us, 1.. →
 /// subuids), so that is the fallback.
-fn remove_state_dir(dir: &std::path::Path) -> Result<(), String> {
+pub(crate) fn remove_state_dir(dir: &std::path::Path) -> Result<(), String> {
     let first = match std::fs::remove_dir_all(dir) {
         Ok(()) => return Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1511,6 +1575,28 @@ pub async fn kind_clean_orphan_states(
     state: State<'_, Arc<AppState>>,
     paths: Vec<String>,
 ) -> Result<u32, String> {
+    let initial = find_orphan_states(&state).await?;
+    let initial_matches: Vec<(std::path::PathBuf, String)> = initial
+        .into_iter()
+        .filter(|(p, _)| paths.iter().any(|w| std::path::Path::new(w) == p))
+        .collect();
+    if initial_matches.len() != paths.len() {
+        return Err("some of these folders are no longer unused; refresh the list".into());
+    }
+    let mut lock_names: Vec<String> = initial_matches.iter().map(|(_, c)| c.clone()).collect();
+    lock_names.sort();
+    lock_names.dedup();
+    let mut _cluster_busies = Vec::with_capacity(lock_names.len());
+    for name in &lock_names {
+        _cluster_busies.push(ClusterBusy::claim(name)?);
+    }
+    let mut _snap_busies = Vec::with_capacity(lock_names.len());
+    for name in &lock_names {
+        _snap_busies.push(super::kind_snapshots::claim_busy(name)?);
+    }
+
+    // Re-check under ClusterBusy -> kind_snapshots::Busy so a concurrent
+    // create/restore cannot race with the delete.
     let orphans = find_orphan_states(&state).await?;
     let wanted: Vec<std::path::PathBuf> = orphans
         .into_iter()
@@ -1556,6 +1642,7 @@ pub(crate) async fn delete_cluster_containers(state: &AppState, name: &str) -> R
                     Some(
                         bollard::query_parameters::RemoveContainerOptionsBuilder::default()
                             .force(true)
+                            .v(true)
                             .build(),
                     ),
                 )
@@ -1609,6 +1696,20 @@ pub(crate) async fn set_cluster_power(
     let name = name.trim();
     check_cluster_name(name)?;
     let _busy = ClusterBusy::claim(name)?;
+    let _snapshot_busy = super::kind_snapshots::claim_busy(name)?;
+    set_cluster_power_unlocked(app, state, name, start).await
+}
+
+/// Power control for callers that already hold `ClusterBusy` (and
+/// `kind_snapshots::Busy` where applicable).
+pub(crate) async fn set_cluster_power_unlocked(
+    app: Option<&AppHandle>,
+    state: &AppState,
+    name: &str,
+    start: bool,
+) -> Result<(), String> {
+    let name = name.trim();
+    check_cluster_name(name)?;
     if !start {
         super::kind_portforward::stop_cluster_forwards(name);
     }
@@ -1685,7 +1786,7 @@ pub(crate) async fn set_cluster_power(
         let mut res = if start {
             client.start_container(&id).await
         } else {
-            client.stop_container(&id).await
+            client.stop_container_with_timeout(&id, Some(30)).await
         };
         // Auto-heal stale network endpoint on startup: if Docker daemon was restarted
         // or killed, kind containers can fail to start with "failed to create endpoint ... on network kind: network ... does not exist"
@@ -1783,6 +1884,7 @@ pub(crate) async fn get_kind_kubeconfig_core(
     name: String,
 ) -> Result<String, String> {
     let name = name.trim().to_string();
+    check_cluster_name(&name)?;
     let paths = &state.kind;
     if !paths.is_installed() {
         return Err("kind is not installed yet".into());
@@ -1861,8 +1963,9 @@ pub(crate) async fn load_image_to_cluster_core(
 ) -> Result<(), String> {
     let cluster = cluster.trim().to_string();
     let image = image.trim().to_string();
-    if cluster.is_empty() || image.is_empty() {
-        return Err("Cluster and image are required".into());
+    check_cluster_name(&cluster)?;
+    if image.is_empty() || image.starts_with('-') {
+        return Err("Cluster and a valid image reference are required".into());
     }
     let host = docker_host_for(state);
     let paths = &state.kind;
@@ -1883,23 +1986,22 @@ pub(crate) async fn load_image_to_cluster_core(
     run_kind_streaming(paths, &host, &args, app, "kind-progress").await
 }
 
-/// Applies a Kubernetes manifest to a cluster (`kubectl apply -f -`).
+/// Applies a Kubernetes manifest to a cluster (`kubectl apply -f <tmp>`).
 ///
-/// `DockerClient::exec_capture` has no stdin, so the manifest travels as
-/// base64 inside the shell command rather than through a pipe. The payload is
-/// single-quoted and base64 is `[A-Za-z0-9+/=]` only, so nothing in it can
-/// escape the quoting.
+/// Writes the manifest into the control-plane node in 96 KiB chunks via
+/// `write_node_file` so large manifests never hit `ARG_MAX`.
 pub(crate) async fn apply_yaml_core(
     state: &AppState,
     cluster: &str,
     yaml: &str,
 ) -> Result<String, String> {
-    use base64::Engine as _;
+    check_cluster_name(cluster)?;
     if yaml.trim().is_empty() {
         return Err("Manifest yaml is required".into());
     }
-    let encoded = base64::engine::general_purpose::STANDARD.encode(yaml.as_bytes());
-    let script = apply_script(&encoded);
+    let tmp = format!("/tmp/hsx2dock-apply-{}.yaml", uuid::Uuid::new_v4().simple());
+    super::kind_addons::write_node_file(state, cluster, &tmp, yaml.as_bytes()).await?;
+    let script = apply_file_script(&tmp);
     forget_kubectl_reads(cluster);
     // Not `kubectl_raw`: that prefixes `kubectl --kubeconfig=…`, which would
     // turn this into `kubectl … sh -c …` and fail every apply.
@@ -1907,18 +2009,17 @@ pub(crate) async fn apply_yaml_core(
     client
         .exec_capture(
             &control_plane_node(cluster),
-            vec!["sh".to_string(), "-c".to_string(), script],
+            vec!["sh".to_string(), "-c".to_string(), script, "apply".to_string()],
         )
         .await
         .map_err(|e| format!("kubectl apply: {e}"))
 }
 
-/// Shell script that decodes a base64 manifest and applies it with the node's
-/// admin kubeconfig. The `apply` word keeps the exec on the mutating budget.
-fn apply_script(encoded: &str) -> String {
+/// Shell script that applies a staged manifest file with the node's admin
+/// kubeconfig and removes the temp file afterward.
+fn apply_file_script(path: &str) -> String {
     format!(
-        "printf '%s' '{encoded}' | base64 -d | kubectl --kubeconfig=/etc/kubernetes/admin.conf \
-         --request-timeout=60s apply -f -"
+        "kubectl --kubeconfig=/etc/kubernetes/admin.conf --request-timeout=60s apply -f '{path}'; rc=$?; rm -f '{path}'; exit $rc"
     )
 }
 
@@ -1953,6 +2054,7 @@ pub(crate) async fn kubectl_raw(
     cluster: &str,
     args: &[&str],
 ) -> Result<String, String> {
+    check_cluster_name(cluster)?;
     let client = local_client(state).await?;
     let mut cmd = vec![
         "kubectl".to_string(),
@@ -1981,6 +2083,7 @@ pub(crate) async fn kubectl_json(
     cluster: &str,
     args: &[&str],
 ) -> Result<serde_json::Value, String> {
+    check_cluster_name(cluster)?;
     if args.first().copied() != Some("get") {
         let out = kubectl_raw(state, cluster, args).await?;
         return extract_json(&out).ok_or_else(|| format!("bad kubectl JSON from {args:?}"));
@@ -1991,27 +2094,38 @@ pub(crate) async fn kubectl_json(
     let key = format!("{cluster}\0{}", args.join("\0"));
     let lock = {
         let mut locks = kubectl_read_locks().lock().unwrap_or_else(|e| e.into_inner());
+        if locks.len() > 64 {
+            let cache = kubectl_read_cache().lock().unwrap_or_else(|e| e.into_inner());
+            locks.retain(|k, v| cache.entries.contains_key(k) || Arc::strong_count(v) > 1);
+        }
         locks.entry(key.clone()).or_default().clone()
     };
     let _turn = lock.lock().await;
     if let Some(v) = cached_kubectl_read(&key) {
         return Ok(v);
     }
+    let gen = kubectl_read_gen(cluster);
     let out = kubectl_raw(state, cluster, args).await?;
     let parsed = tokio::task::spawn_blocking(move || extract_json(&out))
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("bad kubectl JSON from {args:?}"))?;
     let mut cache = kubectl_read_cache().lock().unwrap_or_else(|e| e.into_inner());
-    cache.retain(|_, (at, _)| at.elapsed() < KUBECTL_READ_TTL * 4);
-    cache.insert(key, (std::time::Instant::now(), parsed.clone()));
+    cache.entries.retain(|_, (at, _)| at.elapsed() < KUBECTL_READ_TTL * 4);
+    if cache.gens.get(cluster).copied().unwrap_or(0) == gen {
+        cache.entries.insert(key, (std::time::Instant::now(), parsed.clone()));
+    }
     Ok(parsed)
 }
 
 /// How long one `kubectl get` result serves identical reads.
 const KUBECTL_READ_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
-type KubectlReadCache = HashMap<String, (std::time::Instant, serde_json::Value)>;
+#[derive(Default)]
+struct KubectlReadCache {
+    entries: HashMap<String, (std::time::Instant, serde_json::Value)>,
+    gens: HashMap<String, u64>,
+}
 
 fn kubectl_read_cache() -> &'static std::sync::Mutex<KubectlReadCache> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<KubectlReadCache>> =
@@ -2027,9 +2141,20 @@ fn kubectl_read_locks(
     LOCKS.get_or_init(Default::default)
 }
 
+fn kubectl_read_gen(cluster: &str) -> u64 {
+    kubectl_read_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .gens
+        .get(cluster)
+        .copied()
+        .unwrap_or(0)
+}
+
 fn cached_kubectl_read(key: &str) -> Option<serde_json::Value> {
     let cache = kubectl_read_cache().lock().unwrap_or_else(|e| e.into_inner());
     cache
+        .entries
         .get(key)
         .filter(|(at, _)| at.elapsed() < KUBECTL_READ_TTL)
         .map(|(_, v)| v.clone())
@@ -2038,10 +2163,13 @@ fn cached_kubectl_read(key: &str) -> Option<serde_json::Value> {
 /// Drops every cached read of `cluster` (after a write, or a delete).
 pub(crate) fn forget_kubectl_reads(cluster: &str) {
     let prefix = format!("{cluster}\0");
-    kubectl_read_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|k, _| !k.starts_with(&prefix));
+    {
+        let mut cache = kubectl_read_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.gens.entry(cluster.to_string()).and_modify(|g| *g += 1).or_insert(1);
+        cache.entries.retain(|k, _| !k.starts_with(&prefix));
+    }
+    let mut locks = kubectl_read_locks().lock().unwrap_or_else(|e| e.into_inner());
+    locks.retain(|k, v| !k.starts_with(&prefix) || Arc::strong_count(v) > 1);
 }
 
 /// Parses `out` as JSON, tolerating leading warning lines.
@@ -3903,9 +4031,7 @@ pub(crate) async fn set_cluster_prefs_core(
     prefs: KindClusterPrefs,
 ) -> Result<(), String> {
     let cluster = cluster.trim().to_string();
-    if cluster.is_empty() {
-        return Err("Cluster name is required".into());
-    }
+    check_cluster_name(&cluster)?;
     let prefs = normalize_cluster_prefs(prefs)?;
     {
         // Save a copy first so a failed write leaves memory matching disk.
@@ -4099,43 +4225,91 @@ pub async fn reconcile_kind_auto_start(
     // give that pass a moment so nothing is started again after we look.
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
 
+    let mut any_stopped = false;
     {
         let allowed: std::collections::HashSet<String> = {
             let cfg = state.config.read().await;
             auto_start_names(&cfg).into_iter().collect()
         };
         if let Ok(client) = local_client(state).await {
-            if let Ok(containers) = client.list_containers(true).await {
-                for c in containers.iter().filter(|c| c.state == "running") {
-                    let Some(cluster) = c.kind_cluster.as_ref() else {
+            let filters = HashMap::from([("label".to_string(), vec![CLUSTER_LABEL.to_string()])]);
+            let opts = bollard::query_parameters::ListContainersOptionsBuilder::default()
+                .all(true)
+                .filters(&filters)
+                .build();
+            if let Ok(containers) = client.docker().list_containers(Some(opts)).await {
+                let mut by_cluster: std::collections::BTreeMap<String, Vec<(u8, String)>> =
+                    std::collections::BTreeMap::new();
+                for c in containers {
+                    let is_running = c
+                        .state
+                        .as_ref()
+                        .map(|s| format!("{s:?}").to_lowercase())
+                        .as_deref()
+                        == Some("running");
+                    if !is_running {
+                        continue;
+                    }
+                    let Some(id) = c.id else {
                         continue;
                     };
-                    if allowed.contains(cluster) {
+                    let labels = c.labels.unwrap_or_default();
+                    let Some(cluster) = labels.get(CLUSTER_LABEL).cloned() else {
+                        continue;
+                    };
+                    if allowed.contains(&cluster) || check_cluster_name(&cluster).is_err() {
                         continue;
                     }
                     // Only touch containers this engine launch brought up;
                     // ones that predate the launch were deliberate.
-                    let started = client.container_started_at(&c.id).await.unwrap_or(0);
-                    if !should_stop_restored(allowed.contains(cluster), started, restored_since) {
+                    let started = client.container_started_at(&id).await.unwrap_or(0);
+                    if !should_stop_restored(false, started, restored_since) {
                         continue;
                     }
+                    let role = labels
+                        .get("io.x-k8s.kind.role")
+                        .map(String::as_str)
+                        .unwrap_or("worker");
+                    by_cluster
+                        .entry(cluster)
+                        .or_default()
+                        .push((node_start_rank(role), id));
+                }
+
+                for (cluster, mut nodes) in by_cluster {
                     // A create/start/delete of this cluster owns it right now;
                     // stopping its nodes underneath would break that operation.
-                    let Ok(_busy) = ClusterBusy::claim(cluster) else {
+                    let Ok(_busy) = ClusterBusy::claim(&cluster) else {
                         continue;
                     };
-                    let _ = client.stop_container(&c.id).await;
-                    let _ = app.emit(
-                        "kind-progress",
-                        serde_json::json!({
-                            "action": "auto-start",
-                            "name": cluster,
-                            "line": format!("Stopped {cluster}: auto-start is off"),
-                        }),
-                    );
+                    let Ok(_snap_busy) = super::kind_snapshots::claim_busy(&cluster) else {
+                        continue;
+                    };
+                    // Stop workers before control-plane / load-balancer.
+                    nodes.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+                    let mut stopped_any = false;
+                    for (_, id) in nodes {
+                        if client.stop_container_with_timeout(&id, Some(30)).await.is_ok() {
+                            stopped_any = true;
+                        }
+                    }
+                    if stopped_any {
+                        any_stopped = true;
+                        let _ = app.emit(
+                            "kind-progress",
+                            serde_json::json!({
+                                "action": "auto-start",
+                                "name": cluster,
+                                "line": format!("Stopped {cluster}: auto-start is off"),
+                            }),
+                        );
+                    }
                 }
             }
         }
+    }
+    if any_stopped {
+        invalidate_kind_clusters_cache().await;
     }
 
     auto_start_kind_clusters(app, state).await
@@ -4164,7 +4338,8 @@ pub(crate) fn k8s_name_check(s: &str) -> Result<(), String> {
     }
 }
 
-/// Container logs of a pod (its first container). `tail` lines, default 200.
+/// Container logs of a pod (its first container, or `container` when given).
+/// `tail` lines, default 200.
 #[tauri::command]
 pub async fn get_pod_logs(
     state: State<'_, Arc<AppState>>,
@@ -4172,8 +4347,9 @@ pub async fn get_pod_logs(
     namespace: String,
     name: String,
     tail: Option<u32>,
+    container: Option<String>,
 ) -> Result<String, String> {
-    get_pod_logs_core(&state, cluster, namespace, name, tail).await
+    get_pod_logs_core(&state, cluster, namespace, name, tail, container.as_deref()).await
 }
 
 /// App-free core of [`get_pod_logs`], shared with the MCP server.
@@ -4183,16 +4359,21 @@ pub(crate) async fn get_pod_logs_core(
     namespace: String,
     name: String,
     tail: Option<u32>,
+    container: Option<&str>,
 ) -> Result<String, String> {
     k8s_name_check(&name)?;
     k8s_name_check(&namespace)?;
+    let container = container.map(str::trim).filter(|c| !c.is_empty());
+    if let Some(c) = container {
+        k8s_name_check(c)?;
+    }
     let tail = tail.unwrap_or(200).clamp(10, 5000);
-    kubectl_raw(
-        state,
-        &cluster,
-        &["logs", &name, "-n", &namespace, &format!("--tail={tail}")],
-    )
-    .await
+    let tail_arg = format!("--tail={tail}");
+    let mut args = vec!["logs", &name, "-n", &namespace, &tail_arg];
+    if let Some(c) = container {
+        args.extend(["-c", c]);
+    }
+    kubectl_raw(state, &cluster, &args).await
 }
 
 /// Resource kinds `get_resource_yaml` will fetch (singular and plural forms,

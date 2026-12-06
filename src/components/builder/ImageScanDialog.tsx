@@ -2,8 +2,8 @@ import React, { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, FileDown, Loader2, ShieldAlert, ShieldCheck } from "lucide-react";
 import { Button } from "../ui/Button";
 import { useToast } from "../ui/Toast";
-import { DialogShell, IconBadge, inputClass, openUrl } from "../compose/composeUi";
-import { api, events } from "../../lib/api";
+import { DialogShell, IconBadge, inputClass } from "../compose/composeUi";
+import { api, events, openExternalUrl } from "../../lib/api";
 import { cn } from "../../lib/utils";
 import {
   NO_VULN_FILTER,
@@ -126,7 +126,6 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
   const sorted = useMemo(() => (report ? sortVulnerabilities(report.vulnerabilities) : []), [report]);
   const visible = useMemo(() => filterVulnerabilities(sorted, filter), [sorted, filter]);
   const shown = visible.slice(0, limit);
-  const fixable = useMemo(() => sorted.filter(isFixable).length, [sorted]);
 
   return (
     <DialogShell
@@ -200,7 +199,7 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
               ))}
               <div className="bg-zinc-950 px-3 py-2">
                 <div className="text-[10px] uppercase tracking-wider text-zinc-500">Fixable</div>
-                <div className="mt-0.5 font-mono text-sm text-emerald-300">{fixable}</div>
+                <div className="mt-0.5 font-mono text-sm text-emerald-300">{report.fixable}</div>
               </div>
               <div className="bg-zinc-950 px-3 py-2">
                 <div className="text-[10px] uppercase tracking-wider text-zinc-500">Findings</div>
@@ -297,10 +296,10 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
                         </span>
                       </span>
                       <span className="min-w-0 truncate font-mono text-zinc-200">
-                        {v.url ? (
+                        {/^https?:\/\//i.test(v.url) ? (
                           <button
                             type="button"
-                            onClick={() => openUrl(v.url)}
+                            onClick={() => void openExternalUrl(v.url)}
                             title={`Open ${v.url}`}
                             className="text-sky-300 hover:underline"
                           >
@@ -353,7 +352,7 @@ export const ImageScanDialog: React.FC<ImageScanDialogProps> = ({ image, onClose
               aria-label="SBOM format"
               value={sbomFormat}
               onChange={(e) => setSbomFormat(e.target.value as "cyclonedx" | "spdx-json")}
-              className={cn(inputClass, "w-full")}
+              className={cn(inputClass, "w-full rounded-none")}
             >
               {SBOM_FORMATS.map((f) => (
                 <option key={f.value} value={f.value}>

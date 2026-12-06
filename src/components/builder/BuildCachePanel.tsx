@@ -112,7 +112,7 @@ export const BuildCachePanel: React.FC = () => {
           <span className={sectionLabel}>Builder</span>
           <select
             aria-label="Builder"
-            className={inputClass}
+            className={cn(inputClass, "rounded-none")}
             value={builder}
             onChange={(e) => onBuilderChange(e.target.value)}
             disabled={measuring}

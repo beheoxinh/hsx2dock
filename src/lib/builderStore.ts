@@ -32,6 +32,8 @@ import type {
 export interface RunData {
   steps: BuildStepState[];
   logs: BuildLogLine[];
+  /** Incremented whenever `logs` changes, for incremental terminal append. */
+  logSeq: number;
   /** True once a snapshot or a progress event has been applied. */
   loaded: boolean;
 }
@@ -105,7 +107,7 @@ function upsertRun(run: BuildRun): void {
   let data = state.data;
   const all = Object.values(runs);
   if (all.length > MAX_STORED_RUNS) {
-    for (const id of runsToEvict(all)) {
+    for (const id of runsToEvict(all, MAX_STORED_RUNS, new Set(viewing.keys()))) {
       delete runs[id];
       if (data[id]) {
         if (data === state.data) data = { ...state.data };
@@ -139,24 +141,36 @@ function onRunEvent(run: BuildRun): void {
 // ---------------------------------------------------------------------------
 
 let pendingProgress: BuilderProgressPayload[] = [];
-let progressFrame = 0;
+let progressTimer = 0;
+let progressUsesRaf = false;
 
-const nextFrame: (cb: () => void) => number =
-  typeof requestAnimationFrame === "function"
-    ? (cb) => requestAnimationFrame(cb)
-    : (cb) => setTimeout(cb, 16) as unknown as number;
+function scheduleProgressFlush(): void {
+  if (progressTimer) return;
+  const hidden = typeof document !== "undefined" && document.hidden;
+  if (!hidden && typeof requestAnimationFrame === "function") {
+    progressUsesRaf = true;
+    progressTimer = requestAnimationFrame(flushProgress);
+  } else {
+    progressUsesRaf = false;
+    progressTimer = setTimeout(flushProgress, 100) as unknown as number;
+  }
+}
 
 function flushProgress(): void {
-  progressFrame = 0;
+  progressTimer = 0;
+  progressUsesRaf = false;
   const batch = pendingProgress;
   pendingProgress = [];
   if (batch.length === 0) return;
   const data = { ...state.data };
   for (const p of batch) {
-    const cur = data[p.run_id] ?? { steps: [], logs: [], loaded: false };
+    const cur = data[p.run_id] ?? { steps: [], logs: [], logSeq: 0, loaded: false };
+    const nextLogs = appendLogs(cur.logs, p.logs, MAX_RUN_LOG_LINES);
+    const logsChanged = nextLogs !== cur.logs;
     data[p.run_id] = {
       steps: mergeSteps(cur.steps, p.steps),
-      logs: appendLogs(cur.logs, p.logs, MAX_RUN_LOG_LINES),
+      logs: nextLogs,
+      logSeq: logsChanged ? cur.logSeq + 1 : cur.logSeq,
       loaded: true,
     };
   }
@@ -165,22 +179,34 @@ function flushProgress(): void {
 
 function onProgressEvent(p: BuilderProgressPayload): void {
   pendingProgress.push(p);
-  if (!progressFrame) progressFrame = nextFrame(flushProgress);
+  scheduleProgressFlush();
 }
 
 /**
  * Fills a run's steps and logs from the backend snapshot. Live data that
- * arrived meanwhile is kept for steps; logs keep whichever side is longer.
+ * arrived meanwhile is kept for steps; logs preserve live data once at the
+ * line cap or when live progress outpaced the fetched snapshot.
  */
 export async function loadRunDetail(runId: string): Promise<void> {
+  const seqBefore = state.data[runId]?.logSeq ?? 0;
   try {
     const d = await api.builderRunDetail(runId);
     const cur = state.data[runId];
+    const curRun = state.runs[d.run.id];
+    const nextRun = !curRun || isFinished(d.run) || !isFinished(curRun) ? d.run : curRun;
     const steps = cur ? mergeSteps(d.steps, cur.steps) : d.steps;
-    const logs = cur && cur.logs.length > d.logs.length ? cur.logs : d.logs;
+    const keepCurLogs =
+      cur !== undefined &&
+      (cur.logs.length >= MAX_RUN_LOG_LINES ||
+        cur.logs.length > d.logs.length ||
+        (cur.logSeq !== seqBefore && cur.logs.length >= d.logs.length));
+    const logs = (keepCurLogs ? cur.logs : d.logs).slice(-MAX_RUN_LOG_LINES);
+    const logSeq = keepCurLogs
+      ? cur.logSeq
+      : (cur?.logSeq ?? 0) + (logs.length > 0 || (cur?.logs.length ?? 0) > 0 ? 1 : 0);
     setState({
-      runs: { ...state.runs, [d.run.id]: d.run },
-      data: { ...state.data, [runId]: { steps, logs: logs.slice(-MAX_RUN_LOG_LINES), loaded: true } },
+      runs: { ...state.runs, [d.run.id]: nextRun },
+      data: { ...state.data, [runId]: { steps, logs, logSeq, loaded: true } },
     });
   } catch {
     /* the run may have been deleted meanwhile; the view shows what it has */
@@ -215,7 +241,10 @@ export async function refreshProjects(): Promise<void> {
 export async function refreshStatus(): Promise<BuilderStatus> {
   const status = await api.builderStatus();
   const runs = { ...state.runs };
-  for (const r of status.active) runs[r.id] = r;
+  for (const r of status.active) {
+    const cur = runs[r.id];
+    if (!cur || !isFinished(cur)) runs[r.id] = r;
+  }
   setState({ status, runs });
   return status;
 }
@@ -308,7 +337,22 @@ export function startBuilderSync(): void {
   if (syncStarted) return;
   syncStarted = true;
   const ignore = () => {};
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && progressTimer && progressUsesRaf && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(progressTimer);
+        progressTimer = 0;
+        progressUsesRaf = false;
+        flushProgress();
+      }
+    });
+  }
   events.onBuilderRun(onRunEvent).catch(ignore);
   events.onBuilderProgress(onProgressEvent).catch(ignore);
-  events.onBuilderProjectsChanged(() => void refreshProjects().catch(ignore)).catch(ignore);
+  events
+    .onBuilderProjectsChanged(() => {
+      void refreshProjects().catch(ignore);
+      void refreshStatus().catch(ignore);
+    })
+    .catch(ignore);
 }

@@ -6,6 +6,8 @@ interface Props {
   label?: string;
   /** Full-window fallback (app shell) instead of an in-page panel. */
   fullScreen?: boolean;
+  /** Optional dismiss handler for overlay/modal boundaries (drawer, wizard). */
+  onDismiss?: () => void;
 }
 
 interface State {
@@ -38,24 +40,43 @@ export class ErrorBoundary extends React.Component<Props, State> {
   render() {
     const { error } = this.state;
     if (!error) return this.props.children;
+    const isOverlay = !this.props.fullScreen && Boolean(this.props.onDismiss);
     return (
       <div
         className={`${
-          this.props.fullScreen ? "h-screen w-screen" : "h-full w-full"
-        } flex items-center justify-center p-6 bg-transparent`}
+          this.props.fullScreen
+            ? "h-screen w-screen bg-transparent"
+            : isOverlay
+              ? "fixed inset-0 z-50 bg-black/70 backdrop-blur-sm"
+              : "h-full w-full bg-transparent"
+        } flex items-center justify-center p-6`}
       >
-        <div className="max-w-md w-full rounded-2xl border border-rose-500/30 bg-rose-500/5 p-5 text-sm">
+        <div className="max-w-md w-full rounded-none border border-rose-500/30 bg-zinc-900/95 p-5 text-sm shadow-2xl">
           <p className="font-semibold text-rose-400">
             {this.props.label ? `${this.props.label} failed to load` : "Something went wrong"}
           </p>
           <p className="mt-2 text-zinc-400 break-words">{error.message || String(error)}</p>
-          <button
-            type="button"
-            onClick={this.retry}
-            className="mt-4 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-medium"
-          >
-            Retry
-          </button>
+          <div className="mt-4 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={this.retry}
+              className="px-3 py-1.5 rounded-none bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-medium"
+            >
+              Retry
+            </button>
+            {this.props.onDismiss && (
+              <button
+                type="button"
+                onClick={() => {
+                  this.setState({ error: null });
+                  this.props.onDismiss?.();
+                }}
+                className="px-3 py-1.5 rounded-none border border-zinc-700 hover:bg-zinc-800 text-zinc-300 text-xs font-medium"
+              >
+                Close
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );

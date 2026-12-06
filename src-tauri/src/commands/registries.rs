@@ -140,16 +140,30 @@ pub(crate) async fn set_default_registry_core(state: &AppState, id: &str) -> Res
 /// Probes `GET /v2/` with the given credentials. Every registry that speaks
 /// the Docker v2 API answers 200 with valid auth and 401 without it.
 #[tauri::command]
-pub async fn test_registry_auth(input: RegistryInput) -> Result<RegistryTestResult, String> {
+pub async fn test_registry_auth(
+    state: State<'_, Arc<AppState>>,
+    input: RegistryInput,
+) -> Result<RegistryTestResult, String> {
+    test_registry_auth_core(&state, input).await
+}
+
+/// App-free core of [`test_registry_auth`]. Resolves the stored secret when
+/// editing an existing login with a blank password field.
+pub(crate) async fn test_registry_auth_core(
+    state: &AppState,
+    input: RegistryInput,
+) -> Result<RegistryTestResult, String> {
     let host = normalize_host(&input.host);
     if host.is_empty() {
         return Err("Registry host is required".into());
     }
+    let username = input.username.trim().to_string();
+    let password = resolve_test_password(state, &input, &host).await?;
     let started = Instant::now();
     let outcome = probe_registry(
         &host,
-        &input.username,
-        &input.password,
+        &username,
+        &password,
         input.insecure,
         input.allow_http,
     )
@@ -159,6 +173,31 @@ pub async fn test_registry_auth(input: RegistryInput) -> Result<RegistryTestResu
         message: outcome.1,
         latency_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+async fn resolve_test_password(
+    state: &AppState,
+    input: &RegistryInput,
+    host: &str,
+) -> Result<String, String> {
+    if !input.password.is_empty() {
+        return Ok(input.password.clone());
+    }
+    let Some(id) = input.id.as_deref().filter(|id| !id.is_empty()) else {
+        return Ok(String::new());
+    };
+    let cfg = state.config.read().await;
+    let prev = cfg
+        .registries
+        .iter()
+        .find(|r| r.id == id)
+        .ok_or_else(|| "No registry login with that id".to_string())?;
+    if normalize_host(&prev.host) != host {
+        return Err(format!(
+            "Enter the password or token again: the saved one belongs to a different registry than {host}"
+        ));
+    }
+    Ok(prev.credentials().password.unwrap_or_default())
 }
 
 /// URL candidates to probe for a registry's v2 API. `docker.io` maps to the
@@ -316,7 +355,14 @@ pub(crate) async fn save_registry_auth_core(
         match existing {
             // The stored secret belongs to the host it was saved for. Moving
             // the login to another host needs the secret typed again.
-            Some(prev) if normalize_host(&prev.host) == host => prev.auth.clone(),
+            Some(prev) if normalize_host(&prev.host) == host => {
+                if prev.auth.is_empty() {
+                    String::new()
+                } else {
+                    let stored_pw = prev.credentials().password.unwrap_or_default();
+                    encode_auth(&username, &stored_pw)
+                }
+            }
             Some(_) => {
                 return Err(format!(
                     "Enter the password or token again: the saved one belongs to a different registry than {host}"
@@ -381,13 +427,13 @@ pub(crate) async fn save_registry_auth_core(
     Ok(())
 }
 
-/// Hosts the engine must reach over plain HTTP (`--insecure-registry`): every
-/// login that opted in with `allow_http`, deduplicated. Applied on the next
-/// engine start.
+/// Hosts the engine must treat as insecure (`--insecure-registry`): every
+/// login that opted in with `insecure` (self-signed TLS) or `allow_http`,
+/// deduplicated. Applied on the next engine start.
 pub fn insecure_registry_hosts(registries: &[RegistryConfig]) -> Vec<String> {
     let mut hosts: Vec<String> = registries
         .iter()
-        .filter(|r| r.allow_http)
+        .filter(|r| r.insecure || r.allow_http)
         .map(|r| normalize_host(&r.host))
         .filter(|h| !h.is_empty() && !matches!(h.as_str(), "docker.io" | "index.docker.io"))
         .collect();
@@ -478,22 +524,29 @@ mod tests {
 
     #[test]
     fn insecure_registry_hosts_lists_only_opted_in_logins() {
-        let reg = |host: &str, allow_http: bool| RegistryConfig {
+        let reg = |host: &str, insecure: bool, allow_http: bool| RegistryConfig {
             id: host.into(),
             name: host.into(),
             host: host.into(),
             username: "u".into(),
             auth: String::new(),
-            insecure: false,
+            insecure,
             allow_http,
         };
         let hosts = insecure_registry_hosts(&[
-            reg("ghcr.io", false),
-            reg("HTTP://Harbor.LAN:5000/", true),
-            reg("harbor.lan:5000", true),
-            reg("docker.io", true),
+            reg("ghcr.io", false, false),
+            reg("HTTP://Harbor.LAN:5000/", false, true),
+            reg("harbor.lan:5000", false, true),
+            reg("selfsigned.lan:8443", true, false),
+            reg("docker.io", true, true),
         ]);
-        assert_eq!(hosts, vec!["harbor.lan:5000".to_string()]);
+        assert_eq!(
+            hosts,
+            vec![
+                "harbor.lan:5000".to_string(),
+                "selfsigned.lan:8443".to_string(),
+            ]
+        );
     }
 
     #[test]

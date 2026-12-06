@@ -123,9 +123,10 @@ export interface CustomPruneInput {
 /** Validates the custom form; returns either the request or an error to show. */
 export function customPruneOptions(input: CustomPruneInput): { options: CachePruneOptions } | { error: string } {
   const until = input.until.trim();
-  const space = input.maxUsedSpace.trim();
+  const rawSpace = input.maxUsedSpace.trim();
   if (until && !isValidDuration(until)) return { error: `"${until}" is not a duration. Use Go style, e.g. 24h or 168h.` };
-  if (space && !isValidSpace(space)) return { error: `"${space}" is not a size. Try 5GB or 500MB.` };
+  if (rawSpace && !isValidSpace(rawSpace)) return { error: `"${rawSpace}" is not a size. Try 5GB or 500MB.` };
+  const space = rawSpace.replace(/\s+/g, "");
   if (!until && !space && !input.includeAll) {
     return { error: "Set an age, a maximum size, or include all records." };
   }
@@ -196,7 +197,7 @@ export function parseDriverOptions(text: string): { opts: string[]; errors: stri
   return { opts, errors };
 }
 
-const PLATFORM = /^[a-z0-9_]+\/[a-z0-9_.+-]+(\/[a-z0-9_.+-]+)?$/i;
+const PLATFORM = /^[a-z0-9]+(\/[a-z0-9._-]+){1,2}$/;
 
 /** Comma or space separated platforms such as linux/amd64, linux/arm64/v8. */
 export function parsePlatforms(text: string): { platforms: string[]; invalid: string[] } {

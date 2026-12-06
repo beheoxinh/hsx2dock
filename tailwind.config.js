@@ -60,7 +60,6 @@ export default {
         mono: ["JetBrains Mono", "Menlo", "Monaco", "Consolas", "monospace"],
       },
       animation: {
-        "pulse-subtle": "pulse 3s cubic-bezier(0.4, 0, 0.6, 1) infinite",
         "fade-in": "fadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1)",
       },
       keyframes: {

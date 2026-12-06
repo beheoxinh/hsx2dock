@@ -178,9 +178,28 @@ pub fn validate_image_ref(r: &str) -> Result<(), String> {
         if part.is_empty() {
             return bad("empty path component");
         }
-        // The first component may be a registry host (has '.' or ':' or is localhost).
-        let is_host = i == 0 && parts.len() > 1 && (part.contains('.') || part.contains(':') || *part == "localhost");
+        // The first component may be a registry host (has '.' or ':' or is localhost or [ipv6]).
+        let is_host = i == 0
+            && parts.len() > 1
+            && (part.contains('.') || part.contains(':') || *part == "localhost" || part.starts_with('['));
         if is_host {
+            if let Some(after_open) = part.strip_prefix('[') {
+                let Some((addr, after_close)) = after_open.split_once(']') else {
+                    return bad("invalid IPv6 registry host");
+                };
+                if addr.parse::<std::net::Ipv6Addr>().is_err() {
+                    return bad("invalid IPv6 registry host");
+                }
+                if !after_close.is_empty() {
+                    let Some(port) = after_close.strip_prefix(':') else {
+                        return bad("invalid registry host port");
+                    };
+                    if port.is_empty() || port.parse::<u16>().is_err() {
+                        return bad("invalid registry host port");
+                    }
+                }
+                continue;
+            }
             if !part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')) {
                 return bad("invalid registry host");
             }
@@ -192,6 +211,44 @@ pub fn validate_image_ref(r: &str) -> Result<(), String> {
         if !part.starts_with(|c: char| c.is_ascii_alphanumeric()) || !part.ends_with(|c: char| c.is_ascii_alphanumeric()) {
             return bad("path components must start and end with a letter or digit");
         }
+    }
+    Ok(())
+}
+
+/// Validates a `buildx bake` target name: `[A-Za-z0-9][A-Za-z0-9_.-]*`.
+pub fn validate_bake_target(t: &str) -> Result<(), String> {
+    let bytes = t.as_bytes();
+    if bytes.is_empty()
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(format!(
+            "Invalid bake target '{t}': must start with a letter or digit and only use letters, digits, '_', '.' or '-'"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an OCI platform string (`os/arch` or `os/arch/variant`).
+pub fn validate_platform(p: &str) -> Result<(), String> {
+    let mut parts = p.split('/');
+    let Some(os) = parts.next() else {
+        return Err(format!("Invalid platform '{p}'"));
+    };
+    let Some(arch) = parts.next() else {
+        return Err(format!("Invalid platform '{p}'"));
+    };
+    let variant = parts.next();
+    if parts.next().is_some()
+        || os.is_empty()
+        || !os.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        || arch.is_empty()
+        || !arch.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+        || variant.is_some_and(|v| {
+            v.is_empty() || !v.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+        })
+    {
+        return Err(format!("Invalid platform '{p}'"));
     }
     Ok(())
 }
@@ -361,6 +418,7 @@ pub fn build_argv(r: &BuildxRequest) -> Vec<String> {
         a.push("--metadata-file".into());
         a.push(r.metadata_file.clone());
     }
+    a.push("--".into());
     a.push(r.context.clone());
     a
 }
@@ -465,7 +523,10 @@ pub fn bake_argv(r: &BakeRequest) -> Vec<String> {
         a.push("--metadata-file".into());
         a.push(r.metadata_file.clone());
     }
-    a.extend(r.targets.iter().cloned());
+    if !r.targets.is_empty() {
+        a.push("--".into());
+        a.extend(r.targets.iter().cloned());
+    }
     a
 }
 
@@ -685,26 +746,286 @@ pub fn parse_prune_total(text: &str) -> u64 {
 // Compose: point a service at a built image
 // ---------------------------------------------------------------------------
 
+/// Strips any unquoted YAML `# ...` comment from a slice.
+fn strip_yaml_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => return &s[..i],
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    s
+}
+
+/// Net `{`/`[` minus `}`/`]` outside quotes and comments.
+fn yaml_flow_delta(s: &str) -> i32 {
+    let clean = strip_yaml_comment(s);
+    let bytes = clean.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut delta = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'{' | b'[' => delta += 1,
+                b'}' | b']' => delta -= 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    delta
+}
+
+/// Splits a YAML block mapping line into `(unquoted_key, rest_after_colon)`.
+fn yaml_key_and_rest(line: &str) -> Option<(String, &str)> {
+    let t = line.trim_start();
+    if t.starts_with('-') || t.starts_with('#') {
+        return None;
+    }
+    let bytes = t.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => return None,
+                b':' if i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace() => {
+                    let raw_key = t[..i].trim();
+                    let key = if raw_key.len() >= 2
+                        && ((raw_key.starts_with('"') && raw_key.ends_with('"'))
+                            || (raw_key.starts_with('\'') && raw_key.ends_with('\'')))
+                    {
+                        raw_key[1..raw_key.len() - 1].to_string()
+                    } else {
+                        raw_key.to_string()
+                    };
+                    return Some((key, &t[i + 1..]));
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn yaml_starts_block_scalar(rest_after_colon: &str) -> bool {
+    let v = strip_yaml_comment(rest_after_colon).trim();
+    v.starts_with('|') || v.starts_with('>')
+}
+
+/// Updates or inserts `image: <image>` inside a single-line flow mapping `{ ... }`.
+fn set_image_in_flow_line(line: &str, image: &str) -> Option<String> {
+    let clean = strip_yaml_comment(line);
+    let comment = &line[clean.len()..];
+    let open = clean.find('{')?;
+    let close = clean.rfind('}')?;
+    if close <= open {
+        return None;
+    }
+    let inner = &clean[open + 1..close];
+    let bytes = inner.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0usize;
+    let mut seg_start = 0usize;
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    segments.push((seg_start, i));
+                    seg_start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    segments.push((seg_start, bytes.len()));
+
+    for (s, e) in &segments {
+        let seg = &inner[*s..*e];
+        if let Some((k, _)) = yaml_key_and_rest(seg) {
+            if k == "image" {
+                let lead_ws = seg.len() - seg.trim_start().len();
+                let new_inner = format!(
+                    "{}{}image: {image}{}",
+                    &inner[..*s],
+                    &seg[..lead_ws],
+                    &inner[*e..]
+                );
+                return Some(format!("{}{{{new_inner}}}{}{comment}", &clean[..open], &clean[close + 1..]));
+            }
+        }
+    }
+
+    let trimmed = inner.trim();
+    let new_inner = if trimmed.is_empty() {
+        format!(" image: {image} ")
+    } else {
+        format!(" image: {image}, {} ", trimmed)
+    };
+    Some(format!("{}{{{new_inner}}}{}{comment}", &clean[..open], &clean[close + 1..]))
+}
+
 /// Set `services.<service>.image` in compose YAML by editing text, so
 /// comments and layout survive. Adds an `image:` key when the service has
 /// none.
 pub fn set_service_image(text: &str, service: &str, image: &str) -> Result<String, String> {
-    let lines: Vec<&str> = text.split('\n').collect();
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect();
     let indent = |l: &str| l.len() - l.trim_start().len();
     let is_content = |l: &str| !l.trim().is_empty() && !l.trim_start().starts_with('#');
-    let key_of = |l: &str| -> Option<String> {
-        let t = l.trim_start();
-        let (k, _) = t.split_once(':')?;
-        Some(k.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
-    };
-    let services = lines
-        .iter()
-        .position(|l| indent(l) == 0 && is_content(l) && key_of(l).as_deref() == Some("services"))
-        .ok_or("The compose file has no top-level 'services:'")?;
+
+    let mut block_indent: Option<usize> = None;
+    let mut flow_depth: i32 = 0;
+    let mut services: Option<usize> = None;
+
+    for (i, l) in lines.iter().enumerate() {
+        if let Some(bi) = block_indent {
+            if l.trim().is_empty() || indent(l) > bi {
+                continue;
+            }
+            block_indent = None;
+        }
+        if flow_depth > 0 {
+            flow_depth = (flow_depth + yaml_flow_delta(l)).max(0);
+            continue;
+        }
+        if !is_content(l) {
+            continue;
+        }
+        let ind = indent(l);
+        if let Some((k, rest)) = yaml_key_and_rest(l) {
+            if ind == 0 && k == "services" {
+                let r = strip_yaml_comment(rest).trim();
+                if r.starts_with('{') {
+                    return Err("Flow-style 'services: { ... }' mapping cannot be edited in place".to_string());
+                }
+                services = Some(i);
+                break;
+            }
+            if yaml_starts_block_scalar(rest) {
+                block_indent = Some(ind);
+            } else {
+                let d = yaml_flow_delta(rest);
+                if d > 0 {
+                    flow_depth = d;
+                }
+            }
+        }
+    }
+    let services = services.ok_or("The compose file has no top-level 'services:'")?;
+
     // Find the service key: the first indent level under `services:`.
     let mut svc_indent = None;
     let mut svc_line = None;
+    block_indent = None;
+    flow_depth = 0;
     for (i, l) in lines.iter().enumerate().skip(services + 1) {
+        if let Some(bi) = block_indent {
+            if l.trim().is_empty() || indent(l) > bi {
+                continue;
+            }
+            block_indent = None;
+        }
+        if flow_depth > 0 {
+            flow_depth = (flow_depth + yaml_flow_delta(l)).max(0);
+            continue;
+        }
         if !is_content(l) {
             continue;
         }
@@ -713,36 +1034,77 @@ pub fn set_service_image(text: &str, service: &str, image: &str) -> Result<Strin
             break;
         }
         let level = *svc_indent.get_or_insert(ind);
-        if ind == level && key_of(l).as_deref() == Some(service) {
-            svc_line = Some(i);
-            break;
+        if let Some((k, rest)) = yaml_key_and_rest(l) {
+            if ind == level && k == service {
+                svc_line = Some(i);
+                break;
+            }
+            if yaml_starts_block_scalar(rest) {
+                block_indent = Some(ind);
+            } else {
+                let d = yaml_flow_delta(rest);
+                if d > 0 {
+                    flow_depth = d;
+                }
+            }
         }
     }
     let svc_line = svc_line.ok_or_else(|| format!("Service '{service}' not found in the compose file"))?;
-    let svc_ind = indent(lines[svc_line]);
+
+    if let Some((_, rest)) = yaml_key_and_rest(&lines[svc_line]) {
+        let r = strip_yaml_comment(rest).trim();
+        if r.starts_with('{') {
+            if yaml_flow_delta(r) != 0 {
+                return Err(format!("Service '{service}' uses a multi-line flow mapping that cannot be edited in place"));
+            }
+            lines[svc_line] = set_image_in_flow_line(&lines[svc_line], image)
+                .ok_or_else(|| format!("Could not edit flow mapping for service '{service}'"))?;
+            return Ok(lines.join(eol));
+        }
+    }
+
+    let svc_ind = indent(&lines[svc_line]);
     let mut body_indent = None;
-    let mut end = lines.len();
-    for (i, l) in lines.iter().enumerate().skip(svc_line + 1) {
+    block_indent = None;
+    flow_depth = 0;
+    for i in (svc_line + 1)..lines.len() {
+        let l = &lines[i];
+        if let Some(bi) = block_indent {
+            if l.trim().is_empty() || indent(l) > bi {
+                continue;
+            }
+            block_indent = None;
+        }
+        if flow_depth > 0 {
+            flow_depth = (flow_depth + yaml_flow_delta(l)).max(0);
+            continue;
+        }
         if !is_content(l) {
             continue;
         }
         let ind = indent(l);
         if ind <= svc_ind {
-            end = i;
             break;
         }
         let level = *body_indent.get_or_insert(ind);
-        if ind == level && key_of(l).as_deref() == Some("image") {
-            let mut out: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-            out[i] = format!("{}image: {image}", " ".repeat(ind));
-            return Ok(out.join("\n"));
+        if let Some((k, rest)) = yaml_key_and_rest(l) {
+            if ind == level && k == "image" {
+                lines[i] = format!("{}image: {image}", " ".repeat(ind));
+                return Ok(lines.join(eol));
+            }
+            if yaml_starts_block_scalar(rest) {
+                block_indent = Some(ind);
+            } else {
+                let d = yaml_flow_delta(rest);
+                if d > 0 {
+                    flow_depth = d;
+                }
+            }
         }
     }
-    let _ = end;
     let ind = body_indent.unwrap_or(svc_ind + 2);
-    let mut out: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-    out.insert(svc_line + 1, format!("{}image: {image}", " ".repeat(ind)));
-    Ok(out.join("\n"))
+    lines.insert(svc_line + 1, format!("{}image: {image}", " ".repeat(ind)));
+    Ok(lines.join(eol))
 }
 
 fn quote(s: &str) -> String {
@@ -843,7 +1205,9 @@ pub struct BuildLogLine {
 }
 
 /// `[base 2/3] RUN ...` → (Some("base"), false); `[internal] load ...` →
-/// (None, true); `[2/2] RUN ...` → (None, false); `exporting to image` → (None, true).
+/// (None, true); `[target internal] ...` / `[auth] ...` → (None, true);
+/// `[linux/amd64 stage 2/3] RUN ...` → (Some("linux/amd64 stage"), false);
+/// `[2/2] RUN ...` → (None, false); `exporting to image` → (None, true).
 pub fn classify_step(name: &str) -> (Option<String>, bool) {
     let Some(rest) = name.strip_prefix('[') else {
         return (None, true);
@@ -851,15 +1215,15 @@ pub fn classify_step(name: &str) -> (Option<String>, bool) {
     let Some(close) = rest.find(']') else {
         return (None, true);
     };
-    let inside = &rest[..close];
-    if inside == "internal" {
+    let inside = rest[..close].trim();
+    let words: Vec<&str> = inside.split_whitespace().collect();
+    if words.is_empty() || matches!(words.last().copied(), Some("internal" | "auth")) {
         return (None, true);
     }
-    let mut words = inside.split_whitespace();
-    match (words.next(), words.next()) {
-        (Some(stage), Some(_count)) => (Some(stage.to_string()), false),
-        _ => (None, false),
+    if words.len() == 1 {
+        return (None, false);
     }
+    (Some(words[..words.len() - 1].join(" ")), false)
 }
 
 /// Folds rawjson lines into step state. `take_changes` drains what changed
@@ -1009,6 +1373,11 @@ impl StepTracker {
         }
         let step = self.steps.get_mut(&id).expect("inserted above");
         if !v.name.is_empty() {
+            if step.name.is_empty() {
+                let (stage, internal) = classify_step(&v.name);
+                step.stage = stage;
+                step.internal = internal;
+            }
             step.name = v.name;
         }
         // A restarted vertex reports a new `started` without `completed`.
@@ -1130,7 +1499,7 @@ impl ClassicTracker {
                     }
                 }
             }
-            self.inner.new_logs.push(BuildLogLine { step: self.current.clone(), text: line.to_string() });
+            self.inner.push_log(self.current.clone(), line.to_string());
         }
     }
 

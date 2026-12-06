@@ -22,11 +22,16 @@
         "fullscreen": false,
         "decorations": true,
         "backgroundColor": "#09090b",
-        "visible": true
+        "visible": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    }
+  },
+  "plugins": {
+    "shell": {
+      "open": "https?://.+"
     }
   },
   "bundle": {

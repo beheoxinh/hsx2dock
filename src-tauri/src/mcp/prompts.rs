@@ -4,7 +4,7 @@
 //! particular job looks like when done well. They exist because the same
 //! three jobs (diagnose the engine, audit container health, audit a cluster)
 //! are what this app is actually for, and an agent asked "fix my docker" has
-//! no idea which of 110 tools to start with.
+//! no idea which of 183 tools to start with.
 //!
 //! The text here is the single source of truth for the `hsx2dock://guide`
 //! resource too, so an agent that only reads resources still gets the same
@@ -100,13 +100,17 @@ Operating rules for this server:
    remote endpoint is active, because they act on the bundled engine's own
    files. Check `endpoint_get_active` first if that error appears.
 4. Long operations (`image_pull`, `image_push`, `image_build`,
-   `cluster_create`, `compose_up`, `storage_migrate_data_root`) return when
-   the work is accepted or finished — a success response means it completed.
-   Follow up with the matching `*_list` rather than assuming.
-5. Destructive tools are marked as such in their annotations: `*_remove`,
-   `*_prune`, `cluster_delete`, `cluster_delete_workload`,
-   `cluster_delete_pod`, `cluster_drain_node`, `storage_migrate_data_root`.
-   Confirm the target exists and is the intended one before calling them.
+   `cluster_create`, `compose_up`, `storage_migrate_data_root`) run
+   synchronously and return once finished (`builder_start` queues and returns
+   immediately unless `wait: true`). Follow up with the matching `*_list` or
+   `builder_logs` tool to inspect the resulting state.
+5. Destructive tools are marked as such in their annotations and require
+   `confirm: true` (`*_remove`, `*_prune`, `container_run`, `group_save`,
+   `compose_up`, `compose_service_action`, `builder_export_sbom`,
+   `helm_install`, `helm_rollback`, `helm_repo_remove`, `cluster_delete`,
+   `cluster_delete_workload`, `cluster_delete_pod`, `cluster_drain_node`,
+   `storage_migrate_data_root`, etc.). Confirm the target exists and is the
+   intended one before calling them.
 6. Prefer the narrowest tool. `container_logs` with a small `tail` beats
    `container_inspect` when you only need the last few lines, and
    `cluster_summary` beats five separate cluster calls when you need an

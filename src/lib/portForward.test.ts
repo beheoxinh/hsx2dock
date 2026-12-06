@@ -33,12 +33,16 @@ test("parseLocalPort: accepts 1 and 32767, trims whitespace", () => {
   assert.deepEqual(parseLocalPort(" 32767 "), { ok: true, port: 32767 });
 });
 
-test("parseLocalPort: rejects 32768 and up with the reachability message", () => {
-  for (const input of ["32768", "40000", "65535", "99999"]) {
+test("parseLocalPort: rejects ephemeral range 32768..60999 and ports > 65535", () => {
+  for (const input of ["32768", "40000", "60999"]) {
     const r = parseLocalPort(input);
     assert.equal(r.ok, false, input);
-    if (!r.ok) assert.match(r.error, /32768 and up/);
+    if (!r.ok) assert.match(r.error, /32768–60999/);
   }
+  assert.deepEqual(parseLocalPort("61000"), { ok: true, port: 61000 });
+  assert.deepEqual(parseLocalPort("65535"), { ok: true, port: 65535 });
+  const over = parseLocalPort("99999");
+  assert.equal(over.ok, false);
 });
 
 test("parseLocalPort: rejects non-numeric, negative and fractional input", () => {

@@ -57,6 +57,13 @@ pub(crate) async fn remove_image_core(state: &AppState, id: &str, force: bool) -
         format!("Could not check whether this image is a kind node image, so it was not removed: {e}")
     })?;
     let normalised_id = id.trim_start_matches("sha256:");
+    if id.starts_with("hsx2dock-snap/") || crate::docker::client::is_snapshot_image(&tags) {
+        return Err(
+            "This image is a cluster snapshot (hsx2dock-snap/*). Manage or delete \
+             snapshots from the Kubernetes page instead."
+                .to_string(),
+        );
+    }
     if crate::docker::kind::is_kind_image(&tags, Some(configured.as_str()))
         || kind_ids.contains(normalised_id)
     {
@@ -171,7 +178,7 @@ pub(crate) async fn pull_image_core(
     // A second click on Pull (or the same image from MCP) used to start a
     // parallel stream whose progress interleaved with the first one's.
     let Some(_slot) = PullSlot::claim(&image) else {
-        return Ok(());
+        return Err(format!("Pull already in progress for {image}"));
     };
     let client = state.get_client().await?;
     let docker = client.docker();

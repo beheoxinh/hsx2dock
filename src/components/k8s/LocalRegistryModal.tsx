@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Loader2, Package, Plug, Play, RefreshCw, Trash2, X } from "lucide-react";
 import { Button } from "../ui/Button";
+import { ModalShell } from "../ui/ModalShell";
 import { StatusBadge } from "../ui/StatusBadge";
 import { useModal } from "../ui/ModalContext";
 import { useToast } from "../ui/Toast";
@@ -24,6 +25,7 @@ export function LocalRegistryModal({ clusters, onClose }: LocalRegistryModalProp
   /** The action in flight: "start", "remove" or `connect:<cluster>`. */
   const [busy, setBusy] = useState<string | null>(null);
   const [deleteData, setDeleteData] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
 
   const load = async () => {
     try {
@@ -37,15 +39,6 @@ export function LocalRegistryModal({ clusters, onClose }: LocalRegistryModalProp
   useEffect(() => {
     void load();
   }, []);
-
-  // Escape closes, but never while a request is in flight.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && busy === null) onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [busy, onClose]);
 
   const run = async (key: string, failTitle: string, action: () => Promise<unknown>, done?: string) => {
     if (busy) return;
@@ -62,13 +55,19 @@ export function LocalRegistryModal({ clusters, onClose }: LocalRegistryModalProp
   };
 
   const removeRegistry = async () => {
-    const ok = await modal.showConfirm(
-      deleteData
-        ? "Remove the local registry and delete every image pushed to it? Clusters connected to it lose those images. This cannot be undone."
-        : "Remove the local registry container? Its images are kept, and Start brings the registry back with them.",
-      "Remove Local Registry",
-      "danger"
-    );
+    setConfirmOpen(true);
+    let ok = false;
+    try {
+      ok = await modal.showConfirm(
+        deleteData
+          ? "Remove the local registry and delete every image pushed to it? Clusters connected to it lose those images. This cannot be undone."
+          : "Remove the local registry container? Its images are kept, and Start brings the registry back with them.",
+        "Remove Local Registry",
+        "danger"
+      );
+    } finally {
+      setConfirmOpen(false);
+    }
     if (!ok) return;
     await run("remove", "Remove failed", () => api.removeLocalRegistry(deleteData), "Registry removed");
   };
@@ -78,14 +77,14 @@ export function LocalRegistryModal({ clusters, onClose }: LocalRegistryModalProp
   const registryState = status?.running ? "Running" : status?.exists ? "Stopped" : "Not created";
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6">
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="Local registry"
-        className="flex max-h-[85vh] w-[min(640px,94vw)] flex-col rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
-      >
-        <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
+    <ModalShell
+      open
+      onClose={onClose}
+      busy={busy !== null || confirmOpen}
+      ariaLabel="Local registry"
+      className="flex max-h-[85vh] w-[min(640px,94vw)] flex-col rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
+    >
+      <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
           <div className="flex min-w-0 items-center gap-2.5">
             <Package className="h-4 w-4 shrink-0 text-blue-400" />
             <div className="min-w-0">
@@ -259,7 +258,6 @@ export function LocalRegistryModal({ clusters, onClose }: LocalRegistryModalProp
             </>
           )}
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

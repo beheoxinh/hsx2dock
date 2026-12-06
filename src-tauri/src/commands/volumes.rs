@@ -35,9 +35,23 @@ pub(crate) async fn list_volumes_core(state: &AppState) -> Result<Vec<VolumeItem
     // each used to walk every volume on disk on its own.
     let _sizing = VOLUME_SIZING.lock().await;
     let mountpoints: Vec<String> = volumes.iter().map(|v| v.mountpoint.clone()).collect();
-    let sizes = tokio::task::spawn_blocking(move || sized_mountpoints(&mountpoints))
-        .await
-        .map_err(|e| format!("size calculation task failed: {e}"))?;
+    let deadline = std::time::Instant::now() + VOLUME_SIZE_TIMEOUT;
+    let sizes = match tokio::time::timeout(
+        VOLUME_SIZE_TIMEOUT + std::time::Duration::from_secs(1),
+        tokio::task::spawn_blocking(move || sized_mountpoints(&mountpoints, deadline)),
+    )
+    .await
+    {
+        Ok(Ok(map)) => map,
+        Ok(Err(e)) => return Err(format!("size calculation task failed: {e}")),
+        Err(_) => {
+            tracing::warn!(
+                "Volume size calculation timed out after {}s; returning cached sizes only",
+                VOLUME_SIZE_TIMEOUT.as_secs()
+            );
+            cached_mountpoints()
+        }
+    };
     for v in volumes.iter_mut() {
         match sizes.get(&v.mountpoint).copied().flatten() {
             Some(ds) => {
@@ -58,6 +72,7 @@ pub(crate) async fn list_volumes_core(state: &AppState) -> Result<Vec<VolumeItem
 /// series — hundreds of volumes (or one big database) made each refresh of
 /// the Volumes page and the Dashboard take seconds of disk I/O.
 const VOLUME_SIZE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+const VOLUME_SIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const VOLUME_WALKERS: usize = 6;
 
 type SizeEntry = (std::time::Instant, Option<DirSize>);
@@ -65,10 +80,28 @@ static VOLUME_SIZES: std::sync::Mutex<Option<HashMap<String, SizeEntry>>> =
     std::sync::Mutex::new(None);
 static VOLUME_SIZING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+fn invalidate_volume_sizes() {
+    if let Ok(mut guard) = VOLUME_SIZES.lock() {
+        *guard = None;
+    }
+}
+
+fn cached_mountpoints() -> HashMap<String, Option<DirSize>> {
+    VOLUME_SIZES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|cache| cache.iter().map(|(k, (_, s))| (k.clone(), *s)).collect())
+        .unwrap_or_default()
+}
+
 /// Sizes for `mountpoints`: fresh cache entries as they are, stale or new
-/// ones walked in parallel. Entries for volumes that no longer exist are
-/// dropped. `None` = unreadable mountpoint.
-fn sized_mountpoints(mountpoints: &[String]) -> HashMap<String, Option<DirSize>> {
+/// ones walked in parallel until `deadline`. Entries for volumes that no longer
+/// exist are dropped. `None` = unreadable mountpoint.
+fn sized_mountpoints(
+    mountpoints: &[String],
+    deadline: std::time::Instant,
+) -> HashMap<String, Option<DirSize>> {
     let mut cache = VOLUME_SIZES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -87,7 +120,7 @@ fn sized_mountpoints(mountpoints: &[String]) -> HashMap<String, Option<DirSize>>
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    for (m, size) in walk_parallel(&stale) {
+    for (m, size) in walk_parallel(&stale, Some(deadline)) {
         cache.insert(m, (std::time::Instant::now(), size));
     }
     let out = cache.iter().map(|(k, (_, s))| (k.clone(), *s)).collect();
@@ -95,7 +128,10 @@ fn sized_mountpoints(mountpoints: &[String]) -> HashMap<String, Option<DirSize>>
     out
 }
 
-fn walk_parallel(paths: &[String]) -> Vec<(String, Option<DirSize>)> {
+fn walk_parallel(
+    paths: &[String],
+    deadline: Option<std::time::Instant>,
+) -> Vec<(String, Option<DirSize>)> {
     if paths.is_empty() {
         return Vec::new();
     }
@@ -107,6 +143,9 @@ fn walk_parallel(paths: &[String]) -> Vec<(String, Option<DirSize>)> {
                 scope.spawn(|| {
                     let mut done = Vec::new();
                     loop {
+                        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                            break;
+                        }
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(p) = paths.get(i) else { break };
                         done.push((p.clone(), dir_size(Path::new(p)).ok()));
@@ -139,7 +178,9 @@ pub async fn create_volume(
             labels.unwrap_or_default(),
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    invalidate_volume_sizes();
+    Ok(())
 }
 
 #[tauri::command]
@@ -169,7 +210,9 @@ pub(crate) async fn remove_volume_core(
     client
         .remove_volume(name, force)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    invalidate_volume_sizes();
+    Ok(())
 }
 
 #[tauri::command]
@@ -180,7 +223,11 @@ pub async fn prune_volumes(state: State<'_, Arc<AppState>>) -> Result<u64, Strin
 /// App-free core of [`prune_volumes`].
 pub(crate) async fn prune_volumes_core(state: &AppState) -> Result<u64, String> {
     let client = state.get_client().await?;
-    client.prune_volumes().await.map_err(|e| e.to_string())
+    let removed = client.prune_volumes().await.map_err(|e| e.to_string())?;
+    if removed > 0 {
+        invalidate_volume_sizes();
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -199,7 +246,7 @@ mod size_cache_tests {
             })
             .chain(std::iter::once(base.join("missing").display().to_string()))
             .collect();
-        let got: HashMap<String, Option<DirSize>> = walk_parallel(&paths).into_iter().collect();
+        let got: HashMap<String, Option<DirSize>> = walk_parallel(&paths, None).into_iter().collect();
         assert_eq!(got.len(), 10);
         for i in 0..9 {
             assert_eq!(got[&paths[i]].unwrap().bytes, (i * 10) as u64);

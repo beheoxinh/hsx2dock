@@ -103,6 +103,19 @@ impl Args {
         }
     }
 
+    /// An optional boolean. Explicit `null` or absent returns `None`; any
+    /// non-boolean value is an error.
+    pub fn opt_bool(&self, key: &str) -> Result<Option<bool>, ArgError> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            Some(other) => Err(ArgError::new(format!(
+                "argument '{key}' must be a boolean, got {}",
+                type_name(other)
+            ))),
+        }
+    }
+
     /// A boolean with a default, for flags whose documented default is part of
     /// the tool's contract.
     pub fn bool_or(&self, key: &str, default: bool) -> Result<bool, ArgError> {
@@ -154,6 +167,66 @@ impl Args {
     /// fallback (e.g. log tail lines).
     pub fn u64_or(&self, key: &str, default: u64) -> Result<u64, ArgError> {
         Ok(self.opt_u64(key)?.unwrap_or(default))
+    }
+
+    /// A required non-negative 32-bit integer.
+    pub fn req_u32(&self, key: &str) -> Result<u32, ArgError> {
+        let v = self.req_u64(key)?;
+        u32::try_from(v).map_err(|_| {
+            ArgError::new(format!(
+                "argument '{key}' must be an integer between 0 and {}, got {v}",
+                u32::MAX
+            ))
+        })
+    }
+
+    /// An optional non-negative 32-bit integer.
+    pub fn opt_u32(&self, key: &str) -> Result<Option<u32>, ArgError> {
+        match self.opt_u64(key)? {
+            None => Ok(None),
+            Some(v) => u32::try_from(v).map(Some).map_err(|_| {
+                ArgError::new(format!(
+                    "argument '{key}' must be an integer between 0 and {}, got {v}",
+                    u32::MAX
+                ))
+            }),
+        }
+    }
+
+    /// A non-negative 32-bit integer with a default.
+    pub fn u32_or(&self, key: &str, default: u32) -> Result<u32, ArgError> {
+        Ok(self.opt_u32(key)?.unwrap_or(default))
+    }
+
+    /// An optional array of non-empty strings.
+    pub fn opt_str_vec(&self, key: &str) -> Result<Option<Vec<String>>, ArgError> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    match item {
+                        Value::String(s) if !s.trim().is_empty() => out.push(s.clone()),
+                        Value::String(_) => {
+                            return Err(ArgError::new(format!(
+                                "argument '{key}[{i}]' must not be empty"
+                            )))
+                        }
+                        other => {
+                            return Err(ArgError::new(format!(
+                                "argument '{key}[{i}]' must be a string, got {}",
+                                type_name(other)
+                            )))
+                        }
+                    }
+                }
+                Ok(Some(out))
+            }
+            Some(other) => Err(ArgError::new(format!(
+                "argument '{key}' must be an array of strings, got {}",
+                type_name(other)
+            ))),
+        }
     }
 
     /// A required array of strings; an empty array is rejected because every
@@ -415,5 +488,39 @@ mod tests {
     fn a_missing_required_object_is_an_error() {
         let a = args(json!({}));
         assert!(a.req_object("config").is_err());
+    }
+
+    #[test]
+    fn u32_helpers_reject_overflow_and_preserve_valid_values() {
+        let a = args(json!({ "replicas": 3 }));
+        assert_eq!(a.req_u32("replicas").unwrap(), 3);
+        assert_eq!(a.opt_u32("replicas").unwrap(), Some(3));
+        assert_eq!(a.u32_or("replicas", 1).unwrap(), 3);
+
+        let a = args(json!({ "replicas": u64::from(u32::MAX) + 1 }));
+        assert!(a.req_u32("replicas").is_err());
+        assert!(a.opt_u32("replicas").is_err());
+
+        let a = args(json!({}));
+        assert!(a.req_u32("replicas").is_err());
+        assert_eq!(a.opt_u32("replicas").unwrap(), None);
+        assert_eq!(a.u32_or("replicas", 5).unwrap(), 5);
+    }
+
+    #[test]
+    fn opt_bool_and_opt_str_vec_enforce_types() {
+        let a = args(json!({ "flag": true, "items": ["a", "b"] }));
+        assert_eq!(a.opt_bool("flag").unwrap(), Some(true));
+        assert_eq!(a.opt_str_vec("items").unwrap(), Some(vec!["a".into(), "b".into()]));
+
+        let a = args(json!({ "flag": "true", "items": "a" }));
+        assert!(a.opt_bool("flag").is_err());
+        assert!(a.opt_str_vec("items").is_err());
+
+        let a = args(json!({ "items": ["a", ""] }));
+        assert!(a.opt_str_vec("items").is_err());
+
+        let a = args(json!({ "items": [] }));
+        assert_eq!(a.opt_str_vec("items").unwrap(), Some(Vec::new()));
     }
 }

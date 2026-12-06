@@ -7,6 +7,7 @@ const NODE_H = 46;
 const COL_GAP = 70;
 const ROW_GAP = 18;
 const PAD = 16;
+const CYCLE_HEADROOM = 34;
 
 function tone(row: ComposeServiceRow): { stroke: string; fill: string; text: string; label: string } {
   if (row.containers.length === 0)
@@ -34,21 +35,32 @@ export const GraphTab: React.FC<{ rows: ComposeServiceRow[]; onSelect?: (row: Co
       const layer = layers.get(row.name) ?? 0;
       (columns[layer] ??= []).push(row);
     }
-    const pos = new Map<string, { x: number; y: number }>();
+    const rawPos = new Map<string, { x: number; y: number }>();
     columns.forEach((col, ci) =>
       col.forEach((row, ri) =>
-        pos.set(row.name, { x: PAD + ci * (NODE_W + COL_GAP), y: PAD + ri * (NODE_H + ROW_GAP) })
+        rawPos.set(row.name, { x: PAD + ci * (NODE_W + COL_GAP), y: PAD + ri * (NODE_H + ROW_GAP) })
       )
     );
-    const tallest = Math.max(1, ...columns.map((c) => c?.length ?? 0));
-    const width = PAD * 2 + Math.max(1, columns.length) * NODE_W + Math.max(0, columns.length - 1) * COL_GAP;
-    const height = PAD * 2 + tallest * NODE_H + (tallest - 1) * ROW_GAP;
-    const edges: { from: string; to: string; key: string }[] = [];
+    const edges: { from: string; to: string; key: string; cycle: boolean }[] = [];
+    let hasCycle = false;
     for (const row of rows) {
+      const a = rawPos.get(row.name);
       for (const dep of row.spec?.depends_on ?? []) {
-        if (pos.has(dep)) edges.push({ from: row.name, to: dep, key: `${row.name}->${dep}` });
+        const b = rawPos.get(dep);
+        if (!a || !b) continue;
+        const cycle = a.x <= b.x;
+        if (cycle) hasCycle = true;
+        edges.push({ from: row.name, to: dep, key: `${row.name}->${dep}`, cycle });
       }
     }
+    const topExtra = hasCycle ? CYCLE_HEADROOM : 0;
+    const pos = new Map<string, { x: number; y: number }>();
+    for (const [name, p] of rawPos) {
+      pos.set(name, { x: p.x, y: p.y + topExtra });
+    }
+    const tallest = Math.max(1, ...columns.map((c) => c?.length ?? 0));
+    const width = PAD * 2 + Math.max(1, columns.length) * NODE_W + Math.max(0, columns.length - 1) * COL_GAP;
+    const height = PAD * 2 + topExtra + tallest * NODE_H + (tallest - 1) * ROW_GAP;
     return { pos, width, height, edges };
   }, [rows]);
 
@@ -74,10 +86,47 @@ export const GraphTab: React.FC<{ rows: ComposeServiceRow[]; onSelect?: (row: Co
             <marker id="compose-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
               <path d="M 0 0 L 10 5 L 0 10 z" fill="#71717a" />
             </marker>
+            <marker id="compose-arrow-cycle" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="#f59e0b" />
+            </marker>
           </defs>
           {layout.edges.map((e) => {
             const a = layout.pos.get(e.from)!;
             const b = layout.pos.get(e.to)!;
+            if (e.from === e.to) {
+              const x1 = a.x + NODE_W * 0.7;
+              const x2 = a.x + NODE_W * 0.3;
+              const y = a.y;
+              return (
+                <path
+                  key={e.key}
+                  d={`M ${x1} ${y} C ${x1} ${y - 28}, ${x2} ${y - 28}, ${x2} ${y}`}
+                  fill="none"
+                  stroke="#f59e0b"
+                  strokeDasharray="4 3"
+                  strokeWidth={1.5}
+                  markerEnd="url(#compose-arrow-cycle)"
+                />
+              );
+            }
+            if (e.cycle) {
+              const sx = a.x + NODE_W / 2;
+              const sy = a.y;
+              const tx = b.x + NODE_W / 2;
+              const ty = b.y;
+              const cy = Math.min(sy, ty) - 30;
+              return (
+                <path
+                  key={e.key}
+                  d={`M ${sx} ${sy} C ${sx} ${cy}, ${tx} ${cy}, ${tx} ${ty}`}
+                  fill="none"
+                  stroke="#f59e0b"
+                  strokeDasharray="4 3"
+                  strokeWidth={1.5}
+                  markerEnd="url(#compose-arrow-cycle)"
+                />
+              );
+            }
             const x1 = a.x;
             const y1 = a.y + NODE_H / 2;
             const x2 = b.x + NODE_W;

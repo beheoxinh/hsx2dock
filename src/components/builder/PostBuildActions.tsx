@@ -3,11 +3,21 @@ import { Layers, Send, Server, ShieldCheck, FileCode2, Play } from "lucide-react
 import { Button } from "../ui/Button";
 import { useToast } from "../ui/Toast";
 import { api, events } from "../../lib/api";
+import { cn } from "../../lib/utils";
 import { inputClass } from "../compose/composeUi";
 import type { BuildRun, ComposeProjectInfo, KindCluster } from "../../types";
 import { ImageScanDialog } from "./ImageScanDialog";
 import { LayersDialog } from "./LayersDialog";
 import { sectionLabel } from "./builderUi";
+
+/** Appends `:latest` when a tag omits both `:tag` and `@digest`. */
+function normalizeTagRef(tag: string): string {
+  const t = tag.trim();
+  const slash = t.lastIndexOf("/");
+  const tail = slash >= 0 ? t.slice(slash + 1) : t;
+  if (!tail.includes(":") && !tail.includes("@")) return `${t}:latest`;
+  return t;
+}
 
 /** Pushes every tag in order; the last push-progress line per tag is shown while it runs. */
 const PushTags: React.FC<{ tags: string[] }> = ({ tags }) => {
@@ -18,10 +28,11 @@ const PushTags: React.FC<{ tags: string[] }> = ({ tags }) => {
   const push = async () => {
     setBusy(true);
     setStatus(null);
+    const normalizedTags = new Set(tags.map(normalizeTagRef));
     let unlisten: (() => void) | undefined;
     try {
       unlisten = await events.onPushProgress((p) => {
-        if (tags.includes(p.image)) {
+        if (normalizedTags.has(normalizeTagRef(p.image))) {
           setStatus(`${p.image}: ${p.error ? p.error : p.progress || p.status}`);
         }
       });
@@ -97,7 +108,7 @@ const KindLoad: React.FC<{ image: string }> = ({ image }) => {
       {clusters !== null && clusters.length === 0 && <p className="text-[11px] text-amber-300">No kind cluster exists yet.</p>}
       {clusters && clusters.length > 0 && (
         <div className="flex gap-2">
-          <select aria-label="kind cluster" className={inputClass} value={cluster} onChange={(e) => setCluster(e.target.value)}>
+          <select aria-label="kind cluster" className={cn(inputClass, "rounded-none")} value={cluster} onChange={(e) => setCluster(e.target.value)}>
             {clusters.map((c) => (
               <option key={c.name} value={c.name}>
                 {c.name}
@@ -173,7 +184,7 @@ const ComposeAttach: React.FC<{ image: string }> = ({ image }) => {
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_auto]">
         <div>
           <span className={sectionLabel}>Compose file</span>
-          <select aria-label="Compose file" className={inputClass} value={file} onChange={(e) => setFile(e.target.value)}>
+          <select aria-label="Compose file" className={cn(inputClass, "rounded-none")} value={file} onChange={(e) => setFile(e.target.value)}>
             <option value="">{projects === null ? "Reading projects…" : "Choose a file"}</option>
             {(projects ?? []).map((x) => (
               <option key={x.path} value={x.path}>
@@ -184,7 +195,7 @@ const ComposeAttach: React.FC<{ image: string }> = ({ image }) => {
         </div>
         <div>
           <span className={sectionLabel}>Service</span>
-          <select aria-label="Compose service" className={inputClass} value={service} disabled={!file} onChange={(e) => setService(e.target.value)}>
+          <select aria-label="Compose service" className={cn(inputClass, "rounded-none")} value={service} disabled={!file} onChange={(e) => setService(e.target.value)}>
             <option value="">Choose a service</option>
             {services.map((s) => (
               <option key={s} value={s}>

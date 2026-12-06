@@ -32,7 +32,10 @@ interface Failed {
  * CPU, memory and pod history for one kind cluster, with a range switcher.
  * Results that arrive after the cluster or range changed are ignored.
  */
-export const HistoryPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
+export const HistoryPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
+  cluster,
+  refreshKey,
+}) => {
   const [range, setRange] = useState<HistoryRange>("1h");
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [failed, setFailed] = useState<Failed | null>(null);
@@ -49,7 +52,10 @@ export const HistoryPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
       api
         .clusterHistory(cluster, range)
         .then((samples) => {
-          if (!cancelled) setLoaded({ key, samples });
+          if (!cancelled) {
+            setLoaded({ key, samples });
+            setFailed(null);
+          }
         })
         .catch((e: unknown) => {
           if (!cancelled) setFailed({ key, message: String(e) });
@@ -70,7 +76,7 @@ export const HistoryPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [cluster, range, key]);
+  }, [cluster, range, key, refreshKey]);
 
   const samples = loaded?.key === key ? loaded.samples : null;
   const error = failed?.key === key ? failed.message : null;
@@ -143,7 +149,6 @@ export const HistoryPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
             <ChartCell title="CPU" value={latest ? `${latest.cpuPercent.toFixed(1)}%` : "-"}>
               <AreaChart
                 series={[{ name: "CPU", color: COLOR_CPU, data: cpuData }]}
-                yMax={100}
                 formatValue={(v) => `${v.toFixed(1)}%`}
                 timeHint={range}
               />

@@ -49,7 +49,7 @@ export function findMappedContainer(
   route: GatewayRoute,
   containers: ContainerItem[]
 ): ContainerItem | undefined {
-  const want = route.container_name?.trim();
+  const want = route.container_name?.trim().replace(/^\//, "");
   if (!want) return undefined;
   return containers.find((c) => {
     const name = c.name.replace(/^\//, "");

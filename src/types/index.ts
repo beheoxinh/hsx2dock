@@ -75,8 +75,9 @@ export interface ContainerDetails {
   status: string;
   created: string;
   ip_address: string;
-  ports: string[];
+  ports: string;
   mounts: string[];
+  networks?: string[];
   env: string[];
   command: string;
   raw_json: string;
@@ -97,6 +98,7 @@ export interface ContainerDetails {
   network?: string;
   resources?: ResourceLimits;
   restart_max_retries?: string;
+  healthcheck?: Healthcheck;
   privileged?: boolean;
   tty?: boolean;
   stdin_open?: boolean;
@@ -117,6 +119,7 @@ export interface ImageHistoryEntry {
   short_id: string;
   created: number;
   created_by: string;
+  tags: string[];
   size: number;
   comment: string;
 }
@@ -141,6 +144,7 @@ export interface VolumeItem {
   name: string;
   driver: string;
   mountpoint: string;
+  created?: string | null;
   size?: number;
   /** Number of subtrees skipped due to restricted permissions. */
   restricted_dirs?: number;
@@ -345,8 +349,11 @@ export interface KindOrphanState {
 }
 
 export interface DfReport {
+  images_count?: number;
   images_size: number;
+  containers_count?: number;
   containers_size: number;
+  volumes_count?: number;
   volumes_size: number;
   build_cache_size: number;
   total_reclaimable: number;
@@ -358,7 +365,7 @@ export interface EngineInfo {
   kernel?: string;
   root_dir?: string;
   cgroup_driver?: string;
-  containers: number;
+  containers?: number;
   containers_running: number;
   containers_paused: number;
   containers_stopped: number;
@@ -421,6 +428,15 @@ export interface AppConfig {
   auto_prune_dangling_images?: boolean;
   /** Automatically prune isolated / unused volumes. */
   auto_prune_isolated_volumes?: boolean;
+  mcp_read_only?: boolean;
+  compose_projects?: string[];
+  endpoints?: EndpointConfig[];
+  active_endpoint?: string | null;
+  gateway_enabled?: boolean;
+  gateway_auto_start?: boolean;
+  gateway_auto_clear_orphans?: boolean;
+  gateway_http_port?: number;
+  gateway_https_port?: number;
 }
 
 /**
@@ -712,7 +728,7 @@ export interface RunConfig {
   ports?: PortMapping[];
   env?: EnvVar[];
   volumes?: VolumeMount[];
-  labels?: Record<string, string>;
+  labels?: EnvVar[];
   cap_add?: string[];
   cap_drop?: string[];
   extra_hosts?: string[];
@@ -1114,6 +1130,13 @@ export interface BuilderProgressPayload {
 
 export type EndpointKind = "local" | "tcp" | "ssh";
 
+export interface EndpointConfig {
+  id: string;
+  name: string;
+  kind: EndpointKind;
+  uri: string;
+}
+
 export interface EndpointStatus {
   id: string;
   name: string;
@@ -1266,8 +1289,16 @@ export interface GatewayRoute {
   strip_prefix?: boolean;
   container_name?: string | null;
   group_name?: string | null;
+  note?: string | null;
   enabled: boolean;
   auto_detected: boolean;
+}
+
+export interface AlertFocus {
+  cluster: string;
+  kind?: string | null;
+  namespace?: string | null;
+  object?: string | null;
 }
 
 export interface HostsSyncStatus {

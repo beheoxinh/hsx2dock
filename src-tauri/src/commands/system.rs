@@ -115,12 +115,22 @@ pub async fn prune_system(state: State<'_, Arc<AppState>>) -> Result<u64, String
 
 #[tauri::command]
 pub async fn get_app_config(state: State<'_, Arc<AppState>>) -> Result<AppConfig, String> {
-    Ok(state.config.read().await.clone())
+    Ok(state.config.read().await.redacted_for_ui())
 }
 
-/// Regenerates the CLI shim so it exports the `DOCKER_HOST` of the endpoint
-/// that is active in `config` — the local engine socket when none is.
+/// Computes the `DOCKER_HOST` override (if a remote endpoint is active) and
+/// refreshes the CLI shim synchronously. Callers inside async commands should
+/// prefer [`refresh_shim_async`] so CLI `--version` probing runs off the Tokio
+/// worker pool.
 pub fn refresh_shim(state: &AppState, config: &crate::config::AppConfig) {
+    let paths = state.engine.paths();
+    refresh_shim_with_paths(&paths, config);
+}
+
+fn refresh_shim_with_paths(
+    paths: &crate::docker::engine::EnginePaths,
+    config: &crate::config::AppConfig,
+) {
     if !crate::docker::engine::shim_installed() {
         return;
     }
@@ -130,12 +140,19 @@ pub fn refresh_shim(state: &AppState, config: &crate::config::AppConfig) {
         .filter(|id| *id != "local")
         .and_then(|id| config.endpoints.iter().find(|e| e.id == id))
         .and_then(|e| crate::docker::models::endpoint_docker_host(&e.kind, &e.uri));
-    let paths = state.engine.paths();
     if let Err(e) =
-        crate::docker::engine::ensure_shim_for(&paths, &config.cli_mode, host.as_deref())
+        crate::docker::engine::ensure_shim_for(paths, &config.cli_mode, host.as_deref())
     {
         tracing::warn!("could not refresh the docker shim: {e:#}");
     }
+}
+
+/// Async wrapper around [`refresh_shim`] that drops the config lock before
+/// spawning blocking CLI probes.
+pub(crate) async fn refresh_shim_async(state: &AppState) {
+    let config = state.config.read().await.clone();
+    let paths = state.engine.paths();
+    let _ = tokio::task::spawn_blocking(move || refresh_shim_with_paths(&paths, &config)).await;
 }
 
 #[tauri::command]
@@ -157,46 +174,63 @@ pub(crate) async fn save_app_config_core(
     // from the live config under the write lock, so a stale copy cannot undo
     // it.
     save_config_from_live(state, move |live| {
-        let mut config = config;
+        let mut config = config.clone();
         preserve_owned_fields(&mut config, live);
         Ok(config)
     })
     .await
 }
 
-/// Builds the next config from the live one and saves it, all under the
-/// config write lock: the merge, save and swap happen as one step, so nothing
-/// changed in between can be lost.
+/// Builds the next config from the live one and saves it, keeping filesystem
+/// side effects (`autostart::apply`, `refresh_shim`) outside the `state.config`
+/// lock so readers are never stalled behind blocking I/O or CLI probes.
 async fn save_config_from_live(
     state: &Arc<AppState>,
-    build: impl FnOnce(&AppConfig) -> Result<AppConfig, String>,
+    build: impl Fn(&AppConfig) -> Result<AppConfig, String>,
 ) -> Result<(), String> {
-    let mut live = state.config.write().await;
-    let mut config = build(&live)?;
-    // Turning off "Auto startup on boot" also clears its dependent switch, so
-    // the persisted config never carries a setting the UI cannot show.
-    config.normalize();
+    static CONFIG_SAVE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _serial = CONFIG_SAVE_SERIAL.lock().await;
+
+    let snapshot = state.config.read().await.clone();
+    let mut candidate = build(&snapshot)?;
+    candidate.normalize();
+    let boot = candidate.auto_start_on_boot;
+    let minimized = candidate.start_minimized;
     // The login entry is part of the setting's contract: if it cannot be
     // written, fail the save rather than pretend the toggle took effect.
-    crate::autostart::apply(config.auto_start_on_boot, config.start_minimized)
+    tokio::task::spawn_blocking(move || crate::autostart::apply(boot, minimized))
+        .await
+        .map_err(|e| format!("Could not update the autostart entry: {e}"))?
         .map_err(|e| format!("Could not update the autostart entry: {e}"))?;
-    config.save().await.map_err(|e| e.to_string())?;
-    // Sync data_root immediately to engine paths so subsequent daemon restarts take effect without restarting the app
-    state.engine.set_data_root(Some(&config.data_root));
-    // Keep the process-wide CLI preference in step so the next docker
-    // invocation resolves against the mode the user just picked.
-    crate::docker::engine::set_cli_mode(&config.cli_mode);
+
+    let saved = {
+        let mut live = state.config.write().await;
+        let mut config = build(&live)?;
+        // Turning off "Auto startup on boot" also clears its dependent switch, so
+        // the persisted config never carries a setting the UI cannot show.
+        config.normalize();
+        config.save().await.map_err(|e| e.to_string())?;
+        // Sync data_root immediately to engine paths so subsequent daemon restarts take effect without restarting the app
+        state.engine.set_data_root(Some(&config.data_root));
+        // Keep the process-wide CLI preference in step so the next docker
+        // invocation resolves against the mode the user just picked.
+        crate::docker::engine::set_cli_mode(&config.cli_mode);
+        // The close handler reads a lock-free mirror; update it before the config
+        // is moved so the very next window close honours the new setting.
+        state.set_close_to_tray(config.close_to_tray);
+        let saved = config.clone();
+        *live = config;
+        saved
+    };
+
     // A shim pins the binary it was generated for, so switching mode has to
     // rewrite it — otherwise `docker -v` in a terminal keeps reporting the old
     // CLI no matter what Settings says.
     // The shim exports the active endpoint's DOCKER_HOST, so a remote switch
     // moves the terminal with the UI.
-    refresh_shim(state, &config);
-    // The close handler reads a lock-free mirror; update it before the config
-    // is moved so the very next window close honours the new setting.
-    state.set_close_to_tray(config.close_to_tray);
-    *live = config;
-    drop(live);
+    let paths = state.engine.paths();
+    let _ = tokio::task::spawn_blocking(move || refresh_shim_with_paths(&paths, &saved)).await;
+
     // Caps changed on a running engine apply immediately; never reject the
     // save over it (the next engine start re-applies them anyway).
     if let Err(e) = apply_engine_limits_now(state).await {
@@ -224,24 +258,56 @@ pub(crate) async fn patch_app_config_core(
 ) -> Result<(), String> {
     // Merged into the live config under the write lock, so a patch can never
     // write back a value another command changed a moment earlier.
-    save_config_from_live(state, move |live| merge_config_patch(live, patch)).await
+    save_config_from_live(state, move |live| merge_config_patch(live, &patch)).await
 }
 
-/// Pure part of [`patch_app_config_core`]: unknown keys are an error, not
-/// silently dropped, so a renamed field cannot turn a save into a no-op.
+/// Explicit allowlist of general preference fields that `patch_app_config_core`
+/// may update. Fields owned by dedicated commands (endpoints, registries,
+/// groups, gateway, MCP, data_root, cli_shim_enabled, etc.) are rejected.
+const PATCHABLE_CONFIG_KEYS: &[&str] = &[
+    "auto_start_daemon",
+    "compose_file",
+    "cli_bridge_enabled",
+    "cli_bridge_set_default",
+    "theme",
+    "close_to_tray",
+    "auto_start_on_boot",
+    "start_minimized",
+    "cli_mode",
+    "terminal_shell",
+    "terminal_font_size",
+    "notifications",
+    "kind_default_nodes",
+    "kind_default_image",
+    "engine_memory_limit_mb",
+    "engine_cpu_cores",
+    "kind_auto_start",
+    "kind_auto_start_delay",
+    "auto_prune_dangling_images",
+    "auto_prune_isolated_volumes",
+];
+
+/// Pure part of [`patch_app_config_core`]: unknown or owned keys are an error,
+/// not silently dropped, so a renamed field cannot turn a save into a no-op and
+/// dedicated-command fields cannot be bypassed.
 fn merge_config_patch(
     current: &AppConfig,
-    patch: serde_json::Map<String, serde_json::Value>,
+    patch: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<AppConfig, String> {
     let mut value = serde_json::to_value(current).map_err(|e| e.to_string())?;
     let fields = value
         .as_object_mut()
         .ok_or("the config does not serialize to an object")?;
     for (key, v) in patch {
-        if !fields.contains_key(&key) {
+        if !fields.contains_key(key) {
             return Err(format!("unknown config field '{key}'"));
         }
-        fields.insert(key, v);
+        if !PATCHABLE_CONFIG_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "'{key}' is managed by a dedicated command and cannot be patched directly"
+            ));
+        }
+        fields.insert(key.clone(), v.clone());
     }
     serde_json::from_value(value).map_err(|e| format!("invalid config value: {e}"))
 }
@@ -259,17 +325,26 @@ mod config_patch_tests {
         };
         let mut patch = serde_json::Map::new();
         patch.insert("auto_prune_dangling_images".into(), serde_json::json!(true));
-        let next = merge_config_patch(&base, patch).unwrap();
+        let next = merge_config_patch(&base, &patch).unwrap();
         assert!(next.auto_prune_dangling_images);
         assert!(next.auto_prune_isolated_volumes, "untouched field kept");
 
         let mut bad = serde_json::Map::new();
         bad.insert("no_such_field".into(), serde_json::json!(1));
-        assert!(merge_config_patch(&base, bad).is_err());
+        assert!(merge_config_patch(&base, &bad).is_err());
 
         let mut wrong_type = serde_json::Map::new();
         wrong_type.insert("auto_prune_dangling_images".into(), serde_json::json!("yes"));
-        assert!(merge_config_patch(&base, wrong_type).is_err());
+        assert!(merge_config_patch(&base, &wrong_type).is_err());
+
+        for forbidden in ["mcp_enabled", "mcp_port", "mcp_read_only", "data_root", "cli_shim_enabled", "registries"] {
+            let mut disallowed = serde_json::Map::new();
+            disallowed.insert(forbidden.into(), serde_json::json!(true));
+            assert!(
+                merge_config_patch(&base, &disallowed).is_err(),
+                "{forbidden} must be rejected by patch allowlist"
+            );
+        }
     }
 }
 
@@ -290,6 +365,9 @@ fn preserve_owned_fields(incoming: &mut AppConfig, live: &AppConfig) {
     incoming.gateway_auto_clear_orphans = live.gateway_auto_clear_orphans; // set_gateway_auto_clear_orphans
     incoming.gateway_http_port = live.gateway_http_port;
     incoming.gateway_https_port = live.gateway_https_port;
+    incoming.cli_shim_enabled = live.cli_shim_enabled; // toggle_cli_shim
+    incoming.mcp_enabled = live.mcp_enabled; // mcp_set_enabled
+    incoming.mcp_port = live.mcp_port;
     incoming.mcp_read_only = live.mcp_read_only; // mcp_set_read_only
     // Written by `apply_cli_bridge` on take-over; a settings page that loaded
     // the config earlier must not put an old value back.
@@ -298,16 +376,16 @@ fn preserve_owned_fields(incoming: &mut AppConfig, live: &AppConfig) {
 
 /// Reads the configured engine caps and, when our engine is running, pushes
 /// them into its cgroup. Returns the engine's report, or `Ok("")` when there
-/// is nothing to apply (engine stopped, or limits disabled).
+/// is nothing to apply (engine stopped, or no child pid when clearing).
 pub async fn apply_engine_limits_now(state: &AppState) -> Result<String, String> {
     let (memory_mb, cpu_cores) = {
         let cfg = state.config.read().await;
         (cfg.engine_memory_limit_mb, cfg.engine_cpu_limit()?)
     };
-    if memory_mb == 0 && cpu_cores <= 0.0 {
+    if state.daemon_state() != DaemonState::Running {
         return Ok(String::new());
     }
-    if state.daemon_state() != DaemonState::Running {
+    if memory_mb == 0 && cpu_cores <= 0.0 && state.engine.child_pid().is_none() {
         return Ok(String::new());
     }
     state.engine.apply_resource_limits(memory_mb, cpu_cores)
@@ -450,40 +528,44 @@ pub(crate) async fn check_data_root_path_core(
     let p = std::path::PathBuf::from(path.trim());
     let current_data_root = state.engine.paths().data_root.to_string_lossy().to_string();
 
-    let exists = p.exists();
-    let is_dir = p.is_dir();
-    let mut is_empty = true;
+    tokio::task::spawn_blocking(move || {
+        let exists = p.exists();
+        let is_dir = p.is_dir();
+        let mut is_empty = true;
 
-    if exists && is_dir {
-        if let Ok(mut entries) = std::fs::read_dir(&p) {
-            if entries.next().is_some() {
-                is_empty = false;
+        if exists && is_dir {
+            if let Ok(mut entries) = std::fs::read_dir(&p) {
+                if entries.next().is_some() {
+                    is_empty = false;
+                }
             }
         }
-    }
 
-    // Surface a d_type-incompatible filesystem here so the wizard can stop the
-    // user before a daemon restart + copy that could never have worked. A bad
-    // filesystem is still workable when we can retarget containerd's
-    // snapshotter dirs onto a d_type-capable one, so only report it when that
-    // fallback is unavailable.
-    let fs_error = if crate::docker::engine::dir_supports_d_type(&p) == Some(false)
-        && crate::docker::engine::dtype_compat_root().is_some()
-    {
-        None
-    } else {
-        crate::docker::engine::check_data_root_filesystem(&p)
-            .err()
-            .map(|e| e.to_string())
-    };
+        // Surface a d_type-incompatible filesystem here so the wizard can stop the
+        // user before a daemon restart + copy that could never have worked. A bad
+        // filesystem is still workable when we can retarget containerd's
+        // snapshotter dirs onto a d_type-capable one, so only report it when that
+        // fallback is unavailable.
+        let fs_error = if crate::docker::engine::dir_supports_d_type(&p) == Some(false)
+            && crate::docker::engine::dtype_compat_root().is_some()
+        {
+            None
+        } else {
+            crate::docker::engine::check_data_root_filesystem(&p)
+                .err()
+                .map(|e| e.to_string())
+        };
 
-    Ok(InspectPathResult {
-        exists,
-        is_dir,
-        is_empty,
-        current_data_root,
-        fs_error,
+        Ok(InspectPathResult {
+            exists,
+            is_dir,
+            is_empty,
+            current_data_root,
+            fs_error,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -513,36 +595,45 @@ pub(crate) async fn migrate_data_root_core(
 
     let old_data_root = state.engine.paths().data_root.clone();
 
-    // Migrating onto the active data root is a no-op that would otherwise offer
-    // to wipe it; refuse before stopping the engine or touching any file.
-    let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    if canon(&target) == canon(&old_data_root) {
-        return Err("This path is already the active data root — nothing to migrate.".to_string());
-    }
-    // Nested roots break the clear step: deleting the old root would delete
-    // the new one, and the reverse would delete the copy. Refuse both.
-    if paths_overlap(
-        &resolve_for_overlap(&target),
-        &resolve_for_overlap(&old_data_root),
-    ) {
-        return Err(
-            "The new data root cannot be inside the current one, or contain it.".to_string(),
-        );
-    }
+    {
+        let target_c = target.clone();
+        let old_c = old_data_root.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            // Migrating onto the active data root is a no-op that would otherwise offer
+            // to wipe it; refuse before stopping the engine or touching any file.
+            let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            if canon(&target_c) == canon(&old_c) {
+                return Err(
+                    "This path is already the active data root — nothing to migrate.".to_string(),
+                );
+            }
+            // Nested roots break the clear step: deleting the old root would delete
+            // the new one, and the reverse would delete the copy. Refuse both.
+            if paths_overlap(&resolve_for_overlap(&target_c), &resolve_for_overlap(&old_c)) {
+                return Err(
+                    "The new data root cannot be inside the current one, or contain it.".to_string(),
+                );
+            }
 
-    // Fail fast, before stopping the engine or copying anything, if the target
-    // filesystem cannot report d_type and no compatible fallback exists. Also,
-    // if source contains non-empty snapshotter dirs that must become symlinks on
-    // a d_type-less target, refuse before moving 42M of data.
-    if crate::docker::engine::dir_supports_d_type(&target) == Some(false) {
-        if let Some(msg) = crate::docker::engine::migrate_dtype_conflict(&old_data_root, &target) {
-            return Err(msg);
-        }
-        if crate::docker::engine::dtype_compat_root().is_none() {
-            return crate::docker::engine::check_data_root_filesystem(&target)
-                .map(|_| ())
-                .map_err(|e| e.to_string());
-        }
+            // Fail fast, before stopping the engine or copying anything, if the target
+            // filesystem cannot report d_type and no compatible fallback exists. Also,
+            // if source contains non-empty snapshotter dirs that must become symlinks on
+            // a d_type-less target, refuse before moving 42M of data.
+            if crate::docker::engine::dir_supports_d_type(&target_c) == Some(false) {
+                if let Some(msg) = crate::docker::engine::migrate_dtype_conflict(&old_c, &target_c)
+                {
+                    return Err(msg);
+                }
+                if crate::docker::engine::dtype_compat_root().is_none() {
+                    return crate::docker::engine::check_data_root_filesystem(&target_c)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
     }
 
     // 1. If engine is currently running, stop it first before moving files
@@ -562,12 +653,20 @@ pub(crate) async fn migrate_data_root_core(
     let moved = move_data_root(state, &old_data_root, &target, move_data).await;
     if let Err(e) = moved {
         if was_running {
-            state.engine.set_data_root(Some(&old_data_root.to_string_lossy()));
+            state
+                .engine
+                .set_data_root(Some(&old_data_root.to_string_lossy()));
             let engine = state.engine.clone();
             if let Ok(Err(err)) = crate::runtime::engine_op(move || engine.start()).await {
                 tracing::warn!("could not restart the engine on the old data root: {err}");
             }
+            state.invalidate_client();
             let _ = state.get_client().await;
+            if let Err(err) = apply_engine_limits_now(state).await {
+                tracing::warn!("could not apply engine resource limits: {err}");
+            }
+            let _ = apply_cli_bridge(state).await;
+            refresh_shim_async(state).await;
         }
         return Err(e);
     }
@@ -580,8 +679,14 @@ pub(crate) async fn migrate_data_root_core(
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("Data root moved, but the engine did not start on it: {e}"))?;
+        state.invalidate_client();
         let _ = state.get_client().await;
+        if let Err(err) = apply_engine_limits_now(state).await {
+            tracing::warn!("could not apply engine resource limits: {err}");
+        }
+        let _ = apply_cli_bridge(state).await;
     }
+    refresh_shim_async(state).await;
 
     // Only now, with the new root saved (and running, when it was), is the old
     // copy expendable. Clearing it first lost the data whenever a later step failed.
@@ -742,6 +847,7 @@ pub async fn install_engine_update(
             .await
             .map_err(|e| e.to_string())
             .and_then(|inner| inner.map_err(|e| e.to_string()))?;
+        state.invalidate_client();
         let _ = app.emit("engine-state-changed", state.daemon_state());
         emit(&crate::docker::engine::InstallProgress::note(
             "engine",
@@ -789,7 +895,13 @@ pub async fn install_engine_update(
         if was_running {
             let engine = state.engine.clone();
             let _ = crate::runtime::engine_op(move || engine.start()).await;
+            state.invalidate_client();
             let _ = state.get_client().await;
+            if let Err(err) = apply_engine_limits_now(&state).await {
+                tracing::warn!("could not apply engine resource limits: {err}");
+            }
+            let _ = apply_cli_bridge(&state).await;
+            refresh_shim_async(&state).await;
             let _ = app.emit("engine-state-changed", state.daemon_state());
         }
         return Err(msg);
@@ -818,10 +930,15 @@ pub async fn install_engine_update(
                 5,
                 msg.clone(),
             ));
+            refresh_shim_async(&state).await;
             let _ = app.emit("engine-state-changed", state.daemon_state());
             return Err(msg);
         }
+        state.invalidate_client();
         let _ = state.get_client().await;
+        if let Err(err) = apply_engine_limits_now(&state).await {
+            tracing::warn!("could not apply engine resource limits: {err}");
+        }
         // A restarted engine gets a new socket, so the terminal bridge has to
         // re-attach before the next reconcile tick would.
         let _ = apply_cli_bridge(&state).await;
@@ -843,6 +960,7 @@ pub async fn install_engine_update(
             "Engine left stopped (it was not running before the update)",
         ));
     }
+    refresh_shim_async(&state).await;
 
     let _ = app.emit("engine-state-changed", state.daemon_state());
     emit(&crate::docker::engine::InstallProgress::finished(
@@ -884,28 +1002,32 @@ pub struct CliStatus {
 #[tauri::command]
 pub async fn check_docker_cli(state: State<'_, Arc<AppState>>) -> Result<CliStatus, String> {
     let paths = state.engine.paths();
-    let _ = crate::docker::engine::ensure_compose_layout(&paths);
-    let config = state.config.read().await;
-    let resolution = crate::docker::engine::resolve_cli(&paths, &config.cli_mode, &[])?;
-    // Report what the shim would override, so the card can warn before the
-    // user hides a docker they already had.
-    let shadows = crate::docker::engine::find_system_docker(
-        &paths,
-        &crate::docker::engine::shim_path()
-            .into_iter()
-            .collect::<Vec<_>>(),
-    )
-    .map(|p| p.display().to_string());
-    // Cloned before `resolution` is moved into the return value; the shim is
-    // stale when the binary it pins is no longer the one the resolver picked.
-    let resolved_path = resolution.path.clone();
-    Ok(CliStatus {
-        resolution,
-        shim: CliShimStatus {
-            shadows,
-            ..current_shim_status(Some(&resolved_path))
-        },
+    let cli_mode = state.config.read().await.cli_mode.clone();
+    tokio::task::spawn_blocking(move || -> Result<CliStatus, String> {
+        let _ = crate::docker::engine::ensure_compose_layout(&paths);
+        let resolution = crate::docker::engine::resolve_cli(&paths, &cli_mode, &[])?;
+        // Report what the shim would override, so the card can warn before the
+        // user hides a docker they already had.
+        let shadows = crate::docker::engine::find_system_docker(
+            &paths,
+            &crate::docker::engine::shim_path()
+                .into_iter()
+                .collect::<Vec<_>>(),
+        )
+        .map(|p| p.display().to_string());
+        // Cloned before `resolution` is moved into the return value; the shim is
+        // stale when the binary it pins is no longer the one the resolver picked.
+        let resolved_path = resolution.path.clone();
+        Ok(CliStatus {
+            resolution,
+            shim: CliShimStatus {
+                shadows,
+                ..current_shim_status(Some(&resolved_path))
+            },
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Read-only shim state, shared by the builders above.
@@ -948,14 +1070,22 @@ pub async fn toggle_cli_shim(
             Ok(previous)
         })
         .await?;
-    let applied: Result<(), String> = if enabled {
-        crate::docker::engine::ensure_shim(&paths, &mode)
-            .map(|_| ())
-            .map_err(|e| format!("{e:#}"))
-    } else {
-        crate::docker::engine::remove_shim()
-            .map(|_| ())
-            .map_err(|e| format!("{e:#}"))
+    let applied: Result<(), String> = {
+        let paths_c = paths.clone();
+        let mode_c = mode.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            if enabled {
+                crate::docker::engine::ensure_shim(&paths_c, &mode_c)
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:#}"))
+            } else {
+                crate::docker::engine::remove_shim()
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:#}"))
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
     };
     if let Err(e) = applied {
         let _ = state
@@ -967,10 +1097,14 @@ pub async fn toggle_cli_shim(
         return Err(e);
     }
 
-    let expected = crate::docker::engine::resolve_cli(&paths, &mode, &[])
-        .ok()
-        .map(|r| r.path);
-    Ok(current_shim_status(expected.as_deref()))
+    tokio::task::spawn_blocking(move || {
+        let expected = crate::docker::engine::resolve_cli(&paths, &mode, &[])
+            .ok()
+            .map(|r| r.path);
+        current_shim_status(expected.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Inspect the engine's install, data root, snapshotter links and containerd
@@ -985,7 +1119,9 @@ pub async fn diagnose_engine(
 ) -> Result<crate::docker::doctor::EngineDoctorReport, String> {
     state.engine_control_guard().await?;
     let paths = state.engine.paths();
-    Ok(crate::docker::doctor::diagnose(&paths))
+    tokio::task::spawn_blocking(move || crate::docker::doctor::diagnose(&paths))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Apply repairs for the requested checks (or every auto-repairable one when
@@ -1005,21 +1141,25 @@ pub async fn repair_engine(
     // *bundled* engine's files, which that endpoint does not use — the user
     // would see "repaired" and nothing would change.
     state.engine_control_guard().await?;
+    let _lifecycle = crate::runtime::claim_engine_lifecycle()?;
     let paths = state.engine.paths();
-    let auto = crate::docker::doctor::auto_repairable();
 
-    let ids: Vec<&str> = match check_ids.as_deref() {
-        Some(requested) => {
-            if requested.is_empty() {
-                auto
-            } else {
-                requested.iter().map(String::as_str).collect()
+    let report = tokio::task::spawn_blocking(move || {
+        let auto = crate::docker::doctor::auto_repairable();
+        let ids: Vec<&str> = match check_ids.as_deref() {
+            Some(requested) => {
+                if requested.is_empty() {
+                    auto
+                } else {
+                    requested.iter().map(String::as_str).collect()
+                }
             }
-        }
-        None => auto,
-    };
-
-    let report = crate::docker::doctor::repair(&paths, &ids);
+            None => auto,
+        };
+        crate::docker::doctor::repair(&paths, &ids)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     if !report.failed.is_empty() {
         for (id, reason) in &report.failed {
             tracing::warn!("engine repair failed for {id}: {reason}");
@@ -1072,6 +1212,7 @@ pub async fn install_compose_update(
     state: State<'_, Arc<AppState>>,
     version: String,
 ) -> Result<String, String> {
+    let _lifecycle = crate::runtime::claim_engine_lifecycle()?;
     let _slot = claim_install_slot(&COMPOSE_INSTALL_BUSY, "docker-compose")?;
     let version = version.trim().trim_start_matches('v').to_string();
     let plan = crate::docker::engine::step_plan(crate::docker::engine::COMPOSE_UPDATE_STEPS);
@@ -1126,6 +1267,7 @@ pub async fn install_buildx_update(
     state: State<'_, Arc<AppState>>,
     version: String,
 ) -> Result<String, String> {
+    let _lifecycle = crate::runtime::claim_engine_lifecycle()?;
     let _slot = claim_install_slot(&BUILDX_INSTALL_BUSY, "buildx")?;
     let version = version.trim().trim_start_matches('v').to_string();
     let plan = crate::docker::engine::step_plan(crate::docker::engine::BUILDX_UPDATE_STEPS);
@@ -1251,6 +1393,7 @@ pub async fn install_cli_update(
     state: State<'_, Arc<AppState>>,
     version: String,
 ) -> Result<String, String> {
+    let _lifecycle = crate::runtime::claim_engine_lifecycle()?;
     let _slot = claim_install_slot(&CLI_INSTALL_BUSY, "docker CLI")?;
     let version = version.trim().trim_start_matches('v').to_string();
     let plan = crate::docker::engine::step_plan(crate::docker::engine::CLI_UPDATE_STEPS);
@@ -1268,6 +1411,7 @@ pub async fn install_cli_update(
     match result {
         Ok(()) => {
             let _ = apply_cli_bridge(&state).await;
+            refresh_shim_async(&state).await;
             Ok(version)
         }
         Err(e) => {

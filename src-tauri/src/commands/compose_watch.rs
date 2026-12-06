@@ -50,7 +50,9 @@ const LOOP_CRASHES: usize = 3;
 /// The same alert for the same container is not repeated within this.
 const ALERT_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 /// A `die` this soon after `kill`/`stop` was asked for, not a crash.
-const STOP_GRACE: Duration = Duration::from_secs(30);
+const STOP_GRACE: Duration = Duration::from_secs(120);
+/// Grace period between SIGTERM and SIGKILL when stopping `compose watch`.
+const WATCH_STOP_GRACE: Duration = Duration::from_secs(2);
 
 /// Turns the event stream into alerts. Pure (time is passed in) so the
 /// rules are testable without a daemon.
@@ -194,45 +196,91 @@ fn notify(app: &AppHandle, a: &ComposeAlert) {
 }
 
 /// Follows the daemon's container events for compose projects for as long
-/// as the app runs, reconnecting when the engine restarts.
+/// as the app runs, reconnecting when the engine restarts or the endpoint
+/// changes.
 pub fn spawn_compose_event_watch(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut rules = AlertRules::default();
+        let mut last_gen: Option<u64> = None;
         loop {
             let Some(state) = app.try_state::<Arc<AppState>>().map(|s| s.inner().clone()) else {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             };
-            let Ok(client) = state.get_client().await else {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
+            let cur_gen = state.current_client_gen();
+            if last_gen.is_some_and(|g| g != cur_gen) {
+                rules = AlertRules::default();
+                compose_clear_alerts(None);
+            }
+            last_gen = Some(cur_gen);
+
+            let client = tokio::select! {
+                res = state.get_client() => match res {
+                    Ok(c) => c,
+                    Err(_) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                            _ = state.endpoint_changed.notified() => {
+                                rules = AlertRules::default();
+                                compose_clear_alerts(None);
+                            }
+                        }
+                        continue;
+                    }
+                },
+                _ = state.endpoint_changed.notified() => {
+                    rules = AlertRules::default();
+                    compose_clear_alerts(None);
+                    continue;
+                }
             };
             let mut filters = HashMap::new();
             filters.insert("type".to_string(), vec!["container".to_string()]);
             filters.insert("label".to_string(), vec![PROJECT_LABEL.to_string()]);
             let opts = bollard::query_parameters::EventsOptionsBuilder::default().filters(&filters).build();
             let mut stream = client.docker().events(Some(opts));
-            while let Some(item) = stream.next().await {
-                let Ok(msg) = item else { break };
-                let Some(ev) = to_event(&msg) else { continue };
-                if !interesting(&ev.action) {
-                    continue;
-                }
-                let _ = app.emit("compose-event", &ev);
-                if let Some(alert) = rules.observe(&ev, Instant::now()) {
-                    if let Ok(mut list) = RECENT_ALERTS.lock() {
-                        list.push(alert.clone());
-                        let extra = list.len().saturating_sub(MAX_RECENT_ALERTS);
-                        list.drain(..extra);
+            let mut switched = false;
+            loop {
+                tokio::select! {
+                    item = stream.next() => {
+                        let Some(Ok(msg)) = item else { break };
+                        let Some(ev) = to_event(&msg) else { continue };
+                        if !interesting(&ev.action) {
+                            continue;
+                        }
+                        let _ = app.emit("compose-event", &ev);
+                        if let Some(alert) = rules.observe(&ev, Instant::now()) {
+                            if let Ok(mut list) = RECENT_ALERTS.lock() {
+                                list.push(alert.clone());
+                                let extra = list.len().saturating_sub(MAX_RECENT_ALERTS);
+                                list.drain(..extra);
+                            }
+                            let _ = app.emit("compose-alert", &alert);
+                            if alerts_enabled(&app, &alert.project).await {
+                                notify(&app, &alert);
+                            }
+                        }
                     }
-                    let _ = app.emit("compose-alert", &alert);
-                    if alerts_enabled(&app, &alert.project).await {
-                        notify(&app, &alert);
+                    _ = state.endpoint_changed.notified() => {
+                        switched = true;
+                        break;
                     }
                 }
             }
-            // The stream ended: engine stopped or restarted. Try again soon.
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            if switched || state.current_client_gen() != cur_gen {
+                rules = AlertRules::default();
+                compose_clear_alerts(None);
+                continue;
+            }
+            // The stream ended: engine stopped or restarted. Try again soon,
+            // or reconnect immediately if the active endpoint changes.
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                _ = state.endpoint_changed.notified() => {
+                    rules = AlertRules::default();
+                    compose_clear_alerts(None);
+                }
+            }
         }
     });
 }
@@ -244,13 +292,64 @@ pub fn spawn_compose_event_watch(app: AppHandle) {
 struct WatchSession {
     child: Child,
     op_id: String,
+    raw_file: PathBuf,
 }
 
 static WATCHES: LazyLock<Mutex<HashMap<PathBuf, WatchSession>>> = LazyLock::new(Default::default);
 
 fn key(file: &Path) -> PathBuf {
-    file.canonicalize().unwrap_or_else(|_| file.to_path_buf())
+    file.canonicalize().unwrap_or_else(|_| {
+        if let (Some(parent), Some(name)) = (file.parent(), file.file_name()) {
+            if let Ok(canon_parent) = parent.canonicalize() {
+                return canon_parent.join(name);
+            }
+        }
+        file.to_path_buf()
+    })
 }
+
+fn expand_home_path(raw: &str) -> PathBuf {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(t)
+}
+
+fn find_watch_key(w: &HashMap<PathBuf, WatchSession>, raw: &Path) -> Option<PathBuf> {
+    let k = key(raw);
+    if w.contains_key(&k) {
+        return Some(k);
+    }
+    if w.contains_key(raw) {
+        return Some(raw.to_path_buf());
+    }
+    w.iter()
+        .find(|(_, s)| s.raw_file == raw)
+        .map(|(k, _)| k.clone())
+}
+
+#[cfg(unix)]
+fn signal_process_group(pid: u32, sig: i32) {
+    unsafe {
+        libc::kill(-(pid as i32), sig);
+    }
+}
+
+#[cfg(unix)]
+const WATCH_SIGTERM: i32 = libc::SIGTERM;
+#[cfg(unix)]
+const WATCH_SIGKILL: i32 = libc::SIGKILL;
+
+#[cfg(not(unix))]
+const WATCH_SIGTERM: i32 = 15;
+#[cfg(not(unix))]
+const WATCH_SIGKILL: i32 = 9;
+
+#[cfg(not(unix))]
+fn signal_process_group(_pid: u32, _sig: i32) {}
 
 /// A watch session for this compose file is running.
 pub fn is_watching(file: &Path) -> bool {
@@ -258,7 +357,8 @@ pub fn is_watching(file: &Path) -> bool {
     // An exited session is left in place for its reaper thread. Removing it
     // here made the reaper find nothing and return without emitting
     // `compose-watch-ended`, so the UI kept showing a dead watch.
-    w.get_mut(&key(file))
+    find_watch_key(&w, file)
+        .and_then(|k| w.get_mut(&k))
         .is_some_and(|s| matches!(s.child.try_wait(), Ok(None)))
 }
 
@@ -273,8 +373,15 @@ struct WatchEnded {
 /// syncs or rebuilds on file changes). Its output streams as
 /// `compose-progress` under `op_id`; `compose-watch-ended` fires when it stops.
 #[tauri::command]
-pub async fn compose_watch_start(app: AppHandle, file_path: String, op_id: String) -> Result<(), String> {
-    let target = file_target(&file_path, None, Vec::new())?;
+pub async fn compose_watch_start(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+    file_path: String,
+    op_id: String,
+) -> Result<(), String> {
+    let docker_host = state.active_docker_host().await?;
+    let mut target = file_target(&file_path, None, Vec::new())?;
+    target.docker_host = Some(docker_host.clone());
     let file = target.file.clone().ok_or("no compose file")?;
     if is_watching(&file) {
         return Err("watch is already running for this project".into());
@@ -283,7 +390,20 @@ pub async fn compose_watch_start(app: AppHandle, file_path: String, op_id: Strin
     args.push("watch".into());
     let paths = crate::docker::engine::EnginePaths::new();
     let mut cmd = crate::docker::engine::docker_command_resolved(&paths);
+    cmd.env("DOCKER_HOST", &docker_host);
     cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     let mut child = cmd.spawn().map_err(|e| format!("cannot start compose watch: {e}"))?;
     // `LineSink` is Send but not Sync: the two pipe readers share it behind a lock.
     let sink = Arc::new(Mutex::new(progress_sink(&app, Some(op_id.clone()))));
@@ -304,14 +424,14 @@ pub async fn compose_watch_start(app: AppHandle, file_path: String, op_id: Strin
         });
     }
     let k = key(&file);
-    WATCHES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(k.clone(), WatchSession { child, op_id: op_id.clone() });
+    WATCHES.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        k.clone(),
+        WatchSession { child, op_id: op_id.clone(), raw_file: file.clone() },
+    );
     // Reaper: reports the end however it came (stop, crash, `develop` missing).
     let file_s = file.display().to_string();
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(200));
         let mut w = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
         let Some(s) = w.get_mut(&k) else { return };
         if s.op_id != op_id {
@@ -331,25 +451,127 @@ pub async fn compose_watch_start(app: AppHandle, file_path: String, op_id: Strin
     Ok(())
 }
 
+/// Stops any active watch session matching `file_path`, even if the file
+/// was deleted or moved since `compose_watch_start` ran.
+pub(crate) async fn stop_watch_for_path(file_path: &str) {
+    let raw = expand_home_path(file_path);
+    let resolved = crate::docker::compose::resolve_compose_file(file_path).ok();
+    let target = {
+        let mut w = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        let found_key = resolved
+            .as_deref()
+            .and_then(|r| find_watch_key(&w, r))
+            .or_else(|| find_watch_key(&w, &raw));
+        if let Some(k) = found_key {
+            if let Some(s) = w.get_mut(&k) {
+                let pid = s.child.id();
+                let op_id = s.op_id.clone();
+                if matches!(s.child.try_wait(), Ok(None)) {
+                    signal_process_group(pid, WATCH_SIGTERM);
+                    #[cfg(not(unix))]
+                    let _ = s.child.kill();
+                    Some((k, pid, op_id))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let Some((k, pid, op_id)) = target else {
+        return;
+    };
+    let deadline = Instant::now() + WATCH_STOP_GRACE;
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let still_running = {
+            let mut w = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
+            match w.get_mut(&k) {
+                Some(s) if s.op_id == op_id => matches!(s.child.try_wait(), Ok(None)),
+                _ => false,
+            }
+        };
+        if !still_running {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let mut w = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(s) = w.get_mut(&k) {
+                if s.op_id == op_id && matches!(s.child.try_wait(), Ok(None)) {
+                    signal_process_group(pid, WATCH_SIGKILL);
+                    let _ = s.child.kill();
+                }
+            }
+            return;
+        }
+    }
+}
+
 /// Stops the project's watch session (the project itself keeps running).
 #[tauri::command]
 pub async fn compose_watch_stop(file_path: String) -> Result<(), String> {
-    let file = crate::docker::compose::resolve_compose_file(&file_path).map_err(err)?;
-    let mut w = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = w.get_mut(&key(&file)) {
-        let _ = s.child.kill();
-        // The reaper notices the exit and emits `compose-watch-ended`.
-    }
+    stop_watch_for_path(&file_path).await;
     Ok(())
 }
 
 /// Ends every watch session (app shutdown).
 pub fn stop_all_watches() {
-    let mut w = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
-    for (_, mut s) in w.drain() {
+    let mut sessions: Vec<WatchSession> = {
+        let mut w = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        w.drain().map(|(_, s)| s).collect()
+    };
+    if sessions.is_empty() {
+        return;
+    }
+    for s in &sessions {
+        signal_process_group(s.child.id(), WATCH_SIGTERM);
+    }
+    let deadline = Instant::now() + WATCH_STOP_GRACE;
+    while Instant::now() < deadline {
+        sessions.retain_mut(|s| matches!(s.child.try_wait(), Ok(None)));
+        if sessions.is_empty() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for mut s in sessions {
+        signal_process_group(s.child.id(), WATCH_SIGKILL);
         let _ = s.child.kill();
         let _ = s.child.wait();
     }
+}
+
+/// Async version of [`stop_all_watches`] with SIGTERM grace before SIGKILL.
+pub async fn stop_all_watches_async() {
+    let mut sessions: Vec<WatchSession> = {
+        let mut w = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        w.drain().map(|(_, s)| s).collect()
+    };
+    if sessions.is_empty() {
+        return;
+    }
+    for s in &sessions {
+        signal_process_group(s.child.id(), WATCH_SIGTERM);
+    }
+    let deadline = Instant::now() + WATCH_STOP_GRACE;
+    while Instant::now() < deadline {
+        sessions.retain_mut(|s| matches!(s.child.try_wait(), Ok(None)));
+        if sessions.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        for mut s in sessions {
+            signal_process_group(s.child.id(), WATCH_SIGKILL);
+            let _ = s.child.kill();
+            let _ = s.child.wait();
+        }
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -374,7 +596,7 @@ mod tests {
         assert!(r.observe(&ev("kill", None), t).is_none());
         assert!(r.observe(&ev("die", Some(137)), t + Duration::from_secs(2)).is_none());
         // Well after the stop, a non-zero exit is a crash again.
-        let a = r.observe(&ev("die", Some(1)), t + Duration::from_secs(60)).unwrap();
+        let a = r.observe(&ev("die", Some(1)), t + STOP_GRACE + Duration::from_secs(1)).unwrap();
         assert_eq!(a.kind, "crashed");
     }
 

@@ -153,17 +153,21 @@ export const VolumesTab: React.FC<VolumesTabProps> = ({ project, busy, run }) =>
                         onChange={(e) => setArchive(e.target.value)}
                         onKeyDown={(e) => {
                           if (e.key === "Enter") void restore(v);
-                          if (e.key === "Escape") setRestoreFor(null);
+                          if (e.key === "Escape") {
+                            e.stopPropagation();
+                            e.preventDefault();
+                            setRestoreFor(null);
+                          }
                         }}
                         placeholder="/home/you/hsx2dock-backups/volumes/….tar.gz"
-                        className={cn(inputClass, "min-w-0 flex-1 font-mono")}
+                        className={cn(inputClass, "min-w-0 flex-1 rounded-none font-mono")}
                       />
                       <div className="flex shrink-0 items-center gap-1">
                         <button
                           type="button"
                           onClick={() => void restore(v)}
                           disabled={busy || !archive.trim()}
-                          className="h-8 border border-amber-500/50 px-3 text-xs text-amber-200 hover:bg-amber-500/10 disabled:cursor-not-allowed disabled:opacity-40"
+                          className="h-8 rounded-none border border-amber-500/50 px-3 text-xs text-amber-200 hover:bg-amber-500/10 disabled:cursor-not-allowed disabled:opacity-40"
                         >
                           Restore
                         </button>

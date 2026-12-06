@@ -59,9 +59,9 @@ export const EngineGate: React.FC<{
 
   return (
     <div className="h-full flex items-center justify-center p-8">
-      <div className="max-w-md w-full rounded-2xl border border-zinc-800 bg-zinc-900/60 p-8 text-center space-y-4">
+      <div className="max-w-md w-full rounded-none border border-zinc-800 bg-zinc-900/60 p-8 text-center space-y-4">
         <div
-          className={`w-12 h-12 rounded-xl border flex items-center justify-center mx-auto ${
+          className={`w-12 h-12 rounded-none border flex items-center justify-center mx-auto ${
             error
               ? "bg-rose-500/10 border-rose-500/30"
               : "bg-amber-500/10 border-amber-500/30"
@@ -82,7 +82,7 @@ export const EngineGate: React.FC<{
         <p className="text-sm text-zinc-400 leading-relaxed">{body}</p>
 
         {error && (
-          <p className="text-xs text-rose-400 font-mono break-all text-left rounded-lg bg-rose-500/5 border border-rose-500/20 px-3 py-2">
+          <p className="text-xs text-rose-400 font-mono break-all text-left rounded-none bg-rose-500/5 border border-rose-500/20 px-3 py-2">
             {error}
           </p>
         )}

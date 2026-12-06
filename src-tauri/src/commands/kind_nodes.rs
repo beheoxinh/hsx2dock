@@ -167,6 +167,7 @@ pub(crate) async fn add_cluster_worker_core(
         entrypoint: tpl_config.entrypoint.clone(),
         cmd: tpl_config.cmd.clone(),
         stop_signal: tpl_config.stop_signal.clone(),
+        stop_timeout: Some(30),
         volumes: Some(vec!["/var".to_string()]),
         host_config: Some(bollard::models::HostConfig {
             privileged: tpl_host.privileged,
@@ -182,7 +183,11 @@ pub(crate) async fn add_cluster_worker_core(
                 maximum_retry_count: None,
             }),
             nano_cpus: tpl_host.nano_cpus,
+            cpu_quota: tpl_host.cpu_quota,
+            cpu_period: tpl_host.cpu_period,
             memory: tpl_host.memory,
+            memory_swap: tpl_host.memory_swap,
+            extra_hosts: tpl_host.extra_hosts.clone(),
             ..Default::default()
         }),
         ..Default::default()
@@ -192,7 +197,12 @@ pub(crate) async fn add_cluster_worker_core(
         let _ = docker
             .remove_container(
                 &name,
-                Some(bollard::query_parameters::RemoveContainerOptionsBuilder::default().force(true).build()),
+                Some(
+                    bollard::query_parameters::RemoveContainerOptionsBuilder::default()
+                        .force(true)
+                        .v(true)
+                        .build(),
+                ),
             )
             .await;
         super::kind::remove_node_state(cluster, &node_state);
@@ -229,21 +239,29 @@ pub(crate) async fn add_cluster_worker_core(
         return Err(fail(format!("{name} did not boot within 3 minutes")).await);
     }
     // Same containerd settings as its siblings (registry config_path etc.).
-    let tpl_toml = client
+    let tpl_toml = match client
         .exec_capture(&template, vec!["cat".into(), "/etc/containerd/config.toml".into()])
         .await
-        .unwrap_or_default();
+    {
+        Ok(t) => t,
+        Err(e) => return Err(fail(format!("read containerd config from template: {e:#}")).await),
+    };
     if tpl_toml.contains("config_path") {
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD.encode(tpl_toml.as_bytes());
         let script = format!(
             "echo '{b64}' | base64 -d > /etc/containerd/config.toml && systemctl restart containerd"
         );
-        let _ = client.exec_capture(&name, vec!["sh".into(), "-c".into(), script]).await;
+        if let Err(e) = client.exec_capture(&name, vec!["sh".into(), "-c".into(), script]).await {
+            return Err(fail(format!("configure containerd registry on {name}: {e:#}")).await);
+        }
         if super::kind_registry::node_wired(&client, &template).await {
-            let _ = client
+            if let Err(e) = client
                 .exec_capture(&name, vec!["sh".into(), "-c".into(), super::kind_registry::node_hosts_script()])
-                .await;
+                .await
+            {
+                return Err(fail(format!("configure registry hosts on {name}: {e:#}")).await);
+            }
         }
     }
 
@@ -261,6 +279,12 @@ pub(crate) async fn add_cluster_worker_core(
         )
         .await;
     if let Err(e) = out {
+        let _ = kubectl_raw(
+            state,
+            cluster,
+            &["delete", "node", &name, "--ignore-not-found", "--timeout=30s"],
+        )
+        .await;
         return Err(fail(format!("kubeadm join failed: {e:#}")).await);
     }
     let _ = super::kind::enforce_kind_restart_policy(state).await;

@@ -89,7 +89,10 @@ const LintPanel: React.FC<{ issues: LintIssue[]; error: string | null; onJump: (
  * .dockerignore, plus the context size panel. Saves go through the conflict
  * check: the backend refuses when the file changed on disk meanwhile.
  */
-export const FilesTab: React.FC<{ project: BuildProject }> = ({ project }) => {
+export const FilesTab: React.FC<{ project: BuildProject; onDirtyChange?: (dirty: boolean) => void }> = ({
+  project,
+  onDirtyChange,
+}) => {
   const modal = useModal();
   const toast = useToast();
   const contextDir = project.context_dir.trim();
@@ -103,6 +106,26 @@ export const FilesTab: React.FC<{ project: BuildProject }> = ({ project }) => {
   const [lint, setLint] = useState<{ issues: LintIssue[]; error: string | null }>({ issues: [], error: null });
   const [jump, setJump] = useState<JumpRequest | null>(null);
   const [templatesOpen, setTemplatesOpen] = useState(false);
+
+  const anyDirty =
+    files.dockerfile.draft !== files.dockerfile.original ||
+    files.dockerignore.draft !== files.dockerignore.original;
+  useEffect(() => {
+    onDirtyChange?.(anyDirty);
+    return () => onDirtyChange?.(false);
+  }, [anyDirty, onDirtyChange]);
+
+  useEffect(() => {
+    if (!templatesOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setTemplatesOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [templatesOpen]);
 
   const load = useCallback(
     async (key: FileKey, path: string) => {

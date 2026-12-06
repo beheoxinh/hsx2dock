@@ -22,6 +22,7 @@
 //! `destructiveHint: true`. Neither of those is advisory: the checks are
 //! enforced here, in [`McpServer::call`].
 
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use rmcp::handler::server::ServerHandler;
@@ -32,6 +33,7 @@ use rmcp::model::{
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::args::Args;
@@ -39,7 +41,10 @@ use super::tools::{Access, ToolSpec};
 use crate::commands::kind;
 use crate::commands::kind_access;
 use crate::config::AppConfig;
-use crate::docker::models::{BuildOptions, DaemonState, EndpointInput, ResourceLimits, RunConfig};
+use crate::docker::doctor;
+use crate::docker::models::{
+    BuildOptions, DaemonState, EndpointInput, MountKind, ResourceLimits, RunConfig,
+};
 use crate::state::AppState;
 
 /// The MCP front-end over a running app.
@@ -70,22 +75,6 @@ impl McpServer {
 /// so the agent actually sees the message.
 fn ok(value: Value) -> CallToolResult {
     CallToolResult::structured(value)
-}
-
-/// An optional list of strings; anything else reads as empty.
-fn opt_strings(args: &Args, key: &str) -> Vec<String> {
-    match args.opt_value(key) {
-        Some(Value::Array(items)) => {
-            items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()
-        }
-        Some(Value::String(s)) if !s.trim().is_empty() => vec![s],
-        _ => Vec::new(),
-    }
-}
-
-/// An optional boolean flag (absent = false).
-fn opt_flag(args: &Args, key: &str) -> bool {
-    matches!(args.opt_value(key), Some(Value::Bool(true)))
 }
 
 fn fail(message: impl Into<String>) -> CallToolResult {
@@ -201,37 +190,54 @@ const AGENT_DENIED_DIRS: &[&str] = &[
     "/boot",
 ];
 
-/// Whether an agent may read `path` as a build context. The path is resolved
-/// first (symlinks, `..`), so a link into a denied directory is caught. The
-/// filesystem root and the home directory itself are refused as too broad.
-fn agent_path_allowed(path: &std::path::Path) -> Result<(), String> {
+/// Expands a leading `~` or `~/...` against `home`.
+fn expand_tilde(path: &Path, home: Option<&Path>) -> PathBuf {
+    if let Some(h) = home {
+        if path == Path::new("~") {
+            return h.to_path_buf();
+        }
+        if let Ok(rest) = path.strip_prefix("~") {
+            return h.join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Whether an agent may read `path` as a build context or host path. The path
+/// is `~`-expanded and resolved first (symlinks, `..`), so a link into a
+/// denied directory is caught. The filesystem root and the home directory
+/// itself are refused as too broad.
+fn agent_path_allowed(path: &Path) -> Result<(), String> {
     let home = dirs::home_dir();
     agent_path_allowed_in(path, home.as_deref())
 }
 
-fn agent_path_allowed_in(
-    path: &std::path::Path,
-    home: Option<&std::path::Path>,
-) -> Result<(), String> {
-    let resolved = std::fs::canonicalize(path)
+fn agent_path_allowed_in(path: &Path, home: Option<&Path>) -> Result<(), String> {
+    let expanded = expand_tilde(path, home);
+    if expanded.as_os_str().is_empty() {
+        return Err("path must not be empty".to_string());
+    }
+    let resolved = std::fs::canonicalize(&expanded)
         .map_err(|e| format!("cannot resolve '{}': {e}", path.display()))?;
+    let canon_home = home.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
     let refuse = || {
         Err(format!(
             "'{}' is off limits to agents (credentials or system files); pick a project directory",
             path.display()
         ))
     };
-    if resolved.parent().is_none() || home.is_some_and(|h| resolved == h) {
+    if resolved.parent().is_none() || canon_home.as_deref().is_some_and(|h| resolved == h) {
         return refuse();
     }
     for denied in AGENT_DENIED_DIRS {
         let dir = if denied.starts_with('/') {
-            std::path::PathBuf::from(denied)
-        } else if let Some(h) = home {
+            PathBuf::from(denied)
+        } else if let Some(h) = canon_home.as_deref() {
             h.join(denied)
         } else {
             continue;
         };
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
         // Inside a denied dir, or a context that would contain one.
         if resolved.starts_with(&dir) || dir.starts_with(&resolved) {
             return refuse();
@@ -240,18 +246,81 @@ fn agent_path_allowed_in(
     Ok(())
 }
 
+/// Validates a path that may not exist yet (write targets, new data roots,
+/// optional `.env` files, or unpinning a deleted project). Existing targets
+/// (including symlinks) are checked directly via [`agent_path_allowed_in`];
+/// missing targets walk up to their deepest existing ancestor.
+fn agent_write_path_allowed(path: &Path) -> Result<(), String> {
+    let home = dirs::home_dir();
+    agent_write_path_allowed_in(path, home.as_deref())
+}
+
+fn agent_write_path_allowed_in(path: &Path, home: Option<&Path>) -> Result<(), String> {
+    let expanded = expand_tilde(path, home);
+    if expanded.as_os_str().is_empty() {
+        return Err("path must not be empty".to_string());
+    }
+    if expanded.symlink_metadata().is_ok() {
+        return agent_path_allowed_in(&expanded, home);
+    }
+    let mut cur = expanded.as_path();
+    while let Some(parent) = cur.parent() {
+        if parent.as_os_str().is_empty() {
+            return agent_path_allowed_in(Path::new("."), home);
+        }
+        if parent.symlink_metadata().is_ok() {
+            return agent_path_allowed_in(parent, home);
+        }
+        cur = parent;
+    }
+    Err(format!(
+        "'{}' is off limits to agents (credentials or system files); pick a project directory",
+        path.display()
+    ))
+}
+
 /// [`agent_path_allowed`] for the context and the Dockerfile of a build.
 fn agent_build_paths_allowed(req: &BuildOptions) -> Result<(), String> {
-    let context = std::path::Path::new(&req.context_dir);
+    let ctx_raw = req.context_dir.trim();
+    if crate::docker::buildx::is_remote_context(ctx_raw) {
+        return Ok(());
+    }
+    let context = Path::new(ctx_raw);
     agent_path_allowed(context)?;
     if !req.dockerfile.trim().is_empty() {
-        let dockerfile = std::path::Path::new(&req.dockerfile);
+        let home = dirs::home_dir();
+        let expanded_ctx = expand_tilde(context, home.as_deref());
+        let dockerfile = Path::new(req.dockerfile.trim());
         let full = if dockerfile.is_absolute() {
             dockerfile.to_path_buf()
         } else {
-            context.join(dockerfile)
+            expanded_ctx.join(dockerfile)
         };
-        if full.exists() {
+        if full.symlink_metadata().is_ok() {
+            agent_path_allowed(&full)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates a saved build project for read-only inspection (`builder_lint`,
+/// `builder_context_size`): checks `context_dir` and `dockerfile`.
+fn agent_project_read_paths_allowed(p: &crate::commands::builder::BuildProject) -> Result<(), String> {
+    let context = p.context_dir.trim();
+    if context.is_empty() || crate::docker::buildx::is_remote_context(context) {
+        return Ok(());
+    }
+    agent_path_allowed(Path::new(context))?;
+    if p.kind != "bake" && !p.dockerfile.trim().is_empty() {
+        let home = dirs::home_dir();
+        let expanded_ctx = expand_tilde(Path::new(context), home.as_deref());
+        let df = Path::new(p.dockerfile.trim());
+        let full = if df.is_absolute() {
+            df.to_path_buf()
+        } else {
+            expanded_ctx.join(df)
+        };
+        if full.symlink_metadata().is_ok() {
             agent_path_allowed(&full)?;
         }
     }
@@ -259,60 +328,206 @@ fn agent_build_paths_allowed(req: &BuildOptions) -> Result<(), String> {
 }
 
 /// [`agent_path_allowed`] for everything a saved build project points at on
-/// the host: the context, the Dockerfile, `file` secrets and the compose
-/// file it patches. A project saved by an agent is built later by another
-/// call, so the check has to run on both the save and the start.
+/// the host: context, Dockerfile, bake files, `output_dest`, `file` secrets,
+/// and compose file. Also forbids `env` secrets and `ssh: true` in MCP mode.
 fn agent_project_paths_allowed(p: &crate::commands::builder::BuildProject) -> Result<(), String> {
+    let home = dirs::home_dir();
     let context = p.context_dir.trim();
-    if !context.is_empty() && p.kind != "bake" {
-        agent_path_allowed(std::path::Path::new(context))?;
-        if !p.dockerfile.trim().is_empty() {
-            let df = std::path::Path::new(p.dockerfile.trim());
+    if !context.is_empty() && !crate::docker::buildx::is_remote_context(context) {
+        agent_path_allowed(Path::new(context))?;
+        let expanded_ctx = expand_tilde(Path::new(context), home.as_deref());
+        if p.kind != "bake" && !p.dockerfile.trim().is_empty() {
+            let df = Path::new(p.dockerfile.trim());
             let full = if df.is_absolute() {
                 df.to_path_buf()
             } else {
-                std::path::Path::new(context).join(df)
+                expanded_ctx.join(df)
             };
-            if full.exists() {
+            if full.symlink_metadata().is_ok() {
                 agent_path_allowed(&full)?;
             }
         }
-    } else if !context.is_empty() && std::path::Path::new(context).exists() {
-        agent_path_allowed(std::path::Path::new(context))?;
+        for bake_file in &p.bake_files {
+            let trimmed = bake_file.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let rel = Path::new(trimmed);
+            if rel.is_absolute()
+                || rel
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(format!(
+                    "Bake file '{trimmed}' must be a relative path inside the context directory"
+                ));
+            }
+            agent_write_path_allowed(&expanded_ctx.join(rel))?;
+        }
     }
-    for secret in p.secrets.iter().filter(|s| s.source == "file") {
-        agent_path_allowed(std::path::Path::new(secret.value.trim()))?;
+    if p.ssh {
+        return Err("SSH agent forwarding (`ssh: true`) is not allowed in MCP mode".to_string());
+    }
+    for secret in &p.secrets {
+        if secret.source == "env" || secret.source != "file" {
+            return Err(format!(
+                "Build secret '{}' with source '{}' is not allowed in MCP mode (only 'file' secrets are permitted)",
+                secret.id, secret.source
+            ));
+        }
+        agent_path_allowed(Path::new(secret.value.trim()))?;
+    }
+    if !p.output_dest.trim().is_empty() {
+        agent_write_path_allowed(Path::new(p.output_dest.trim()))?;
     }
     if !p.compose_file.trim().is_empty() {
-        agent_path_allowed(std::path::Path::new(p.compose_file.trim()))?;
+        agent_compose_file_allowed(p.compose_file.trim(), true)?;
     }
     Ok(())
 }
 
-/// Tools that take a host path in one of these arguments. The path is checked
-/// with [`agent_path_allowed`] before the tool runs, so a read-only tool such
-/// as `compose_read_file` cannot be used to pull `~/.ssh` into the model's
-/// context.
-const AGENT_PATH_ARGS: &[(&str, &[&str])] = &[
-    ("compose_up", &["file_path", "env_file"]),
-    ("compose_down", &["file_path"]),
-    ("compose_logs", &["file_path"]),
-    ("compose_service_action", &["file_path"]),
-    ("compose_config", &["file_path", "env_file"]),
-    ("compose_read_file", &["file_path"]),
-    ("compose_save_file", &["file_path"]),
-    ("compose_env_get", &["file_path"]),
-    ("compose_env_set", &["file_path"]),
-    ("compose_scan", &["dir"]),
-];
+/// Validates every bind mount host source in a container `RunConfig`.
+fn agent_run_config_allowed(config: &RunConfig) -> Result<(), String> {
+    for mount in &config.volumes {
+        if mount.kind == MountKind::Bind {
+            agent_path_allowed(Path::new(mount.source.trim()))?;
+        }
+    }
+    Ok(())
+}
 
-/// The first argument of `tool` that names a path an agent may not touch.
+/// Validates every host mount in `spec.mounts` and any `nodes[*].extraMounts[*].hostPath`
+/// in a raw YAML kind cluster config.
+fn agent_cluster_create_allowed(
+    spec: &crate::commands::kind_spec::ClusterSpec,
+    raw_config: Option<&str>,
+) -> Result<(), String> {
+    for mount in &spec.mounts {
+        agent_path_allowed(Path::new(mount.host_path.trim()))?;
+    }
+    if let Some(yaml) = raw_config.map(str::trim).filter(|s| !s.is_empty()) {
+        let docs = yaml_rust2::YamlLoader::load_from_str(yaml)
+            .map_err(|e| format!("Config is not valid YAML: {e}"))?;
+        for doc in docs {
+            let Some(nodes) = doc["nodes"].as_vec() else {
+                continue;
+            };
+            for node in nodes {
+                let Some(mounts) = node["extraMounts"].as_vec() else {
+                    continue;
+                };
+                for mount in mounts {
+                    if let Some(host_path) = mount["hostPath"].as_str() {
+                        agent_path_allowed(Path::new(host_path.trim()))?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a compose `file_path` both as passed and after `resolve_compose_file`
+/// (and its override file when `check_override` is true), catching symlinks and
+/// denied directories hidden behind a project directory.
+fn agent_compose_file_allowed(raw_path: &str, check_override: bool) -> Result<PathBuf, String> {
+    agent_path_allowed(Path::new(raw_path.trim()))?;
+    let resolved =
+        crate::docker::compose::resolve_compose_file(raw_path).map_err(|e| format!("{e:#}"))?;
+    agent_path_allowed(&resolved)?;
+    if check_override {
+        if let Some(ov) = crate::docker::compose::override_file_for(&resolved) {
+            agent_path_allowed(&ov)?;
+        }
+    }
+    Ok(resolved)
+}
+
+/// Validates an `env_file` resolved relative to `compose_file`'s directory.
+fn agent_compose_env_allowed(
+    compose_file: &Path,
+    env_file: Option<&str>,
+    allow_missing: bool,
+) -> Result<(), String> {
+    let resolved = crate::docker::compose::env_path(compose_file, env_file)
+        .map_err(|e| format!("{e:#}"))?;
+    if allow_missing {
+        agent_write_path_allowed(&resolved)
+    } else {
+        agent_path_allowed(&resolved)
+    }
+}
+
+/// Enforces host path sandbox checks before a tool executes.
 fn agent_path_args_refusal(tool: &str, args: &Args) -> Option<String> {
-    let keys = AGENT_PATH_ARGS.iter().find(|(t, _)| *t == tool)?.1;
-    keys.iter().find_map(|key| {
-        let path = args.opt_str(key).ok().flatten()?;
-        agent_path_allowed(std::path::Path::new(&path)).err()
-    })
+    match tool {
+        "compose_up" => {
+            let file_path = args.opt_str("file_path").ok().flatten()?;
+            let skip_override = args.bool_or("skip_override", false).ok()?;
+            let compose_file = match agent_compose_file_allowed(&file_path, !skip_override) {
+                Ok(f) => f,
+                Err(e) => return Some(e),
+            };
+            if let Some(env_file) = args.opt_str("env_file").ok().flatten() {
+                if let Err(e) = agent_compose_env_allowed(&compose_file, Some(&env_file), false) {
+                    return Some(e);
+                }
+            }
+            None
+        }
+        "compose_down" | "compose_save_file" => {
+            let file_path = args.opt_str("file_path").ok().flatten()?;
+            agent_compose_file_allowed(&file_path, true).err()
+        }
+        "compose_config" => {
+            let file_path = args.opt_str("file_path").ok().flatten()?;
+            let compose_file = match agent_compose_file_allowed(&file_path, true) {
+                Ok(f) => f,
+                Err(e) => return Some(e),
+            };
+            if let Some(env_file) = args.opt_str("env_file").ok().flatten() {
+                if let Err(e) = agent_compose_env_allowed(&compose_file, Some(&env_file), false) {
+                    return Some(e);
+                }
+            }
+            None
+        }
+        "compose_logs" | "compose_read_file" | "compose_service_action"
+        | "compose_project_pin" => {
+            let file_path = args.opt_str("file_path").ok().flatten()?;
+            agent_compose_file_allowed(&file_path, false).err()
+        }
+        "compose_env_get" | "compose_env_set" => {
+            let file_path = args.opt_str("file_path").ok().flatten()?;
+            let compose_file = match agent_compose_file_allowed(&file_path, false) {
+                Ok(f) => f,
+                Err(e) => return Some(e),
+            };
+            let env_file = args.opt_str("env_file").ok().flatten();
+            agent_compose_env_allowed(&compose_file, env_file.as_deref(), true).err()
+        }
+        "compose_project_unpin" => {
+            let file_path = args.opt_str("file_path").ok().flatten()?;
+            agent_write_path_allowed(Path::new(file_path.trim())).err()
+        }
+        "compose_scan" => {
+            let dir = args.opt_str("dir").ok().flatten()?;
+            agent_path_allowed(Path::new(dir.trim())).err()
+        }
+        "storage_check_path" => {
+            let path = args.opt_str("path").ok().flatten()?;
+            agent_write_path_allowed(Path::new(path.trim())).err()
+        }
+        "storage_migrate_data_root" => {
+            let target_path = args.opt_str("target_path").ok().flatten()?;
+            agent_write_path_allowed(Path::new(target_path.trim())).err()
+        }
+        "builder_export_sbom" => {
+            let dest = args.opt_str("dest").ok().flatten()?;
+            agent_write_path_allowed(Path::new(dest.trim())).err()
+        }
+        _ => None,
+    }
 }
 
 impl ServerHandler for McpServer {
@@ -334,8 +549,12 @@ impl ServerHandler for McpServer {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
+        if context.ct.is_cancelled() {
+            return Err(McpError::internal_error("request cancelled", None));
+        }
+        self.sync_from_disk_if_stdio().await;
         // In read-only mode only what may actually be called is listed.
         let read_only_mode = self.read_only_mode().await;
         Ok(ListToolsResult::with_all_items(
@@ -350,8 +569,11 @@ impl ServerHandler for McpServer {
     async fn list_resources(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
+        if context.ct.is_cancelled() {
+            return Err(McpError::internal_error("request cancelled", None));
+        }
         Ok(ListResourcesResult::with_all_items(
             super::resources::catalogue()
                 .iter()
@@ -363,8 +585,11 @@ impl ServerHandler for McpServer {
     async fn list_prompts(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, McpError> {
+        if context.ct.is_cancelled() {
+            return Err(McpError::internal_error("request cancelled", None));
+        }
         Ok(ListPromptsResult::with_all_items(
             super::prompts::catalogue()
                 .iter()
@@ -376,9 +601,20 @@ impl ServerHandler for McpServer {
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        match self.read_resource_body(&request.uri).await {
+        if context.ct.is_cancelled() {
+            return Err(McpError::internal_error("request cancelled", None));
+        }
+        self.sync_from_disk_if_stdio().await;
+        let body = tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => {
+                return Err(McpError::internal_error("request cancelled", None));
+            }
+            res = self.read_resource_body(&request.uri) => res,
+        };
+        match body {
             Some(text) => {
                 // Report the type the catalogue advertises, not a fixed one:
                 // `hsx2dock://guide` is markdown, and a client that renders by
@@ -402,8 +638,11 @@ impl ServerHandler for McpServer {
     async fn get_prompt(
         &self,
         request: rmcp::model::GetPromptRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::GetPromptResponse, McpError> {
+        if context.ct.is_cancelled() {
+            return Err(McpError::internal_error("request cancelled", None));
+        }
         let empty = serde_json::Map::new();
         let args = request.arguments.as_ref().unwrap_or(&empty);
         match super::prompts::messages(&request.name, args) {
@@ -420,14 +659,18 @@ impl ServerHandler for McpServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        if context.ct.is_cancelled() {
+            return Err(McpError::internal_error("request cancelled", None));
+        }
         let Some(spec) = super::tools::find(&request.name) else {
             return Err(McpError::invalid_params(
                 format!("no tool named '{}'", request.name),
                 None,
             ));
         };
+        self.sync_from_disk_if_stdio().await;
         // `confirm` is consumed here, not passed on: it is a gate, not an
         // argument of the tool itself.
         let mut raw = request.arguments;
@@ -449,9 +692,29 @@ impl ServerHandler for McpServer {
             }
         }
 
-        Ok(CallToolResponse::Complete(self.call(&spec, &args).await))
+        tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => {
+                Err(McpError::internal_error("request cancelled", None))
+            }
+            res = self.call(spec, &args) => {
+                Ok(CallToolResponse::Complete(res?))
+            }
+        }
     }
 }
+
+const KNOWN_REPAIR_CHECK_IDS: &[&str] = &[
+    doctor::CHECK_ENGINE_INSTALL,
+    doctor::CHECK_ENGINE_BINARIES,
+    doctor::CHECK_DATA_ROOT_FS,
+    doctor::CHECK_SNAPSHOTTER_LINKS,
+    doctor::CHECK_COMPOSE_PLUGIN,
+    doctor::CHECK_CONTAINERD_STATE,
+    doctor::CHECK_CONTAINERD_PLUGINS,
+    doctor::CHECK_SOCKET,
+    doctor::CHECK_NET_HELPER,
+];
 
 // ==================== dispatch ====================
 
@@ -460,12 +723,12 @@ impl McpServer {
     ///
     /// Split from [`ServerHandler::call_tool`] so the match reads as the
     /// contract it is: one arm per catalogue entry, in catalogue order.
-    async fn call(&self, spec: &ToolSpec, args: &Args) -> CallToolResult {
+    async fn call(&self, spec: &ToolSpec, args: &Args) -> Result<CallToolResult, McpError> {
         let state = &self.state;
         if let Some(reason) = agent_path_args_refusal(spec.name, args) {
-            return fail(reason);
+            return Ok(fail(reason));
         }
-        match spec.name {
+        let result = match spec.name {
             // ------------------------------------------------ engine
             "engine_get_status" => ok(json!({ "state": state.daemon_state() })),
             "engine_get_info" => done(self.engine_info().await),
@@ -479,8 +742,18 @@ impl McpServer {
             "engine_diagnose" => ok(json!(self.diagnose())),
             "engine_repair" => {
                 let ids = args
-                    .opt_value("check_ids")
-                    .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok());
+                    .opt_str_vec("check_ids")
+                    .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+                if let Some(ref requested) = ids {
+                    for id in requested {
+                        if !KNOWN_REPAIR_CHECK_IDS.contains(&id.as_str()) {
+                            return Err(McpError::invalid_params(
+                                format!("invalid check_id '{id}'"),
+                                None,
+                            ));
+                        }
+                    }
+                }
                 ok(json!(self.repair(ids)))
             }
             "engine_get_config" => ok(json!(self.app_config().await)),
@@ -535,21 +808,27 @@ impl McpServer {
             },
             "container_recreate" => {
                 match (args.req_str("id"), object_arg::<RunConfig>(args, "config")) {
-                    (Ok(id), Ok(config)) => done(
-                        crate::commands::containers::recreate_container_core(
-                            &self.state,
-                            &id,
-                            config,
-                        )
-                        .await
-                        .map(|new_id| json!({ "id": new_id })),
-                    ),
+                    (Ok(id), Ok(config)) => match agent_run_config_allowed(&config) {
+                        Ok(()) => done(
+                            crate::commands::containers::recreate_container_core(
+                                &self.state,
+                                &id,
+                                config,
+                            )
+                            .await
+                            .map(|new_id| json!({ "id": new_id })),
+                        ),
+                        Err(e) => fail(e),
+                    },
                     (Err(e), _) => fail(e.to_string()),
                     (_, Err(e)) => fail(e),
                 }
             }
             "container_run" => match object_arg::<RunConfig>(args, "config") {
-                Ok(config) => done_unit(self.run_container(config).await),
+                Ok(config) => match agent_run_config_allowed(&config) {
+                    Ok(()) => done(self.run_container(config).await.map(|id| json!({ "id": id }))),
+                    Err(e) => fail(e),
+                },
                 Err(e) => fail(e),
             },
             "container_update_resources" => {
@@ -669,82 +948,119 @@ impl McpServer {
             "compose_list_projects" => {
                 done(crate::commands::compose::list_compose_projects_core(state).await)
             }
-            "compose_up" => match args.req_str("file_path") {
-                Ok(path) => {
-                    let req = crate::commands::compose::UpRequest {
-                        profiles: opt_strings(args, "profiles"),
-                        env_file: args.opt_str("env_file").ok().flatten(),
-                        skip_override: opt_flag(args, "skip_override"),
-                        options: crate::docker::compose::UpOptions {
-                            force_recreate: opt_flag(args, "force_recreate"),
-                            remove_orphans: opt_flag(args, "remove_orphans"),
-                            services: opt_strings(args, "services"),
-                        },
-                    };
-                    done(crate::commands::compose::compose_up_core(&path, req, None).await)
-                }
-                Err(e) => fail(e.to_string()),
-            },
-            "compose_down" => match args.req_str("file_path") {
-                Ok(path) => {
-                    let opts = crate::docker::compose::DownOptions {
-                        remove_volumes: opt_flag(args, "remove_volumes"),
-                        remove_orphans: opt_flag(args, "remove_orphans"),
-                    };
-                    done(crate::commands::compose::compose_down_core(&path, opts, None).await)
-                }
-                Err(e) => fail(e.to_string()),
-            },
-            "compose_logs" => match (args.req_str("file_path"), args.opt_u64("tail")) {
-                (Ok(path), Ok(tail)) => done(
-                    crate::commands::compose::compose_logs_core(
-                        &path,
-                        tail.unwrap_or(200) as usize,
-                        &opt_strings(args, "services"),
-                    )
-                    .await,
-                ),
-                (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
-            },
-            "compose_service_action" => {
-                match (args.req_str("project"), args.req_str("service"), args.req_str("action"), args.opt_u64("replicas")) {
-                    (Ok(project), Ok(service), Ok(action), Ok(replicas)) => {
-                        let file = args.opt_str("file_path").ok().flatten();
-                        done(
-                            crate::commands::compose::compose_service_action_core(
-                                &project,
-                                file.as_deref(),
-                                &service,
-                                &action,
-                                replicas.map(|n| n.min(u32::MAX as u64) as u32),
-                                None,
-                            )
-                            .await,
-                        )
+            "compose_up" => {
+                let parsed = (|| -> Result<_, crate::mcp::args::ArgError> {
+                    Ok((
+                        args.req_str("file_path")?,
+                        args.opt_str_vec("profiles")?.unwrap_or_default(),
+                        args.opt_str("env_file")?,
+                        args.bool_or("skip_override", false)?,
+                        args.bool_or("force_recreate", false)?,
+                        args.bool_or("remove_orphans", false)?,
+                        args.opt_str_vec("services")?.unwrap_or_default(),
+                    ))
+                })();
+                match parsed {
+                    Ok((path, profiles, env_file, skip_override, force_recreate, remove_orphans, services)) => {
+                        let req = crate::commands::compose::UpRequest {
+                            profiles,
+                            env_file,
+                            skip_override,
+                            options: crate::docker::compose::UpOptions {
+                                force_recreate,
+                                remove_orphans,
+                                services,
+                            },
+                        };
+                        done(crate::commands::compose::compose_up_core(&path, req, None).await)
                     }
-                    (Err(e), ..) | (_, Err(e), ..) | (_, _, Err(e), _) | (.., Err(e)) => {
-                        fail(e.to_string())
-                    }
+                    Err(e) => fail(e.to_string()),
                 }
             }
-            "compose_config" => match args.req_str("file_path") {
-                Ok(path) => {
-                    let content = args.opt_str("content").ok().flatten();
-                    let env = args.opt_str("env_file").ok().flatten();
-                    done(
-                        crate::commands::compose::compose_validate_core(&path, content, env.as_deref())
-                            .await,
-                    )
+            "compose_down" => {
+                match (
+                    args.req_str("file_path"),
+                    args.bool_or("remove_volumes", false),
+                    args.bool_or("remove_orphans", false),
+                ) {
+                    (Ok(path), Ok(remove_volumes), Ok(remove_orphans)) => {
+                        let opts = crate::docker::compose::DownOptions {
+                            remove_volumes,
+                            remove_orphans,
+                        };
+                        done(crate::commands::compose::compose_down_core(&path, opts, None).await)
+                    }
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => fail(e.to_string()),
                 }
-                Err(e) => fail(e.to_string()),
+            }
+            "compose_logs" => match (
+                args.req_str("file_path"),
+                args.opt_u64("tail"),
+                args.opt_str_vec("services"),
+            ) {
+                (Ok(path), Ok(tail), Ok(services)) => done(
+                    crate::commands::compose::compose_logs_core(
+                        &path,
+                        tail.unwrap_or(200).min(5000) as usize,
+                        &services.unwrap_or_default(),
+                    )
+                    .await
+                    .map(|logs| truncate_tail(logs, MAX_TOOL_TEXT)),
+                ),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => fail(e.to_string()),
+            },
+            "compose_service_action" => {
+                match (
+                    args.req_str("project"),
+                    args.req_str("service"),
+                    args.req_str("action"),
+                    args.opt_str("file_path"),
+                    args.opt_u32("replicas"),
+                ) {
+                    (Ok(project), Ok(service), Ok(action), Ok(file), Ok(replicas)) => done(
+                        crate::commands::compose::compose_service_action_core(
+                            &project,
+                            file.as_deref(),
+                            &service,
+                            &action,
+                            replicas,
+                            None,
+                        )
+                        .await,
+                    ),
+                    (Err(e), ..)
+                    | (_, Err(e), ..)
+                    | (_, _, Err(e), ..)
+                    | (_, _, _, Err(e), _)
+                    | (.., Err(e)) => fail(e.to_string()),
+                }
+            }
+            "compose_config" => match (
+                args.req_str("file_path"),
+                args.opt_str("content"),
+                args.opt_str("env_file"),
+            ) {
+                (Ok(path), Ok(content), Ok(env)) => done(
+                    crate::commands::compose::compose_validate_core(&path, content, env.as_deref())
+                        .await,
+                ),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => fail(e.to_string()),
             },
             "compose_read_file" => match args.req_str("file_path") {
-                Ok(path) => done(crate::commands::compose::compose_read_file(path).await),
+                Ok(path) => done(
+                    crate::commands::compose::compose_read_file(path)
+                        .await
+                        .map(|text| truncate_tail(text, MAX_TOOL_TEXT)),
+                ),
                 Err(e) => fail(e.to_string()),
             },
-            "compose_save_file" => match (args.req_str("file_path"), args.req_str("content")) {
-                (Ok(path), Ok(content)) => {
-                    let original = match args.opt_str("original").ok().flatten() {
+            "compose_save_file" => match (
+                args.req_str("file_path"),
+                args.req_str("content"),
+                args.opt_str("original"),
+            ) {
+                (Ok(path), Ok(content), Ok(original)) => {
+                    let original = match original {
                         Some(o) => Ok(o),
                         // No conflict check asked for: compare with what is there now.
                         None => crate::commands::compose::compose_read_file(path.clone()).await,
@@ -756,10 +1072,10 @@ impl McpServer {
                         Err(e) => fail(e),
                     }
                 }
-                (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => fail(e.to_string()),
             },
             "builder_list_projects" => {
-                let r = crate::commands::builder::builder_list_projects().await.map(|list| {
+                let r = self.load_builder_projects().await.map(|list| {
                     list.into_iter()
                         .map(|mut p| {
                             for a in p.build_args.iter_mut() {
@@ -774,73 +1090,89 @@ impl McpServer {
                 done(r)
             }
             "builder_save_project" => match object_arg::<crate::commands::builder::BuildProject>(args, "project") {
-                Ok(p) if agent_project_paths_allowed(&p).is_err() => {
-                    fail(agent_project_paths_allowed(&p).unwrap_err())
-                }
-                Ok(p) => {
-                    let r = tokio::task::spawn_blocking(move || crate::commands::builder::save_project_core(p))
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| r);
-                    if r.is_ok() {
-                        if let Some(app) = self.app_ref() {
-                            crate::commands::builder::sync_watches(Some(app), &self.state);
-                            let _ = tauri::Emitter::emit(app, "builder-projects-changed", ());
-                        }
-                    }
-                    done(r)
-                }
-                Err(e) => fail(e),
-            },
-            "builder_start" => match args.req_str("project") {
-                Ok(key) => match crate::commands::builder::find_project(&key) {
-                    None => fail(format!("No build project '{key}'")),
-                    Some(p) if agent_project_paths_allowed(&p).is_err() => {
-                        fail(agent_project_paths_allowed(&p).unwrap_err())
-                    }
-                    Some(p) => {
-                        let no_cache = args.opt_value("no_cache").and_then(|v| v.as_bool());
-                        let pull = args.opt_value("pull").and_then(|v| v.as_bool());
-                        match crate::commands::builder::start_core(self.app_ref(), &self.state, &p.id, no_cache, pull, "mcp").await {
-                            Err(e) => fail(e),
-                            Ok(run) if !opt_flag(args, "wait") => done(Ok::<_, String>(run)),
-                            Ok(run) => {
-                                let fin = crate::commands::builder::wait_for(&run.id, std::time::Duration::from_secs(1800))
-                                    .await
-                                    .unwrap_or(run);
-                                let mut out = json!({ "run": fin });
-                                if fin.status == crate::commands::builder::RunStatus::Failed {
-                                    if let Ok(d) = crate::commands::builder::builder_run_detail(fin.id.clone()).await {
-                                        let tail: Vec<String> = d.logs.iter().rev().take(60).rev().map(|l| l.text.clone()).collect();
-                                        out["log_tail"] = json!(tail);
-                                    }
-                                }
-                                ok(out)
+                Ok(p) => match agent_project_paths_allowed(&p) {
+                    Err(e) => fail(e),
+                    Ok(()) => {
+                        // TODO(W2): reload commands::builder state from disk in stdio mode
+                        // before save_project_core once builder.rs exposes a reload helper.
+                        let r = tokio::task::spawn_blocking(move || crate::commands::builder::save_project_core(p))
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r);
+                        if r.is_ok() {
+                            if let Some(app) = self.app_ref() {
+                                crate::commands::builder::sync_watches(Some(app), &self.state);
+                                let _ = tauri::Emitter::emit(app, "builder-projects-changed", ());
                             }
                         }
+                        done(r)
                     }
                 },
-                Err(e) => fail(e.to_string()),
+                Err(e) => fail(e),
+            },
+            "builder_start" => match (
+                args.req_str("project"),
+                args.opt_bool("no_cache"),
+                args.opt_bool("pull"),
+                args.bool_or("wait", false),
+            ) {
+                (Ok(key), Ok(no_cache), Ok(pull), Ok(wait)) => match self.find_builder_project(&key).await {
+                    None => fail(format!("No build project '{key}'")),
+                    Some(p) => match agent_project_paths_allowed(&p) {
+                        Err(e) => fail(e),
+                        Ok(()) => {
+                            // TODO(W2): reload commands::builder state from disk in stdio mode
+                            // before start_core once builder.rs exposes a reload helper.
+                            match crate::commands::builder::start_core(self.app_ref(), &self.state, &p.id, no_cache, pull, "mcp").await {
+                                Err(e) => fail(e),
+                                Ok(run) if !wait => done(Ok::<_, String>(run)),
+                                Ok(run) => {
+                                    let fin = crate::commands::builder::wait_for(&run.id, std::time::Duration::from_secs(1800))
+                                        .await
+                                        .unwrap_or(run);
+                                    let mut out = json!({ "run": fin });
+                                    if fin.status == crate::commands::builder::RunStatus::Failed {
+                                        if let Ok(d) = crate::commands::builder::builder_run_detail(fin.id.clone()).await {
+                                            let tail: Vec<String> = d.logs.iter().rev().take(60).rev().map(|l| l.text.clone()).collect();
+                                            out["log_tail"] = json!(tail);
+                                        }
+                                    }
+                                    ok(out)
+                                }
+                            }
+                        }
+                    },
+                },
+                (Err(e), ..) | (_, Err(e), ..) | (_, _, Err(e), _) | (.., Err(e)) => fail(e.to_string()),
             },
             "builder_status" => done(crate::commands::builder::status_core(self.state.clone()).await),
-            "builder_history" => {
-                let project = match args.opt_str("project").ok().flatten() {
-                    Some(k) => match crate::commands::builder::find_project(&k) {
-                        Some(p) => Some(p.id),
-                        None => return fail(format!("No build project '{k}'")),
-                    },
-                    None => None,
-                };
-                let limit = args.opt_u64("limit").ok().flatten().unwrap_or(20) as usize;
-                done(crate::commands::builder::builder_list_runs(project, Some(limit)).await)
-            }
-            "builder_logs" => match args.req_str("run_id") {
-                Ok(id) => {
-                    let tail = args.opt_u64("tail").ok().flatten().unwrap_or(200) as usize;
+            "builder_history" => match (args.opt_str("project"), args.opt_u64("limit")) {
+                (Ok(project_arg), Ok(limit)) => {
+                    let project = match project_arg {
+                        Some(k) => match self.find_builder_project(&k).await {
+                            Some(p) => Some(p.id),
+                            None => return Ok(fail(format!("No build project '{k}'"))),
+                        },
+                        None => None,
+                    };
+                    let limit = limit.unwrap_or(20).min(1000) as usize;
+                    done(self.load_builder_runs(project.as_deref(), limit).await)
+                }
+                (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
+            },
+            "builder_logs" => match (args.req_str("run_id"), args.opt_u64("tail")) {
+                (Ok(id), Ok(tail)) => {
+                    let tail = tail.unwrap_or(200).min(5000) as usize;
                     match crate::commands::builder::builder_run_detail(id).await {
                         Ok(d) => {
                             let n = d.logs.len();
-                            let logs: Vec<String> = d.logs.iter().skip(n.saturating_sub(tail)).map(|l| l.text.clone()).collect();
+                            let raw_logs: Vec<String> = d.logs.iter().skip(n.saturating_sub(tail)).map(|l| l.text.clone()).collect();
+                            let truncated = truncate_tail(raw_logs.join("\n"), MAX_TOOL_TEXT);
+                            let logs: Vec<String> = if truncated.is_empty() {
+                                Vec::new()
+                            } else {
+                                truncated.lines().map(str::to_string).collect()
+                            };
                             let steps: Vec<Value> = d
                                 .steps
                                 .iter()
@@ -852,37 +1184,41 @@ impl McpServer {
                         Err(e) => fail(e),
                     }
                 }
-                Err(e) => fail(e.to_string()),
+                (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
             },
             "builder_cancel" => match args.req_str("run_id") {
                 Ok(id) => done_unit(crate::commands::builder::cancel_core(self.app_ref(), &self.state, &id).await),
                 Err(e) => fail(e.to_string()),
             },
-            "builder_lint" => {
-                let content = match args.opt_str("content").ok().flatten() {
-                    Some(c) => Ok(c),
-                    None => match args.opt_str("project").ok().flatten().and_then(|k| crate::commands::builder::find_project(&k)) {
-                        Some(p) => crate::commands::builder::builder_read_file(p.context_dir.clone(), p.dockerfile.clone())
-                            .await
-                            .map(|f| f.content),
-                        None => Err("Pass `content` or a known `project`".to_string()),
+            "builder_lint" => match (args.opt_str("content"), args.opt_str("project")) {
+                (Ok(Some(c)), Ok(_)) => done(Ok::<_, String>(crate::commands::builder::builder_lint_dockerfile(c))),
+                (Ok(None), Ok(Some(k))) => match self.find_builder_project(&k).await {
+                    Some(p) => match agent_project_read_paths_allowed(&p) {
+                        Ok(()) => done(
+                            crate::commands::builder::builder_read_file(p.context_dir.clone(), p.dockerfile.clone())
+                                .await
+                                .map(|f| crate::commands::builder::builder_lint_dockerfile(f.content)),
+                        ),
+                        Err(e) => fail(e),
                     },
-                };
-                done(content.map(crate::commands::builder::builder_lint_dockerfile))
-            }
+                    None => fail(format!("No build project '{k}'")),
+                },
+                (Ok(None), Ok(None)) => fail("Pass `content` or a known `project`"),
+                (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
+            },
             "builder_context_size" => match args.req_str("project") {
-                Ok(k) => match crate::commands::builder::find_project(&k) {
-                    Some(p) if agent_project_paths_allowed(&p).is_err() => {
-                        fail(agent_project_paths_allowed(&p).unwrap_err())
-                    }
-                    Some(p) => done(crate::commands::builder::builder_context_size(p.context_dir, p.dockerfile).await),
+                Ok(k) => match self.find_builder_project(&k).await {
+                    Some(p) => match agent_project_read_paths_allowed(&p) {
+                        Ok(()) => done(crate::commands::builder::builder_context_size(p.context_dir, p.dockerfile).await),
+                        Err(e) => fail(e),
+                    },
                     None => fail(format!("No build project '{k}'")),
                 },
                 Err(e) => fail(e.to_string()),
             },
             "builder_instances" => {
                 let inst = crate::commands::builder_tools::instances_core(&self.state).await;
-                let binfmt = crate::commands::builder_tools::builder_binfmt_status().await;
+                let binfmt = crate::commands::builder_tools::binfmt_status_core(&self.state).await;
                 match (inst, binfmt) {
                     (Ok(i), Ok(b)) => ok(json!({ "builders": i, "emulation": b })),
                     (Err(e), _) | (_, Err(e)) => fail(e),
@@ -900,32 +1236,39 @@ impl McpServer {
                 }
                 (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
             },
-            "builder_cache_usage" => {
-                let builder = args.opt_str("builder").ok().flatten();
-                let top = args.u64_or("top", 20).unwrap_or(20) as usize;
-                match crate::commands::builder_tools::cache_usage_core(&self.state, builder).await {
-                    Ok(mut u) => {
-                        let records = u.records.len();
-                        u.records.truncate(top);
-                        ok(json!({ "total": u.total, "reclaimable": u.reclaimable, "shared": u.shared,
-                                   "record_count": records, "by_type": u.by_type, "largest": u.records }))
+            "builder_cache_usage" => match (args.opt_str("builder"), args.u64_or("top", 20)) {
+                (Ok(builder), Ok(top)) => {
+                    let top = top.min(500) as usize;
+                    match crate::commands::builder_tools::cache_usage_core(&self.state, builder).await {
+                        Ok(mut u) => {
+                            let records = u.records.len();
+                            u.records.truncate(top);
+                            ok(json!({ "total": u.total, "reclaimable": u.reclaimable, "shared": u.shared,
+                                       "record_count": records, "by_type": u.by_type, "largest": u.records }))
+                        }
+                        Err(e) => fail(e),
                     }
-                    Err(e) => fail(e),
+                }
+                (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
+            },
+            "builder_cache_prune" => {
+                let parsed = (|| -> Result<_, crate::mcp::args::ArgError> {
+                    Ok(crate::commands::builder_tools::PruneOptions {
+                        builder: args.opt_str("builder")?,
+                        all: args.bool_or("all", false)?,
+                        until: args.opt_str("until")?.unwrap_or_default(),
+                        max_used_space: args.opt_str("max_used_space")?.unwrap_or_default(),
+                        filters: Vec::new(),
+                    })
+                })();
+                match parsed {
+                    Ok(o) => done(crate::commands::builder_tools::cache_prune_core(&self.state, o).await.map(|b| json!({ "reclaimed": b }))),
+                    Err(e) => fail(e.to_string()),
                 }
             }
-            "builder_cache_prune" => {
-                let o = crate::commands::builder_tools::PruneOptions {
-                    builder: args.opt_str("builder").ok().flatten(),
-                    all: opt_flag(args, "all"),
-                    until: args.opt_str("until").ok().flatten().unwrap_or_default(),
-                    max_used_space: args.opt_str("max_used_space").ok().flatten().unwrap_or_default(),
-                    filters: Vec::new(),
-                };
-                done(crate::commands::builder_tools::cache_prune_core(&self.state, o).await.map(|b| json!({ "reclaimed": b })))
-            }
-            "builder_scan_image" => match args.req_str("image") {
-                Ok(image) => {
-                    let top = args.u64_or("top", 30).unwrap_or(30) as usize;
+            "builder_scan_image" => match (args.req_str("image"), args.u64_or("top", 30)) {
+                (Ok(image), Ok(top)) => {
+                    let top = top.min(500) as usize;
                     match crate::commands::builder_tools::scan_core(self.app_ref(), &self.state, &image, Vec::new()).await {
                         Ok(mut r) => {
                             r.vulnerabilities.truncate(top);
@@ -934,31 +1277,36 @@ impl McpServer {
                         Err(e) => fail(e),
                     }
                 }
-                Err(e) => fail(e.to_string()),
+                (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
             },
-            "builder_export_sbom" => match (args.req_str("image"), args.req_str("dest")) {
-                (Ok(image), Ok(dest)) => {
-                    let format = args.opt_str("format").ok().flatten().unwrap_or_else(|| "cyclonedx".to_string());
+            "builder_export_sbom" => match (args.req_str("image"), args.req_str("dest"), args.opt_str("format")) {
+                (Ok(image), Ok(dest), Ok(format)) => {
+                    let format = format.unwrap_or_else(|| "cyclonedx".to_string());
                     done(
                         crate::commands::builder_tools::sbom_core(&self.state, &image, &format, &dest)
                             .await
                             .map(|path| json!({ "written": path })),
                     )
                 }
-                (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => fail(e.to_string()),
             },
-            "builder_install_trivy" => {
-                let version = args.opt_str("version").ok().flatten().unwrap_or_default();
-                done(
-                    crate::commands::system::install_trivy_core(self.app_ref().cloned(), &self.state, version)
-                        .await
-                        .map(|v| json!({ "installed": v })),
-                )
-            }
-            "compose_env_get" => match args.req_str("file_path") {
-                Ok(path) => {
-                    let env = args.opt_str("env_file").ok().flatten();
-                    let reveal = opt_flag(args, "reveal");
+            "builder_install_trivy" => match args.opt_str("version") {
+                Ok(version) => {
+                    let version = version.unwrap_or_default();
+                    done(
+                        crate::commands::system::install_trivy_core(self.app_ref().cloned(), &self.state, version)
+                            .await
+                            .map(|v| json!({ "installed": v })),
+                    )
+                }
+                Err(e) => fail(e.to_string()),
+            },
+            "compose_env_get" => match (
+                args.req_str("file_path"),
+                args.opt_str("env_file"),
+                args.bool_or("reveal", false),
+            ) {
+                (Ok(path), Ok(env), Ok(reveal)) => {
                     match crate::commands::compose::compose_read_env(path, env).await {
                         Ok(info) => {
                             let values: serde_json::Map<String, serde_json::Value> =
@@ -981,12 +1329,16 @@ impl McpServer {
                         Err(e) => fail(e),
                     }
                 }
-                Err(e) => fail(e.to_string()),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => fail(e.to_string()),
             },
-            "compose_env_set" => match (args.req_str("file_path"), args.req_str_map("set")) {
-                (Ok(path), Ok(set)) => {
-                    let env = args.opt_str("env_file").ok().flatten();
-                    let unset = opt_strings(args, "unset");
+            "compose_env_set" => match (
+                args.req_str("file_path"),
+                args.req_str_map("set"),
+                args.opt_str("env_file"),
+                args.opt_str_vec("unset"),
+            ) {
+                (Ok(path), Ok(set), Ok(env), Ok(unset)) => {
+                    let unset = unset.unwrap_or_default();
                     let set: std::collections::BTreeMap<String, String> = set.into_iter().collect();
                     let res = async {
                         let info = crate::commands::compose::compose_read_env(path.clone(), env.clone()).await?;
@@ -997,7 +1349,7 @@ impl McpServer {
                     .await;
                     done_unit(res)
                 }
-                (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
+                (Err(e), ..) | (_, Err(e), ..) | (_, _, Err(e), _) | (.., Err(e)) => fail(e.to_string()),
             },
             "compose_project_pin" | "compose_project_unpin" => match args.req_str("file_path") {
                 Ok(path) => {
@@ -1006,9 +1358,9 @@ impl McpServer {
                 }
                 Err(e) => fail(e.to_string()),
             },
-            "compose_scan" => match (args.req_str("dir"), args.opt_u64("depth")) {
+            "compose_scan" => match (args.req_str("dir"), args.opt_u32("depth")) {
                 (Ok(dir), Ok(depth)) => done(
-                    crate::commands::compose::compose_scan_core(&dir, depth.map(|d| d.min(6) as u32))
+                    crate::commands::compose::compose_scan_core(&dir, depth.map(|d| d.min(6)))
                         .await,
                 ),
                 (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
@@ -1028,7 +1380,7 @@ impl McpServer {
                     Ok((
                         args.req_str("name")?,
                         args.opt_str("image")?,
-                        args.opt_u64("nodes")?,
+                        args.opt_u32("nodes")?,
                         args.opt_str("config")?,
                     ))
                 })();
@@ -1040,17 +1392,20 @@ impl McpServer {
                             >(v)
                             {
                                 Ok(s) => s,
-                                Err(e) => return fail(format!("spec: {e}")),
+                                Err(e) => return Ok(fail(format!("spec: {e}"))),
                             },
                             None => crate::commands::kind_spec::ClusterSpec::simple(
                                 image,
-                                nodes.map(|n| n as u32),
+                                nodes,
                             ),
                         };
-                        done_unit(
-                            kind::create_kind_cluster_core(state, self.app_ref(), name, spec, config)
-                                .await,
-                        )
+                        match agent_cluster_create_allowed(&spec, config.as_deref()) {
+                            Ok(()) => done_unit(
+                                kind::create_kind_cluster_core(state, self.app_ref(), name, spec, config)
+                                    .await,
+                            ),
+                            Err(e) => fail(e),
+                        }
                     }
                     Err(e) => fail(e.to_string()),
                 }
@@ -1078,7 +1433,7 @@ impl McpServer {
                 let spec = match args.opt_value("spec") {
                     Some(v) => match serde_json::from_value::<crate::commands::kind_spec::ClusterSpec>(v) {
                         Ok(s) => s,
-                        Err(e) => return fail(format!("spec: {e}")),
+                        Err(e) => return Ok(fail(format!("spec: {e}"))),
                     },
                     None => crate::commands::kind_spec::ClusterSpec::default(),
                 };
@@ -1097,13 +1452,12 @@ impl McpServer {
                 Ok(()) => done(crate::commands::kind_registry::registry_status_core(state).await),
                 Err(e) => fail(e),
             },
-            "local_registry_remove" => done_unit(
-                crate::commands::kind_registry::remove_registry_core(
-                    state,
-                    args.bool_or("delete_data", false).unwrap_or(false),
-                )
-                .await,
-            ),
+            "local_registry_remove" => match args.bool_or("delete_data", false) {
+                Ok(delete_data) => done_unit(
+                    crate::commands::kind_registry::remove_registry_core(state, delete_data).await,
+                ),
+                Err(e) => fail(e.to_string()),
+            },
             "local_registry_push" => match args.req_str("image") {
                 Ok(image) => done(
                     crate::commands::kind_registry::push_to_local_registry_core(
@@ -1135,12 +1489,11 @@ impl McpServer {
                 Ok(spec) => done(crate::commands::kind_portforward::start_port_forward_core(self.state.clone(), spec).await),
                 Err(e) => fail(e),
             },
-            "portforward_stop" => match args.req_str("id") {
-                Ok(id) => done_unit(crate::commands::kind_portforward::stop_port_forward_core(
-                    &id,
-                    args.bool_or("forget", false).unwrap_or(false),
-                )),
-                Err(e) => fail(e.to_string()),
+            "portforward_stop" => match (args.req_str("id"), args.bool_or("forget", false)) {
+                (Ok(id), Ok(forget)) => done_unit(
+                    crate::commands::kind_portforward::stop_port_forward_core(&id, forget),
+                ),
+                (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
             },
             "addon_list" => match args.req_str("cluster") {
                 Ok(c) => done(crate::commands::kind_addons::list_cluster_addons_core(state, &c).await),
@@ -1160,17 +1513,16 @@ impl McpServer {
                 Ok(c) => done(crate::commands::kind_addons::list_cluster_ingresses_core(state, &c).await),
                 Err(e) => fail(e.to_string()),
             },
-            "ingress_expose" => match (args.req_str("cluster"), args.req_str("host")) {
-                (Ok(c), Ok(h)) => done_unit(
-                    crate::commands::kind_addons::expose_ingress_host_core(
-                        state,
-                        &c,
-                        &h,
-                        args.bool_or("expose", true).unwrap_or(true),
-                    )
-                    .await,
+            "ingress_expose" => match (
+                args.req_str("cluster"),
+                args.req_str("host"),
+                args.bool_or("expose", true),
+            ) {
+                (Ok(c), Ok(h), Ok(expose)) => done_unit(
+                    crate::commands::kind_addons::expose_ingress_host_core(state, &c, &h, expose)
+                        .await,
                 ),
-                (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => fail(e.to_string()),
             },
             "cluster_link_service" => match camel_args::<crate::commands::kind_links::LinkRequest>(args) {
                 Ok(req) => done(crate::commands::kind_links::link_cluster_service_core(state, req).await),
@@ -1197,7 +1549,17 @@ impl McpServer {
                 Err(e) => fail(e.to_string()),
             },
             "helm_release" => match (args.req_str("cluster"), args.req_str("namespace"), args.req_str("name")) {
-                (Ok(c), Ok(ns), Ok(n)) => done(crate::commands::kind_helm::helm_release_detail_core(state, &c, &ns, &n).await),
+                (Ok(c), Ok(ns), Ok(n)) => done(
+                    crate::commands::kind_helm::helm_release_detail_core(state, &c, &ns, &n)
+                        .await
+                        .map(|mut d| {
+                            d.values = truncate_tail(d.values, MAX_TOOL_TEXT);
+                            d.all_values = truncate_tail(d.all_values, MAX_TOOL_TEXT);
+                            d.manifest = truncate_tail(d.manifest, MAX_TOOL_TEXT);
+                            d.notes = truncate_tail(d.notes, MAX_TOOL_TEXT);
+                            d
+                        }),
+                ),
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => fail(e.to_string()),
             },
             "helm_install" => match camel_args::<crate::commands::kind_helm::HelmInstallRequest>(args) {
@@ -1208,12 +1570,11 @@ impl McpServer {
                 args.req_str("cluster"),
                 args.req_str("namespace"),
                 args.req_str("name"),
-                args.opt_u64("revision"),
+                args.req_u32("revision"),
             ) {
-                (Ok(c), Ok(ns), Ok(n), Ok(Some(r))) => done_unit(
-                    crate::commands::kind_helm::helm_rollback_core(state, &c, &ns, &n, r as u32).await,
+                (Ok(c), Ok(ns), Ok(n), Ok(r)) => done_unit(
+                    crate::commands::kind_helm::helm_rollback_core(state, &c, &ns, &n, r).await,
                 ),
-                (_, _, _, Ok(None)) => fail("missing required argument 'revision'".to_string()),
                 (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => fail(e.to_string()),
             },
             "helm_uninstall" => match (args.req_str("cluster"), args.req_str("namespace"), args.req_str("name")) {
@@ -1230,18 +1591,22 @@ impl McpServer {
                 Err(e) => fail(e.to_string()),
             },
             "helm_repo_update" => done(crate::commands::kind_helm::helm_repo_update().await),
-            "helm_search" => match args.opt_str("query") {
-                Ok(q) => done(
+            "helm_search" => match (args.opt_str("query"), args.bool_or("versions", false)) {
+                (Ok(q), Ok(versions)) => done(
                     crate::commands::kind_helm::helm_search_core(
                         q.as_deref().unwrap_or(""),
-                        args.bool_or("versions", false).unwrap_or(false),
+                        versions,
                     )
                     .await,
                 ),
-                Err(e) => fail(e.to_string()),
+                (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
             },
             "helm_show_values" => match (args.req_str("chart"), args.opt_str("version")) {
-                (Ok(c), Ok(v)) => done(crate::commands::kind_helm::helm_show_values(c, v).await),
+                (Ok(c), Ok(v)) => done(
+                    crate::commands::kind_helm::helm_show_values(c, v)
+                        .await
+                        .map(|text| truncate_tail(text, MAX_TOOL_TEXT)),
+                ),
                 (Err(e), _) | (_, Err(e)) => fail(e.to_string()),
             },
             "cluster_snapshot_list" => match args.opt_str("cluster") {
@@ -1407,17 +1772,19 @@ impl McpServer {
                     args.req_str("namespace"),
                     args.req_str("pod"),
                     args.opt_str("container"),
-                    args.opt_u64("tail"),
+                    args.opt_u32("tail"),
                 ) {
-                    (Ok(cluster), Ok(namespace), Ok(pod), Ok(_container), Ok(tail)) => done(
+                    (Ok(cluster), Ok(namespace), Ok(pod), Ok(container), Ok(tail)) => done(
                         kind::get_pod_logs_core(
                             state,
                             cluster,
                             namespace,
                             pod,
-                            tail.map(|t| t as u32),
+                            tail,
+                            container.as_deref(),
                         )
-                        .await,
+                        .await
+                        .map(|logs| truncate_tail(logs, MAX_TOOL_TEXT)),
                     ),
                     (Err(e), _, _, _, _)
                     | (_, Err(e), _, _, _)
@@ -1461,29 +1828,30 @@ impl McpServer {
                 }
             }
             "cluster_scale_workload" => {
+                let replicas = args
+                    .req_u32("replicas")
+                    .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
                 match (
                     args.req_str("cluster"),
                     args.req_str("kind"),
                     args.req_str("namespace"),
                     args.req_str("name"),
-                    args.opt_u64("replicas"),
                 ) {
-                    (Ok(cluster), Ok(kind), Ok(namespace), Ok(name), Ok(replicas)) => done_unit(
+                    (Ok(cluster), Ok(kind), Ok(namespace), Ok(name)) => done_unit(
                         kind::scale_workload_core(
                             state,
                             cluster,
                             kind,
                             namespace,
                             name,
-                            replicas.unwrap_or(1) as u32,
+                            replicas,
                         )
                         .await,
                     ),
-                    (Err(e), _, _, _, _)
-                    | (_, Err(e), _, _, _)
-                    | (_, _, Err(e), _, _)
-                    | (_, _, _, Err(e), _)
-                    | (_, _, _, _, Err(e)) => fail(e.to_string()),
+                    (Err(e), _, _, _)
+                    | (_, Err(e), _, _)
+                    | (_, _, Err(e), _)
+                    | (_, _, _, Err(e)) => fail(e.to_string()),
                 }
             }
             "cluster_delete_pod" => {
@@ -1537,7 +1905,7 @@ impl McpServer {
                         args.req_str("namespace")?,
                         args.opt_str("selector")?,
                         args.opt_str("workload_kind")?.zip(args.opt_str("workload_name")?),
-                        args.opt_u64("tail")?.map(|t| t.min(u32::MAX as u64) as u32),
+                        args.opt_u32("tail")?,
                         args.opt_str("since_time")?,
                     ))
                 })();
@@ -1546,7 +1914,11 @@ impl McpServer {
                         kind_access::get_selector_logs_core(
                             state, &cluster, &ns, selector, workload, tail, since,
                         )
-                        .await,
+                        .await
+                        .map(|mut res| {
+                            res.lines = truncate_tail(res.lines, MAX_TOOL_TEXT);
+                            res
+                        }),
                     ),
                     Err(e) => fail(e.to_string()),
                 }
@@ -1617,8 +1989,11 @@ impl McpServer {
             // ------------------------------------------------ registries
             "registry_list" => done(self.list_registries().await),
             "registry_test" => match args.opt_value("input") {
-                Some(v) => match serde_json::from_value(v) {
-                    Ok(input) => done(crate::commands::registries::test_registry_auth(input).await),
+                Some(v) => match serde_json::from_value::<crate::commands::registries::RegistryInput>(v) {
+                    Ok(input) => done(
+                        crate::commands::registries::test_registry_auth_core(&self.state, input)
+                            .await,
+                    ),
                     Err(e) => fail(format!("argument 'input' is not a registry login: {e}")),
                 },
                 None => fail("missing required argument 'input'"),
@@ -1678,7 +2053,8 @@ impl McpServer {
                 "tool '{other}' is advertised but has no handler — this is a bug in \
                  hsx2dock; please report it"
             )),
-        }
+        };
+        Ok(result)
     }
 }
 
@@ -1813,11 +2189,139 @@ impl McpServer {
         crate::commands::system::patch_app_config_core(&self.state, map).await
     }
 
+    /// In standalone stdio mode (`self.app.is_none()`), reloads the full
+    /// persisted `AppConfig` from disk so GUI changes (endpoints, registries,
+    /// groups, compose projects, MCP flags) are visible to subsequent reads
+    /// and not overwritten by subsequent writes.
+    async fn sync_from_disk_if_stdio(&self) {
+        if self.app.is_some() {
+            return;
+        }
+        let Some(path) = AppConfig::config_path().filter(|p| p.exists()) else {
+            return;
+        };
+        let Ok(disk) = AppConfig::load_from(&path).await else {
+            return;
+        };
+        let endpoint_changed = {
+            let mut cfg = self.state.config.write().await;
+            let changed = cfg.active_endpoint != disk.active_endpoint
+                || cfg.endpoints != disk.endpoints;
+            if cfg.cli_mode != disk.cli_mode {
+                crate::docker::engine::set_cli_mode(&disk.cli_mode);
+            }
+            if cfg.registries != disk.registries {
+                crate::docker::engine::set_insecure_registries(
+                    crate::commands::registries::insecure_registry_hosts(&disk.registries),
+                );
+            }
+            self.state.set_close_to_tray(disk.close_to_tray);
+            *cfg = disk;
+            changed
+        };
+        if endpoint_changed {
+            self.state.invalidate_client();
+        }
+    }
+
+    fn builder_dir() -> PathBuf {
+        dirs::data_dir()
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join(crate::migrate::APP_DIR)
+            .join("builder")
+    }
+
+    async fn load_builder_projects(
+        &self,
+    ) -> Result<Vec<crate::commands::builder::BuildProject>, String> {
+        if self.app.is_none() {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct DiskBuilderState {
+                projects: Vec<crate::commands::builder::BuildProject>,
+            }
+            let path = Self::builder_dir().join("state.json");
+            if let Ok(bytes) = tokio::fs::read(&path).await {
+                if let Ok(mut parsed) = serde_json::from_slice::<DiskBuilderState>(&bytes) {
+                    parsed
+                        .projects
+                        .sort_by_key(|p| p.name.to_lowercase());
+                    return Ok(parsed.projects);
+                }
+            }
+        }
+        crate::commands::builder::builder_list_projects().await
+    }
+
+    async fn find_builder_project(
+        &self,
+        key: &str,
+    ) -> Option<crate::commands::builder::BuildProject> {
+        if self.app.is_none() {
+            if let Ok(projects) = self.load_builder_projects().await {
+                return projects
+                    .iter()
+                    .find(|p| p.id == key)
+                    .or_else(|| {
+                        projects
+                            .iter()
+                            .find(|p| p.name.eq_ignore_ascii_case(key))
+                    })
+                    .cloned();
+            }
+        }
+        crate::commands::builder::find_project(key)
+    }
+
+    async fn load_builder_runs(
+        &self,
+        project_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::commands::builder::BuildRun>, String> {
+        if self.app.is_none() {
+            let mut out = Vec::new();
+            if let Ok(status) = crate::commands::builder::status_core(self.state.clone()).await {
+                let mut active: Vec<_> = status
+                    .active
+                    .into_iter()
+                    .filter(|r| project_id.is_none_or(|p| r.project_id == p))
+                    .collect();
+                active.sort_by_key(|r| std::cmp::Reverse(r.queued_at));
+                out.extend(active);
+            }
+            let path = Self::builder_dir().join("runs.json");
+            if let Ok(bytes) = tokio::fs::read(&path).await {
+                if let Ok(history) =
+                    serde_json::from_slice::<Vec<crate::commands::builder::BuildRun>>(&bytes)
+                {
+                    for r in history {
+                        if project_id.is_none_or(|p| r.project_id == p)
+                            && !out.iter().any(|a| a.id == r.id)
+                        {
+                            out.push(r);
+                        }
+                    }
+                    out.truncate(limit.max(1));
+                    return Ok(out);
+                }
+            }
+        }
+        crate::commands::builder::builder_list_runs(
+            project_id.map(str::to_string),
+            Some(limit),
+        )
+        .await
+    }
+
     /// The user's MCP settings as saved on disk, copied into this process's
     /// config. The stdio server is its own process and loaded the config once;
     /// a switch the user flips in the app must reach it on the next call. An
     /// unreadable file leaves memory as it is.
     async fn sync_mcp_settings_from_disk(&self) {
+        if self.app.is_none() {
+            self.sync_from_disk_if_stdio().await;
+            return;
+        }
         let Some(path) = AppConfig::config_path().filter(|p| p.exists()) else {
             return;
         };
@@ -1933,20 +2437,15 @@ impl McpServer {
     }
 
     async fn remove_container(&self, id: &str, force: bool) -> Result<(), String> {
-        let client = self.state.get_client().await?;
-        client
-            .remove_container(id, force)
-            .await
-            .map_err(|e| e.to_string())
+        crate::commands::containers::remove_container_core(&self.state, id, force).await
     }
 
-    async fn run_container(&self, config: RunConfig) -> Result<(), String> {
+    async fn run_container(&self, config: RunConfig) -> Result<String, String> {
         config.validate().map_err(|e| e.to_string())?;
         let client = self.state.get_client().await?;
         client
             .create_container(&config, true)
             .await
-            .map(|_| ())
             .map_err(|e| e.to_string())
     }
 
@@ -2059,16 +2558,8 @@ impl McpServer {
             .map_err(|e| e.to_string())?
             .filter(|d| !d.trim().is_empty())
             .unwrap_or_else(|| "local".to_string());
-        let driver_opts = match args.opt_value("driver_opts") {
-            Some(v) => serde_json::from_value(v)
-                .map_err(|e| format!("argument 'driver_opts' must be a string map: {e}"))?,
-            None => Default::default(),
-        };
-        let labels = match args.opt_value("labels") {
-            Some(v) => serde_json::from_value(v)
-                .map_err(|e| format!("argument 'labels' must be a string map: {e}"))?,
-            None => Default::default(),
-        };
+        let driver_opts = args.req_str_map("driver_opts").map_err(|e| e.to_string())?;
+        let labels = args.req_str_map("labels").map_err(|e| e.to_string())?;
         let client = self.state.get_client().await?;
         client
             .create_volume(&name, &driver, driver_opts, labels)
@@ -2087,13 +2578,9 @@ impl McpServer {
         let gateway = args.opt_str("gateway").map_err(|e| e.to_string())?;
         let internal = args.bool_or("internal", false).map_err(|e| e.to_string())?;
         let attachable = args
-            .bool_or("attachable", true)
+            .bool_or("attachable", false)
             .map_err(|e| e.to_string())?;
-        let labels = match args.opt_value("labels") {
-            Some(v) => serde_json::from_value(v)
-                .map_err(|e| format!("argument 'labels' must be a string map: {e}"))?,
-            None => Default::default(),
-        };
+        let labels = args.req_str_map("labels").map_err(|e| e.to_string())?;
         let client = self.state.get_client().await?;
         client
             .create_network(
@@ -2171,7 +2658,7 @@ impl McpServer {
             "hsx2dock://guide" => Some(super::INSTRUCTIONS.to_string()),
             "hsx2dock://tool-catalogue" => {
                 let tools: Vec<Value> = super::tools::catalogue()
-                    .into_iter()
+                    .iter()
                     .map(|t| {
                         json!({
                             "name": t.name,
@@ -2328,7 +2815,7 @@ mod tests {
 
 #[cfg(test)]
 mod agent_path_tests {
-    use super::agent_path_allowed_in;
+    use super::*;
 
     #[test]
     fn credential_and_system_dirs_are_refused_but_projects_are_not() {
@@ -2344,6 +2831,9 @@ mod agent_path_tests {
         let h = Some(home.as_path());
 
         assert!(agent_path_allowed_in(&project, h).is_ok());
+        assert!(agent_path_allowed_in(Path::new("~/code/app"), h).is_ok());
+        assert!(agent_path_allowed_in(Path::new("~/.ssh"), h).is_err(), "tilde credentials");
+        assert!(agent_path_allowed_in(Path::new("~"), h).is_err(), "tilde home is too broad");
         assert!(agent_path_allowed_in(&ssh, h).is_err(), "credentials dir");
         assert!(agent_path_allowed_in(&link, h).is_err(), "symlink into credentials");
         assert!(agent_path_allowed_in(&home, h).is_err(), "home itself is too broad");
@@ -2351,7 +2841,58 @@ mod agent_path_tests {
         assert!(agent_path_allowed_in(std::path::Path::new("/"), h).is_err());
         assert!(agent_path_allowed_in(std::path::Path::new("/etc"), h).is_err());
         assert!(agent_path_allowed_in(&home.join("missing"), h).is_err());
+
+        // Write sandbox checks parent/ancestor for new targets and existing symlinks.
+        assert!(agent_write_path_allowed_in(&project.join("sbom.json"), h).is_ok());
+        assert!(agent_write_path_allowed_in(Path::new("~/.ssh/id_rsa"), h).is_err());
+        assert!(agent_write_path_allowed_in(&home.join("sbom.json"), h).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bind_mounts_and_cluster_mounts_enforce_sandbox() {
+        let mut cfg = RunConfig {
+            image: "alpine".into(),
+            ..Default::default()
+        };
+        cfg.volumes.push(crate::docker::models::VolumeMount {
+            kind: MountKind::Bind,
+            source: "/etc".into(),
+            target: "/host-etc".into(),
+            read_only: true,
+        });
+        assert!(agent_run_config_allowed(&cfg).is_err());
+
+        let mut spec = crate::commands::kind_spec::ClusterSpec::default();
+        spec.mounts.push(crate::commands::kind_spec::HostMount {
+            host_path: "/etc".into(),
+            container_path: "/host-etc".into(),
+            read_only: true,
+        });
+        assert!(agent_cluster_create_allowed(&spec, None).is_err());
+
+        let yaml = "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n- role: control-plane\n  extraMounts:\n  - hostPath: /etc\n    containerPath: /host-etc\n";
+        assert!(
+            agent_cluster_create_allowed(&crate::commands::kind_spec::ClusterSpec::default(), Some(yaml))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn build_projects_forbid_env_secrets_and_ssh_in_mcp() {
+        let mut p = crate::commands::builder::BuildProject {
+            ssh: true,
+            ..Default::default()
+        };
+        assert!(agent_project_paths_allowed(&p).is_err());
+
+        p.ssh = false;
+        p.secrets.push(crate::commands::builder::BuildSecret {
+            id: "tok".into(),
+            source: "env".into(),
+            value: "HOME".into(),
+        });
+        assert!(agent_project_paths_allowed(&p).is_err());
     }
 }
 

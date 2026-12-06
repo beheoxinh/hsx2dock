@@ -40,7 +40,7 @@ const CopyBlock: React.FC<{
   };
 
   return (
-    <div className="rounded-xl border border-zinc-800/80 bg-zinc-950/70 overflow-hidden">
+    <div className="rounded-none border border-zinc-800/80 bg-zinc-950/70 overflow-hidden">
       <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-zinc-800/70">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
           {label}
@@ -71,7 +71,7 @@ const AccessBadge: React.FC<{ access: string }> = ({ access }) => {
   };
   return (
     <span
-      className={`px-1.5 py-0.5 rounded-md border text-[10px] font-semibold uppercase tracking-wide ${
+      className={`px-1.5 py-0.5 rounded-none border text-[10px] font-semibold uppercase tracking-wide ${
         styles[access] ?? styles.write
       }`}
     >
@@ -89,7 +89,7 @@ const Section: React.FC<{
 }> = ({ icon: Icon, title, subtitle, children }) => (
   <Card className="space-y-4">
     <div className="flex items-start gap-3">
-      <div className="w-9 h-9 shrink-0 rounded-xl bg-blue-500/10 border border-blue-500/20 flex items-center justify-center text-blue-400">
+      <div className="w-9 h-9 shrink-0 rounded-none bg-blue-500/10 border border-blue-500/20 flex items-center justify-center text-blue-400">
         <Icon className="w-4 h-4" />
       </div>
       <div className="min-w-0">
@@ -109,6 +109,8 @@ export const McpPage: React.FC = () => {
   const [prompts, setPrompts] = useState<McpPromptInfo[]>([]);
   const [token, setToken] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [portInput, setPortInput] = useState("45123");
+  const [bindError, setBindError] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const [showAllTools, setShowAllTools] = useState(false);
 
@@ -121,6 +123,10 @@ export const McpPage: React.FC = () => {
         api.mcpPrompts(),
       ]);
       setStatus(s);
+      setPortInput(String(s.port));
+      if (s.running) {
+        setBindError(null);
+      }
       setTools(t);
       setResources(r);
       setPrompts(p);
@@ -140,14 +146,58 @@ export const McpPage: React.FC = () => {
   const toggleEnabled = async (next: boolean) => {
     try {
       setBusy(true);
+      setBindError(null);
       const s = await api.mcpSetEnabled(next);
       setStatus(s);
+      setPortInput(String(s.port));
       toastSuccess(
         next ? "MCP HTTP server enabled" : "MCP HTTP server disabled",
         next ? s.url : "The stdio binary keeps working."
       );
     } catch (e) {
-      toastError("Could not change the MCP server", String(e));
+      const msg = String(e);
+      setBindError(msg);
+      toastError("Could not change the MCP server", msg);
+      try {
+        const s = await api.mcpStatus();
+        setStatus(s);
+        setPortInput(String(s.port));
+      } catch {
+        // Keep the existing status if refresh also fails.
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const savePort = async () => {
+    const trimmed = portInput.trim();
+    const parsed = Number(trimmed);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      toastError("Invalid port", "Enter a TCP port between 1 and 65535.");
+      return;
+    }
+    try {
+      setBusy(true);
+      setBindError(null);
+      const s = await api.mcpSetEnabled(!!status?.enabled, parsed);
+      setStatus(s);
+      setPortInput(String(s.port));
+      toastSuccess(
+        "MCP port updated",
+        s.running ? `Listening on ${s.url}` : `Saved port ${s.port} (HTTP server stopped).`
+      );
+    } catch (e) {
+      const msg = String(e);
+      setBindError(msg);
+      toastError("Could not bind MCP HTTP port", msg);
+      try {
+        const s = await api.mcpStatus();
+        setStatus(s);
+        setPortInput(String(s.port));
+      } catch {
+        // Keep the existing status if refresh also fails.
+      }
     } finally {
       setBusy(false);
     }
@@ -216,29 +266,44 @@ export const McpPage: React.FC = () => {
   }, [tools, filter]);
 
   const stdioPath = status?.stdioPath || "hsx2dock-mcp";
+  const shellQuote = (value: string) =>
+    /^[A-Za-z0-9_./:@%+=,-]+$/.test(value)
+      ? value
+      : `'${value.replace(/'/g, `'\\''`)}'`;
+  const quotedStdioPath = shellQuote(stdioPath);
+  const effectivePort = status?.port ?? 45123;
+  const httpUrl = status?.url || `http://127.0.0.1:${effectivePort}/mcp`;
 
   const claudeCodeSnippet = `# Claude Code — register the app's MCP server (stdio)
-claude mcp add hsx2dock -- ${stdioPath}`;
+claude mcp add hsx2dock -- ${quotedStdioPath}`;
 
-  const desktopSnippet = `{
-  "mcpServers": {
-    "hsx2dock": {
-      "command": "${stdioPath}"
-    }
-  }
-}`;
+  const desktopSnippet = JSON.stringify(
+    {
+      mcpServers: {
+        hsx2dock: {
+          command: stdioPath,
+        },
+      },
+    },
+    null,
+    2
+  );
 
-  const httpSnippet = `{
-  "mcpServers": {
-    "hsx2dock": {
-      "type": "http",
-      "url": "${status?.url || "http://127.0.0.1:45123/mcp"}",
-      "headers": {
-        "Authorization": "Bearer ${token ?? "<token>"}"
-      }
-    }
-  }
-}`;
+  const httpSnippet = JSON.stringify(
+    {
+      mcpServers: {
+        hsx2dock: {
+          type: "http",
+          url: httpUrl,
+          headers: {
+            Authorization: `Bearer ${token ?? "<token>"}`,
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
 
   const skillPrompt = `You have the Hsx2Dock MCP server connected. It is the control
 plane for the rootless Docker engine on this machine: containers, images,
@@ -252,18 +317,23 @@ Operating rules:
 2. Read before you write. Every list/get/inspect tool is read-only and cheap.
    Never guess an id, name, or port — fetch it.
 3. Tools marked engine_only are refused while a remote endpoint is active. That
-   is deliberate: they touch the bundled engine's own files. Call endpoint_list
-   and endpoint_set_active to switch back before retrying.
-4. Destructive tools (remove_*, prune_*, *_delete_*, engine_repair) cannot be
+   is deliberate: they act on the bundled engine's socket, compose CLI, or local
+   kind clusters. Call endpoint_list and endpoint_set_active to switch back
+   before retrying.
+4. Destructive tools (remove_*, prune_*, *_delete*, container_run, group_save,
+   compose_up, compose_service_action, builder_export_sbom, helm_install,
+   helm_rollback, helm_repo_remove, etc.) require confirm: true and cannot be
    undone. Confirm the exact target with a read first, and state what you are
-   about to remove.
-5. Long operations (image_pull, image_build, compose_up, cluster_create) return
-   as soon as they are accepted. Poll the matching *_list tool for progress
-   instead of assuming success.
+   about to change or remove.
+5. Long operations (image_pull, image_push, image_build, compose_up,
+   cluster_create, storage_migrate_data_root) run synchronously and return once
+   complete (builder_start queues immediately unless wait: true). Follow up with
+   the matching *_list or builder_logs tool to verify the resulting state.
 6. An error message is the engine's own wording. Report it as-is rather than
    paraphrasing it into something more or less severe.
-7. Prefer the narrowest tool that answers the question. container_list with a
-   filter beats inspecting every container one by one.
+7. Prefer the narrowest tool that answers the question. container_logs with a
+   small tail beats container_inspect for log checks, and cluster_summary beats
+   polling every Kubernetes resource individually.
 
 Read hsx2dock://guide for the full tool reference, and use the built-in prompts
 (diagnose-engine, container-health, cluster-audit, plan-environment) when the
@@ -292,11 +362,11 @@ user's request matches one of those jobs.`;
         subtitle="stdio needs no setup and no network. HTTP is opt-in and stays on loopback."
       >
         <div className="grid gap-4 md:grid-cols-2">
-          <div className="rounded-xl border border-zinc-800/80 bg-zinc-950/50 p-4 space-y-3">
+          <div className="rounded-none border border-zinc-800/80 bg-zinc-950/50 p-4 space-y-3">
             <div className="flex items-center gap-2">
               <Terminal className="w-4 h-4 text-emerald-400" />
               <span className="font-medium text-white text-sm">stdio binary</span>
-              <span className="px-1.5 py-0.5 rounded-md border border-emerald-500/30 bg-emerald-500/15 text-emerald-400 text-[10px] font-semibold uppercase">
+              <span className="px-1.5 py-0.5 rounded-none border border-emerald-500/30 bg-emerald-500/15 text-emerald-400 text-[10px] font-semibold uppercase">
                 recommended
               </span>
             </div>
@@ -304,16 +374,16 @@ user's request matches one of those jobs.`;
               Launched by the agent itself; no port, no token, no listener. The process
               that owns the pipe is the only thing that can call a tool.
             </p>
-            <CopyBlock label="Binary" body={`$ ${stdioPath}`} />
+            <CopyBlock label="Binary" body={`$ ${quotedStdioPath}`} />
           </div>
 
-          <div className="rounded-xl border border-zinc-800/80 bg-zinc-950/50 p-4 space-y-3">
+          <div className="rounded-none border border-zinc-800/80 bg-zinc-950/50 p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Globe className="w-4 h-4 text-blue-400" />
                 <span className="font-medium text-white text-sm">Loopback HTTP</span>
                 <span
-                  className={`px-1.5 py-0.5 rounded-md border text-[10px] font-semibold uppercase ${
+                  className={`px-1.5 py-0.5 rounded-none border text-[10px] font-semibold uppercase ${
                     status?.running
                       ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-400"
                       : "border-zinc-700 bg-zinc-800/60 text-zinc-400"
@@ -330,14 +400,45 @@ user's request matches one of those jobs.`;
               />
             </div>
             <p className="text-xs text-zinc-400">
-              Binds <span className="font-mono text-zinc-300">127.0.0.1:{status?.port ?? "—"}</span>{" "}
+              Binds <span className="font-mono text-zinc-300">127.0.0.1:{status?.port ?? 45123}</span>{" "}
               only, and every request must carry the bearer token. Use it for agents that
               cannot spawn a child process.
             </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="text-xs text-zinc-400" htmlFor="mcp-port-input">
+                Port
+              </label>
+              <input
+                id="mcp-port-input"
+                type="number"
+                min={1}
+                max={65535}
+                value={portInput}
+                onChange={(e) => setPortInput(e.target.value)}
+                disabled={busy}
+                aria-label="MCP HTTP port"
+                className="w-28 rounded-none border border-zinc-800 bg-zinc-950/70 px-2.5 py-1.5 text-xs font-mono text-zinc-200 focus:outline-none focus:border-blue-500/50"
+              />
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={savePort}
+                disabled={busy || portInput.trim() === String(status?.port ?? 45123)}
+              >
+                Save port
+              </Button>
+            </div>
+            {(bindError || (status?.enabled && !status?.running)) && (
+              <div className="rounded-none border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                {bindError
+                  ? `HTTP listener bind failed: ${bindError}`
+                  : `HTTP server is enabled on 127.0.0.1:${status?.port ?? 45123} but is not listening (port may be in use). Choose another port and save.`}
+              </div>
+            )}
             {status?.running && <CopyBlock label="Endpoint" body={status.url} />}
           </div>
 
-          <div className="rounded-xl border border-zinc-800/80 bg-zinc-950/50 p-4 space-y-3">
+          <div className="rounded-none border border-zinc-800/80 bg-zinc-950/50 p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <span className="font-medium text-white text-sm">Read-only mode</span>
               <Switch
@@ -455,7 +556,7 @@ user's request matches one of those jobs.`;
           ].map((r) => (
             <div
               key={r.access}
-              className="rounded-xl border border-zinc-800/80 bg-zinc-950/50 p-3 space-y-2"
+              className="rounded-none border border-zinc-800/80 bg-zinc-950/50 p-3 space-y-2"
             >
               <AccessBadge access={r.access} />
               <p className="text-xs text-zinc-400">{r.detail}</p>
@@ -487,7 +588,7 @@ user's request matches one of those jobs.`;
           onChange={(e) => setFilter(e.target.value)}
           placeholder="Filter by name, title, or description…"
           aria-label="Filter tools"
-          className="w-full rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-sm text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-blue-500/50"
+          className="w-full rounded-none border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-sm text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-blue-500/50"
         />
 
         <div className="space-y-4">
@@ -496,14 +597,14 @@ user's request matches one of those jobs.`;
               <h4 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                 {prefix} · {items.length}
               </h4>
-              <div className="rounded-xl border border-zinc-800/80 divide-y divide-zinc-800/60 overflow-hidden">
+              <div className="rounded-none border border-zinc-800/80 divide-y divide-zinc-800/60 overflow-hidden">
                 {items.map((t) => (
                   <div key={t.name} className="px-3 py-2 hover:bg-zinc-900/40">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono text-[12px] text-zinc-100">{t.name}</span>
                       <AccessBadge access={t.access} />
                       {t.engineOnly && (
-                        <span className="px-1.5 py-0.5 rounded-md border border-fuchsia-500/30 bg-fuchsia-500/15 text-fuchsia-300 text-[10px] font-semibold uppercase">
+                        <span className="px-1.5 py-0.5 rounded-none border border-fuchsia-500/30 bg-fuchsia-500/15 text-fuchsia-300 text-[10px] font-semibold uppercase">
                           local engine only
                         </span>
                       )}
@@ -530,7 +631,7 @@ user's request matches one of those jobs.`;
           title={`Resources (${resources.length})`}
           subtitle="Read-only JSON and markdown an agent can pull instead of calling tools."
         >
-          <div className="rounded-xl border border-zinc-800/80 divide-y divide-zinc-800/60 overflow-hidden">
+          <div className="rounded-none border border-zinc-800/80 divide-y divide-zinc-800/60 overflow-hidden">
             {resources.map((r) => (
               <div key={r.uri} className="px-3 py-2 hover:bg-zinc-900/40">
                 <span className="font-mono text-[12px] text-zinc-100 break-all">{r.uri}</span>
@@ -545,7 +646,7 @@ user's request matches one of those jobs.`;
           title={`Prompts (${prompts.length})`}
           subtitle="Ready-made briefs for the jobs this app exists to do."
         >
-          <div className="rounded-xl border border-zinc-800/80 divide-y divide-zinc-800/60 overflow-hidden">
+          <div className="rounded-none border border-zinc-800/80 divide-y divide-zinc-800/60 overflow-hidden">
             {prompts.map((p) => (
               <div key={p.name} className="px-3 py-2 hover:bg-zinc-900/40">
                 <div className="flex flex-wrap items-center gap-2">
@@ -554,7 +655,7 @@ user's request matches one of those jobs.`;
                     <span
                       key={a.name}
                       title={a.description}
-                      className="px-1.5 py-0.5 rounded-md border border-zinc-700 bg-zinc-800/60 text-zinc-400 text-[10px] font-mono"
+                      className="px-1.5 py-0.5 rounded-none border border-zinc-700 bg-zinc-800/60 text-zinc-400 text-[10px] font-mono"
                     >
                       {a.name}
                       {a.required ? "" : "?"}

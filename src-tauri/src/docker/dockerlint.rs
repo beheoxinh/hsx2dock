@@ -34,6 +34,60 @@ struct Instr {
     args: String,
 }
 
+/// Finds an unquoted `<<` / `<<-` heredoc marker (not `<<<`).
+fn find_heredoc_marker(line: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\\' => {
+                    i += 2;
+                    continue;
+                }
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'<' if i + 1 < bytes.len() && bytes[i + 1] == b'<' => {
+                    if i + 2 < bytes.len() && bytes[i + 2] == b'<' {
+                        i += 3;
+                        continue;
+                    }
+                    let after = line[i + 2..].trim_start_matches('-').trim_start();
+                    let after = after
+                        .strip_prefix('\'')
+                        .or_else(|| after.strip_prefix('"'))
+                        .unwrap_or(after);
+                    let marker: String = after
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !marker.is_empty() {
+                        return Some(marker);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn instructions(text: &str) -> Vec<Instr> {
     let mut out = Vec::new();
     let mut current = String::new();
@@ -65,16 +119,8 @@ fn instructions(text: &str) -> Vec<Instr> {
         }
         current.push_str(t);
         let full = std::mem::take(&mut current);
-        if let Some(pos) = full.find("<<") {
-            let marker: String = full[pos + 2..]
-                .trim_start_matches('-')
-                .trim_matches(|c| c == '"' || c == '\'')
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if !marker.is_empty() && !full[..pos].contains("echo") {
-                heredoc = Some(marker);
-            }
+        if let Some(marker) = find_heredoc_marker(&full) {
+            heredoc = Some(marker);
         }
         let (kw, args) = match full.split_once(char::is_whitespace) {
             Some((k, a)) => (k.to_string(), a.trim().to_string()),
@@ -136,6 +182,67 @@ fn is_json_form(args: &str) -> bool {
     a.starts_with('[') && a.ends_with(']') && serde_json::from_str::<Vec<String>>(a).is_ok()
 }
 
+/// Splits `s` into shell-like words, keeping quoted spans intact.
+fn shell_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+        } else if in_double {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if c == '"' {
+                in_double = false;
+            } else {
+                cur.push(c);
+            }
+        } else {
+            match c {
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(c),
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn is_env_assign(w: &str) -> bool {
+    w.split_once('=')
+        .is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+fn is_apt_yes_flag(w: &str) -> bool {
+    matches!(w, "--yes" | "--assume-yes")
+        || (w.starts_with('-')
+            && !w.starts_with("--")
+            && w[1..].contains('y')
+            && w[1..].chars().all(|c| c.is_ascii_alphabetic()))
+}
+
 /// Lint a Dockerfile. Issues are sorted by line.
 pub fn lint(text: &str) -> Vec<LintIssue> {
     let ins = instructions(text);
@@ -151,6 +258,13 @@ pub fn lint(text: &str) -> Vec<LintIssue> {
             Severity::Error,
             "DL0002",
             "The first instruction must be FROM (only ARG may come before it)",
+        ),
+        None => issue(
+            &mut v,
+            ins.first().map(|i| i.line).unwrap_or(1),
+            Severity::Error,
+            "DL0002",
+            "The Dockerfile must contain at least one FROM instruction",
         ),
         _ => {}
     }
@@ -187,6 +301,8 @@ pub fn lint(text: &str) -> Vec<LintIssue> {
                 cmd_count = 0;
                 entry_count = 0;
                 workdir_set = false;
+                last_user = None;
+                has_pipefail_shell = false;
                 let (_, rest) = without_flags(&i.args);
                 let Some(image) = rest.first().copied() else {
                     issue(&mut v, i.line, Severity::Error, "DL0004", "FROM needs an image");
@@ -273,10 +389,22 @@ pub fn lint(text: &str) -> Vec<LintIssue> {
                 }
             }
             "ENV" | "ARG" => {
-                let name = i.args.split(['=', ' ']).next().unwrap_or_default().to_uppercase();
                 const SECRETY: &[&str] = &["PASSWORD", "PASSWD", "SECRET", "TOKEN", "API_KEY", "PRIVATE_KEY", "ACCESS_KEY"];
-                if SECRETY.iter().any(|s| name.contains(s)) {
-                    issue(&mut v, i.line, Severity::Warning, "DL3062", format!("'{name}' looks like a secret; {kw} values stay in the image history — use a build secret (--secret) instead"));
+                let words = shell_words(&i.args);
+                let keys: Vec<&str> = if kw == "ENV" && !words.first().is_some_and(|w| w.contains('=')) {
+                    words.first().map(|w| w.as_str()).into_iter().collect()
+                } else {
+                    words
+                        .iter()
+                        .filter_map(|w| w.split('=').next())
+                        .filter(|k| !k.is_empty())
+                        .collect()
+                };
+                for raw_name in keys {
+                    let name = raw_name.to_uppercase();
+                    if SECRETY.iter().any(|s| name.contains(s)) {
+                        issue(&mut v, i.line, Severity::Warning, "DL3062", format!("'{name}' looks like a secret; {kw} values stay in the image history — use a build secret (--secret) instead"));
+                    }
                 }
             }
             "EXPOSE" => {
@@ -304,6 +432,10 @@ pub fn lint(text: &str) -> Vec<LintIssue> {
                 }
                 let mut apt_installs = false;
                 for c in &cmds {
+                    let mut c: &[&str] = c;
+                    while c.first().is_some_and(|w| is_env_assign(w)) {
+                        c = &c[1..];
+                    }
                     let w0 = c.first().copied().unwrap_or_default();
                     match w0 {
                         "sudo" => issue(&mut v, i.line, Severity::Error, "DL3004", "Do not use sudo; switch with USER instead"),
@@ -311,12 +443,15 @@ pub fn lint(text: &str) -> Vec<LintIssue> {
                         "apt" => issue(&mut v, i.line, Severity::Warning, "DL3027", "Use apt-get or apt-cache instead of apt in scripts"),
                         _ => {}
                     }
-                    // Look past `sudo` for the package-manager checks.
-                    let c: &[&str] = if w0 == "sudo" { &c[1..] } else { c };
+                    // Look past `sudo` (and any env vars after it) for the package-manager checks.
+                    let mut c: &[&str] = if w0 == "sudo" { &c[1..] } else { c };
+                    while c.first().is_some_and(|w| is_env_assign(w)) {
+                        c = &c[1..];
+                    }
                     let w0 = c.first().copied().unwrap_or_default();
                     if w0 == "apt-get" && c.contains(&"install") {
                         apt_installs = true;
-                        if !c.iter().any(|w| matches!(*w, "-y" | "--yes" | "-qy" | "-yq" | "--assume-yes")) {
+                        if !c.iter().any(|w| is_apt_yes_flag(w)) {
                             issue(&mut v, i.line, Severity::Warning, "DL3014", "Use `apt-get install -y` so the build cannot stop at a prompt");
                         }
                         if !c.contains(&"--no-install-recommends") {

@@ -35,7 +35,7 @@ interface BuilderPageProps {
   onOpenSettings?: () => void;
 }
 
-const PARALLEL_CHOICES = [1, 2, 3, 4];
+const PARALLEL_CHOICES = [1, 2, 3, 4, 5, 6, 7, 8];
 
 type DialogState = { mode: "new" } | { mode: "edit"; project: BuildProject } | null;
 

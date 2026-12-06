@@ -119,24 +119,18 @@ pub fn notify_kind_event(app: &AppHandle, created: bool, name: &str) {
 /// a hang. Gated by Settings → Notifications → "Hidden to tray" like every
 /// other category; the tray Quit path is what stops the app.
 pub fn notify_hidden_to_tray(app: &AppHandle) {
-    let enabled = app
-        .try_state::<std::sync::Arc<AppState>>()
-        .and_then(|state| {
-            state
-                .config
-                .try_read()
-                .ok()
-                .map(|cfg| cfg.notifications.tray_hidden)
-        })
-        .unwrap_or(true);
-    if !enabled {
-        return;
-    }
-    record_notice(
-        app,
-        "Hsx2Dock is still running",
-        "The window is in the tray and the engine keeps running. Click the tray icon to reopen, or Quit there to stop everything.",
-    );
+    let app = app.clone();
+    crate::runtime::spawn(async move {
+        let prefs = notification_prefs(&app).await;
+        if !prefs.tray_hidden {
+            return;
+        }
+        record_notice(
+            &app,
+            "Hsx2Dock is still running",
+            "The window is in the tray and the engine keeps running. Click the tray icon to reopen, or Quit there to stop everything.",
+        );
+    });
 }
 
 struct MonitorCtx {
@@ -623,11 +617,23 @@ struct TransferEvt {
     error: Option<String>,
 }
 
+fn should_notify_engine_state(prev: Option<&DaemonState>, next: &DaemonState) -> bool {
+    if prev == Some(next) {
+        return false;
+    }
+    match next {
+        DaemonState::Running | DaemonState::Error(_) => true,
+        // Avoid firing a spurious "Engine stopped" toast on boot baseline (`None -> Stopped`).
+        DaemonState::Stopped => prev.is_some(),
+        _ => false,
+    }
+}
+
 async fn handle_signal(app: &AppHandle, ctx: &mut MonitorCtx, signal: Signal) {
     match signal {
         Signal::Engine(state) => {
             let prefs = notification_prefs(app).await;
-            if prefs.engine_state && ctx.last_engine.as_ref() != Some(&state) {
+            if prefs.engine_state && should_notify_engine_state(ctx.last_engine.as_ref(), &state) {
                 match &state {
                     DaemonState::Running => {
                         record_notice(app, "Engine started", "Docker engine is running")
@@ -969,7 +975,15 @@ async fn refresh(app: &AppHandle, _ctx: &mut MonitorCtx) {
     let Some(state) = app.try_state::<std::sync::Arc<AppState>>() else {
         return;
     };
-    let daemon = state.daemon_state();
+    let remote = state.remote_endpoint_active().await;
+    let daemon = if remote {
+        match tokio::time::timeout(TRAY_CALL_TIMEOUT, state.get_client()).await {
+            Ok(Ok(_)) => DaemonState::Running,
+            _ => DaemonState::Stopped,
+        }
+    } else {
+        state.daemon_state()
+    };
     let stats = fetch_stats(&state, &daemon).await;
 
     let handle = app.clone();
@@ -1128,10 +1142,7 @@ async fn cached_image_count(
 const TRAY_CALL_TIMEOUT: Duration = Duration::from_secs(8);
 
 async fn fetch_stats(state: &AppState, daemon: &DaemonState) -> Option<TrayStats> {
-    // The bundled engine's state only speaks for the bundled engine. A remote
-    // endpoint is live when it answers, so it is asked directly.
-    let remote = state.remote_endpoint_active().await;
-    if !remote && *daemon != DaemonState::Running {
+    if *daemon != DaemonState::Running {
         return None;
     }
     let client = tokio::time::timeout(TRAY_CALL_TIMEOUT, state.get_client())
@@ -1567,5 +1578,19 @@ mod tests {
         stats.groups[0].running = 1;
         let sig2 = menu_signature(&DaemonState::Running, Some(&stats));
         assert_ne!(sig1, sig2);
+    }
+
+    #[test]
+    fn engine_state_toast_skips_initial_stopped_baseline() {
+        assert!(!should_notify_engine_state(None, &DaemonState::Stopped));
+        assert!(should_notify_engine_state(None, &DaemonState::Running));
+        assert!(should_notify_engine_state(
+            Some(&DaemonState::Running),
+            &DaemonState::Stopped
+        ));
+        assert!(!should_notify_engine_state(
+            Some(&DaemonState::Stopped),
+            &DaemonState::Stopped
+        ));
     }
 }

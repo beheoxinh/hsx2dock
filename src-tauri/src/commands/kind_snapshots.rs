@@ -149,7 +149,17 @@ pub(crate) fn clone_cp_script(old: &str, new: &str) -> String {
     format!(
         "set -e\n\
          sed -i 's#{o}#{n}#g' /kind/kubeadm.conf /etc/kubernetes/*.conf\n\
-         grep -q '^  - {n_host}$' /kind/kubeadm.conf || sed -i 's#^  certSANs:$#  certSANs:\\n  - {n_host}#' /kind/kubeadm.conf\n\
+         if ! grep -q '^  - {n_host}$' /kind/kubeadm.conf; then\n\
+           if grep -q '^  certSANs:$' /kind/kubeadm.conf; then\n\
+             sed -i 's#^  certSANs:$#  certSANs:\\n  - {n_host}#' /kind/kubeadm.conf\n\
+           elif grep -q '^apiServer:$' /kind/kubeadm.conf; then\n\
+             sed -i 's#^apiServer:$#apiServer:\\n  certSANs:\\n  - {n_host}#' /kind/kubeadm.conf\n\
+           elif grep -q '^kind: ClusterConfiguration$' /kind/kubeadm.conf; then\n\
+             sed -i 's#^kind: ClusterConfiguration$#kind: ClusterConfiguration\\napiServer:\\n  certSANs:\\n  - {n_host}#' /kind/kubeadm.conf\n\
+           else\n\
+             printf '\\napiServer:\\n  certSANs:\\n  - %s\\n' '{n_host}' >> /kind/kubeadm.conf\n\
+           fi\n\
+         fi\n\
          rm -f /etc/kubernetes/pki/apiserver.crt /etc/kubernetes/pki/apiserver.key\n\
          kubeadm init phase certs apiserver --config /kind/kubeadm.conf\n\
          crictl ps -q --name kube-apiserver | xargs -r crictl stop >/dev/null 2>&1 || true\n\
@@ -181,7 +191,10 @@ $K -n kube-system rollout restart ds kube-proxy >/dev/null 2>&1 || true
 pub(crate) fn clone_worker_script(old: &str, new: &str) -> String {
     let (o, n) = (format!("{old}-control-plane:6443"), format!("{new}-control-plane:6443"));
     format!(
-        "sed -i 's#{o}#{n}#g' /etc/kubernetes/kubelet.conf /kind/kubeadm.conf 2>/dev/null; systemctl restart kubelet\n"
+        "set -e\n\
+         sed -i 's#{o}#{n}#g' /etc/kubernetes/kubelet.conf\n\
+         if [ -f /kind/kubeadm.conf ]; then sed -i 's#{o}#{n}#g' /kind/kubeadm.conf; fi\n\
+         systemctl restart kubelet\n"
     )
 }
 
@@ -212,9 +225,13 @@ async fn cluster_nodes(docker: &bollard::Docker, cluster: &str) -> Result<Vec<No
     let mut out: Vec<Node> = list
         .into_iter()
         .filter_map(|c| {
+            let name = c.names?.first()?.trim_start_matches('/').to_string();
+            if name.ends_with(".hsx2dock-bak") {
+                return None;
+            }
             Some(Node {
                 id: c.id?,
-                name: c.names?.first()?.trim_start_matches('/').to_string(),
+                name,
                 role: c.labels.and_then(|l| l.get(ROLE_LABEL).cloned()).unwrap_or_else(|| "worker".into()),
                 running: c.state.map(|s| s.to_string() == "running").unwrap_or(false),
             })
@@ -232,12 +249,14 @@ async fn run_helper(
     volumes_from: &str,
     snap_dir: &Path,
     script: String,
+    env: Vec<String>,
 ) -> Result<(), String> {
     let name = format!("hsx2dock-snaphelper-{}", uuid::Uuid::new_v4().simple());
     let body = bollard::models::ContainerCreateBody {
         image: Some(image.to_string()),
         entrypoint: Some(vec!["sh".into(), "-c".into()]),
         cmd: Some(vec![script]),
+        env: (!env.is_empty()).then_some(env),
         labels: Some(HashMap::from([("hsx2dock.helper".to_string(), "snapshot".to_string())])),
         host_config: Some(bollard::models::HostConfig {
             volumes_from: Some(vec![volumes_from.to_string()]),
@@ -344,6 +363,11 @@ fn load_meta(cluster: &str, id: &str) -> Result<(PathBuf, SnapshotMeta), String>
     if meta.cluster != cluster {
         return Err(format!("snapshot {cluster}/{id} belongs to another cluster"));
     }
+    for n in &meta.nodes {
+        super::kind::k8s_name_check(&n.name)?;
+        super::kind::k8s_name_check(&node_k8s_name(n))?;
+        node_suffix(&meta.cluster, &n.name)?;
+    }
     Ok((dir, meta))
 }
 
@@ -398,6 +422,7 @@ pub(crate) async fn create_cluster_snapshot_core(
     note: Option<String>,
 ) -> Result<String, String> {
     check_cluster_name(cluster)?;
+    let _cluster_busy = super::kind::ClusterBusy::claim(cluster)?;
     let _busy = Busy::claim(cluster)?;
     let client = local_client(state).await?;
     let docker = client.docker();
@@ -408,18 +433,25 @@ pub(crate) async fn create_cluster_snapshot_core(
     let was_running = nodes.iter().any(|n| n.running);
     if was_running {
         progress(app, cluster, "Stopping the cluster for a consistent snapshot…", false, None);
-        super::kind::set_cluster_power(app, state, cluster, false).await?;
+        super::kind::set_cluster_power_unlocked(app, state, cluster, false).await?;
     }
-    let id = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let base_id = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let mut id = base_id.clone();
+    let mut seq = 2u32;
+    while snapshot_dir(cluster, &id).is_ok_and(|d| d.exists()) {
+        id = format!("{base_id}-{seq}");
+        seq += 1;
+    }
     let dir = match snapshot_dir(cluster, &id) {
         Ok(d) => d,
         Err(e) => {
             if was_running {
-                let _ = super::kind::set_cluster_power(app, state, cluster, true).await;
+                let _ = super::kind::set_cluster_power_unlocked(app, state, cluster, true).await;
             }
             return Err(e);
         }
     };
+    let mut committed_images: Vec<String> = Vec::new();
     let result = async {
         // Inside the block: a failure here must still start the cluster again.
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -454,6 +486,7 @@ pub(crate) async fn create_cluster_snapshot_core(
                 .commit_container(opts, bollard::models::ContainerConfig::default())
                 .await
                 .map_err(|e| format!("commit {}: {e}", n.name))?;
+            committed_images.push(image.clone());
             progress(app, cluster, &format!("Archiving /var of {}…", n.name), false, None);
             run_helper(
                 docker,
@@ -461,6 +494,7 @@ pub(crate) async fn create_cluster_snapshot_core(
                 &n.id,
                 &dir,
                 format!("tar -C /var --numeric-owner -cpf /snap/{suffix}.tar . 2>/snap/.helper.err"),
+                Vec::new(),
             )
             .await?;
             metas.push(SnapshotNode { name: n.name.clone(), role: n.role.clone(), image, config, host_config, ipv4 });
@@ -482,19 +516,43 @@ pub(crate) async fn create_cluster_snapshot_core(
     }
     .await;
     if let Err(e) = &result {
-        let _ = delete_snapshot_files(state, cluster, &id).await;
+        let _ = remove_snapshot_images(docker, &committed_images).await;
+        if dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         if was_running {
-            let _ = super::kind::set_cluster_power(app, state, cluster, true).await;
+            let _ = super::kind::set_cluster_power_unlocked(app, state, cluster, true).await;
         }
         return Err(e.clone());
     }
     if was_running {
         progress(app, cluster, "Starting the cluster again…", false, None);
-        super::kind::set_cluster_power(app, state, cluster, true)
+        super::kind::set_cluster_power_unlocked(app, state, cluster, true)
             .await
             .map_err(|e| format!("Snapshot {id} was saved, but the cluster did not start again: {e}"))?;
     }
     Ok(id)
+}
+
+async fn remove_snapshot_images(docker: &bollard::Docker, images: &[String]) -> Result<(), String> {
+    for img in images {
+        if let Err(e) = docker
+            // Restored and cloned nodes run from these images; forcing only
+            // drops the tag, the layers stay until those nodes are gone.
+            .remove_image(
+                img,
+                Some(bollard::query_parameters::RemoveImageOptionsBuilder::default().force(true).build()),
+                None,
+            )
+            .await
+        {
+            let msg = e.to_string();
+            if !msg.contains("No such image") && !msg.contains("404") {
+                return Err(format!("remove {img}: {msg}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -511,30 +569,25 @@ pub(crate) async fn delete_cluster_snapshot_core(state: &AppState, cluster: &str
 async fn delete_snapshot_files(state: &AppState, cluster: &str, id: &str) -> Result<(), String> {
     let dir = snapshot_dir(cluster, id)?;
     let client = local_client(state).await?;
-    let images: Vec<String> = load_meta(cluster, id)
-        .map(|(_, m)| m.nodes.into_iter().map(|n| n.image).collect())
-        .unwrap_or_else(|_| {
-            // Partial snapshot without meta: images follow the naming scheme.
-            Vec::new()
-        });
-    for img in images {
-        if let Err(e) = client
-            .docker()
-            // Restored and cloned nodes run from these images; forcing only
-            // drops the tag, the layers stay until those nodes are gone.
-            .remove_image(
-                &img,
-                Some(bollard::query_parameters::RemoveImageOptionsBuilder::default().force(true).build()),
-                None,
-            )
-            .await
-        {
-            let msg = e.to_string();
-            if !msg.contains("No such image") && !msg.contains("404") {
-                return Err(format!("remove {img}: {msg}"));
-            }
+    let docker = client.docker();
+    let images: Vec<String> = match load_meta(cluster, id) {
+        Ok((_, m)) => m.nodes.into_iter().map(|n| n.image).collect(),
+        Err(_) => {
+            // Partial snapshot without meta: match images following the naming scheme.
+            let prefix = format!("{SNAP_REPO}/{cluster}.");
+            let suffix = format!(":{id}");
+            let opts = bollard::query_parameters::ListImagesOptionsBuilder::default().build();
+            docker
+                .list_images(Some(opts))
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|img| img.repo_tags)
+                .filter(|t| t.starts_with(&prefix) && t.ends_with(&suffix))
+                .collect()
         }
-    }
+    };
+    remove_snapshot_images(docker, &images).await?;
     if dir.is_dir() {
         std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
     }
@@ -573,11 +626,36 @@ pub(crate) async fn restore_cluster_snapshot_core(
     app: Option<&AppHandle>,
     req: RestoreRequest,
 ) -> Result<String, String> {
-    let (dir, meta) = load_meta(&req.cluster, &req.id)?;
-    let target = req.new_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| req.cluster.clone());
+    check_cluster_name(&req.cluster)?;
+    check_snapshot_id(&req.id)?;
+    let target = req
+        .new_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| req.cluster.clone());
     check_cluster_name(&target)?;
+
+    // Claim ClusterBusy before kind_snapshots::Busy across both source and
+    // target (in canonical alphabetical order for clones) so concurrent snapshot,
+    // delete, or power ops cannot race or deadlock.
+    let mut lock_names = vec![req.cluster.clone()];
+    if target != req.cluster {
+        lock_names.push(target.clone());
+        lock_names.sort();
+    }
+    let mut _cluster_busies = Vec::with_capacity(lock_names.len());
+    for name in &lock_names {
+        _cluster_busies.push(super::kind::ClusterBusy::claim(name)?);
+    }
+    let mut _snap_busies = Vec::with_capacity(lock_names.len());
+    for name in &lock_names {
+        _snap_busies.push(Busy::claim(name)?);
+    }
+
+    let (dir, meta) = load_meta(&req.cluster, &req.id)?;
     let cloning = target != meta.cluster;
-    let _busy = Busy::claim(&target)?;
     let client = local_client(state).await?;
     let docker = client.docker();
     let existing = cluster_nodes(docker, &target).await?;
@@ -589,10 +667,10 @@ pub(crate) async fn restore_cluster_snapshot_core(
         if cps != 1 {
             return Err("Only single control-plane clusters can be cloned (restore an HA snapshot in place instead)".into());
         }
-    } else if existing.iter().any(|n| n.running) {
-        progress(app, &target, "Stopping the cluster…", false, None);
-        super::kind::set_cluster_power(app, state, &target, false).await?;
     }
+
+    // Pre-validate tar readability, images, state root, ports and IPAM BEFORE
+    // stopping or modifying any existing containers.
     for n in &meta.nodes {
         let tar = dir.join(format!("{}.tar", node_suffix(&meta.cluster, &n.name)?));
         if !tar.is_file() {
@@ -602,6 +680,27 @@ pub(crate) async fn restore_cluster_snapshot_core(
         if std::fs::metadata(&tar).map(|m| m.len() == 0).unwrap_or(true) {
             return Err(format!("snapshot is damaged: {} is empty", tar.display()));
         }
+        let tar_path = tar.clone();
+        tokio::task::spawn_blocking(move || {
+            let out = std::process::Command::new("tar")
+                .args(["-tf"])
+                .arg(&tar_path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .map_err(|e| format!("verify {}: {e}", tar_path.display()))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!(
+                    "snapshot is damaged ({}): {}",
+                    tar_path.display(),
+                    if err.is_empty() { "tar unreadable".into() } else { err }
+                ));
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         // The node is created from this image after the current ones are
         // gone; find out it is missing while the cluster is still intact.
         if docker.inspect_image(&n.image).await.is_err() {
@@ -609,19 +708,6 @@ pub(crate) async fn restore_cluster_snapshot_core(
                 "snapshot is incomplete: image {} of {} no longer exists",
                 n.image, n.name
             ));
-        }
-    }
-    if !cloning {
-        super::kind_portforward::stop_cluster_forwards(&target);
-        for n in &existing {
-            progress(app, &target, &format!("Removing current node {}…", n.name), false, None);
-            docker
-                .remove_container(
-                    &n.id,
-                    Some(bollard::query_parameters::RemoveContainerOptionsBuilder::default().force(true).v(true).build()),
-                )
-                .await
-                .map_err(|e| format!("remove {}: {e}", n.name))?;
         }
     }
 
@@ -636,8 +722,7 @@ pub(crate) async fn restore_cluster_snapshot_core(
         None
     };
     let published = if cloning { super::kind_access::kind_published_ports(state).await } else { Default::default() };
-    let mut notes = Vec::new();
-    let mut created: Vec<String> = Vec::new();
+    let used_ips = kind_network_addresses_excluding(docker, (!cloning).then_some(target.as_str())).await;
     // Docker's network DNS answers for every container's hostname, so a clone
     // that kept its source's hostnames would make `<src>-control-plane`
     // resolve to both clusters. Clones get their own hostnames and fixed
@@ -645,37 +730,176 @@ pub(crate) async fn restore_cluster_snapshot_core(
     // Kubernetes node names) to the clone's own nodes.
     let clone_ips: Vec<String> = if cloning {
         let subnet = super::kind_addons::kind_subnet(state).await?;
-        let used = kind_network_addresses(docker).await;
-        pick_static_ips(&subnet, &used, meta.nodes.len())
+        pick_static_ips(&subnet, &used_ips, meta.nodes.len())
             .ok_or("no free addresses left on the kind network for the clone")?
             .into_iter()
             .map(|ip| ip.to_string())
             .collect()
     } else {
+        for n in &meta.nodes {
+            if let Some(ip_str) = &n.ipv4 {
+                if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+                    if used_ips.contains(&ip) {
+                        return Err(format!(
+                            "IP address {ip_str} for {} is already in use on the kind network",
+                            n.name
+                        ));
+                    }
+                }
+            }
+        }
         Vec::new()
     };
     let clone_hosts: Vec<String> = if cloning { clone_extra_hosts(&meta.nodes, &clone_ips) } else { Vec::new() };
 
-    let build = async {
+    let node_state_for = |i: usize, n: &SnapshotNode| -> PathBuf {
+        if cloning {
+            state_root.join(format!("node{i}"))
+        } else {
+            n.host_config
+                .binds
+                .iter()
+                .flatten()
+                .find_map(|b| {
+                    let mut p = b.split(':');
+                    let src = p.next()?;
+                    (p.next() == Some(CONTAINERD_PATH)).then(|| PathBuf::from(src))
+                })
+                .unwrap_or_else(|| state_root.join(format!("node{i}")))
+        }
+    };
+
+    if !cloning && existing.iter().any(|n| n.running) {
+        progress(app, &target, "Stopping the cluster…", false, None);
+        super::kind::set_cluster_power_unlocked(app, state, &target, false).await?;
+    }
+
+    // Stage in-place restores: rename existing containers (`<name>.hsx2dock-bak`)
+    // and existing `node{i}` dirs (`<dir>.bak`) so any failure during build or
+    // startup restores the previous cluster intact.
+    struct StagedContainer {
+        id: String,
+        orig_name: String,
+        had_kind_net: bool,
+        ipam: Option<bollard::models::EndpointIpamConfig>,
+    }
+    let mut staged_containers: Vec<StagedContainer> = Vec::new();
+    let mut staged_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+    if !cloning {
+        super::kind_portforward::stop_cluster_forwards(&target);
+        let stage_res: Result<(), String> = async {
+            for n in &existing {
+                progress(app, &target, &format!("Staging current node {}…", n.name), false, None);
+                let info = docker.inspect_container(&n.id, None).await.map_err(|e| format!("inspect {}: {e}", n.name))?;
+                let kind_ep = info
+                    .network_settings
+                    .as_ref()
+                    .and_then(|ns| ns.networks.as_ref())
+                    .and_then(|nets| nets.get("kind"));
+                let had_kind_net = kind_ep.is_some();
+                let ipam = kind_ep
+                    .and_then(|e| e.ipam_config.clone())
+                    .filter(|c| c.ipv4_address.as_deref().is_some_and(|a| !a.is_empty()));
+                let bak_name = format!("{}.hsx2dock-bak", n.name);
+                let _ = docker
+                    .remove_container(
+                        &bak_name,
+                        Some(bollard::query_parameters::RemoveContainerOptionsBuilder::default().force(true).v(true).build()),
+                    )
+                    .await;
+                docker
+                    .rename_container(
+                        &n.id,
+                        bollard::query_parameters::RenameContainerOptionsBuilder::default()
+                            .name(&bak_name)
+                            .build(),
+                    )
+                    .await
+                    .map_err(|e| format!("stage {}: {e}", n.name))?;
+                if had_kind_net {
+                    let _ = docker
+                        .disconnect_network(
+                            "kind",
+                            bollard::models::NetworkDisconnectRequest {
+                                container: n.id.clone(),
+                                force: Some(true),
+                            },
+                        )
+                        .await;
+                }
+                staged_containers.push(StagedContainer {
+                    id: n.id.clone(),
+                    orig_name: n.name.clone(),
+                    had_kind_net,
+                    ipam,
+                });
+            }
+            let mut seen_dirs = std::collections::HashSet::new();
+            for (i, n) in meta.nodes.iter().enumerate() {
+                let dir_path = node_state_for(i, n);
+                if !seen_dirs.insert(dir_path.clone()) || !dir_path.exists() {
+                    continue;
+                }
+                let Some(leaf) = dir_path.file_name().and_then(|f| f.to_str()) else {
+                    continue;
+                };
+                let bak_dir = dir_path.with_file_name(format!("{leaf}.bak"));
+                if bak_dir.exists() {
+                    super::kind::remove_state_dir(&bak_dir)?;
+                }
+                std::fs::rename(&dir_path, &bak_dir)
+                    .map_err(|e| format!("stage {}: {e}", dir_path.display()))?;
+                staged_dirs.push((dir_path, bak_dir));
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = stage_res {
+            for (orig, bak) in staged_dirs.iter().rev() {
+                let _ = std::fs::rename(bak, orig);
+            }
+            for sc in staged_containers.iter().rev() {
+                if sc.had_kind_net {
+                    let _ = docker
+                        .connect_network(
+                            "kind",
+                            bollard::models::NetworkConnectRequest {
+                                container: sc.id.clone(),
+                                endpoint_config: sc.ipam.clone().map(|c| bollard::models::EndpointSettings {
+                                    ipam_config: Some(c),
+                                    ..Default::default()
+                                }),
+                            },
+                        )
+                        .await;
+                }
+                let _ = docker
+                    .rename_container(
+                        &sc.id,
+                        bollard::query_parameters::RenameContainerOptionsBuilder::default()
+                            .name(&sc.orig_name)
+                            .build(),
+                    )
+                    .await;
+            }
+            return Err(e);
+        }
+    }
+
+    let mut notes = Vec::new();
+    let mut created: Vec<String> = Vec::new();
+    let mut created_state_dirs: Vec<PathBuf> = Vec::new();
+
+    let apply = async {
         for (i, n) in meta.nodes.iter().enumerate() {
             let suffix = node_suffix(&meta.cluster, &n.name)?;
             let name = format!("{target}-{suffix}");
-            // Clones get fresh state dirs; a restore reuses the node's own.
-            let node_state = if cloning {
-                state_root.join(format!("node{i}"))
-            } else {
-                n.host_config
-                    .binds
-                    .iter()
-                    .flatten()
-                    .find_map(|b| {
-                        let mut p = b.split(':');
-                        let src = p.next()?;
-                        (p.next() == Some(CONTAINERD_PATH)).then(|| PathBuf::from(src))
-                    })
-                    .unwrap_or_else(|| state_root.join(format!("node{i}")))
-            };
+            let node_state = node_state_for(i, n);
             std::fs::create_dir_all(&node_state).map_err(|e| format!("{}: {e}", node_state.display()))?;
+            if !cloning {
+                created_state_dirs.push(node_state.clone());
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -726,6 +950,7 @@ pub(crate) async fn restore_cluster_snapshot_core(
                 entrypoint: n.config.entrypoint.clone(),
                 cmd: n.config.cmd.clone(),
                 stop_signal: n.config.stop_signal.clone(),
+                stop_timeout: Some(30),
                 exposed_ports: exposed,
                 volumes: Some(vec!["/var".to_string()]),
                 host_config: Some(host),
@@ -736,19 +961,56 @@ pub(crate) async fn restore_cluster_snapshot_core(
             docker.create_container(Some(opts), body).await.map_err(|e| format!("create {name}: {e}"))?;
             created.push(name.clone());
             progress(app, &target, &format!("Restoring /var of {name}…"), false, None);
+            let keep_node = cloning.then(|| node_k8s_name(n));
+            let env = keep_node
+                .as_ref()
+                .map(|kn| vec![format!("HSX2DOCK_KEEP_NODE={kn}")])
+                .unwrap_or_default();
             run_helper(
                 docker,
                 &n.image,
                 &name,
                 &dir,
-                restore_var_script(suffix, cloning.then(|| node_k8s_name(n))),
+                restore_var_script(suffix, keep_node.is_some()),
+                env,
             )
             .await?;
+        }
+
+        super::kind::invalidate_kind_clusters_cache().await;
+        progress(app, &target, "Starting nodes…", false, None);
+        super::kind::set_cluster_power_unlocked(app, state, &target, true).await?;
+
+        if cloning {
+            let cp = control_plane_node(&target);
+            wait_containerd(&client, &cp).await?;
+            progress(app, &target, "Re-issuing the API server certificate for the clone…", false, None);
+            client
+                .exec_capture(
+                    &cp,
+                    vec!["bash".into(), "-c".into(), clone_cp_script(&meta.cluster, &target), "create".into(), "--timeout=150".into()],
+                )
+                .await
+                .map_err(|e| format!("clone fix-up: {e:#}"))?;
+            progress(app, &target, "Waiting for the API server…", false, None);
+            wait_api(&client, &cp).await?;
+            client
+                .exec_capture(&cp, vec!["bash".into(), "-c".into(), clone_cm_script(&meta.cluster, &target)])
+                .await
+                .map_err(|e| format!("clone configmap fix-up: {e:#}"))?;
+            for c in created.iter().filter(|c| **c != cp) {
+                wait_containerd(&client, c).await?;
+                client
+                    .exec_capture(c, vec!["bash".into(), "-c".into(), clone_worker_script(&meta.cluster, &target)])
+                    .await
+                    .map_err(|e| format!("clone worker fix-up ({c}): {e:#}"))?;
+            }
         }
         Ok::<(), String>(())
     }
     .await;
-    if let Err(e) = build {
+
+    if let Err(e) = apply {
         for c in &created {
             let _ = docker
                 .remove_container(
@@ -759,36 +1021,54 @@ pub(crate) async fn restore_cluster_snapshot_core(
         }
         if cloning {
             super::kind::cleanup_cluster_state(&target, &[]);
+        } else {
+            for dir_path in &created_state_dirs {
+                let _ = super::kind::remove_state_dir(dir_path);
+            }
+            for (orig, bak) in staged_dirs.iter().rev() {
+                let _ = super::kind::remove_state_dir(orig);
+                let _ = std::fs::rename(bak, orig);
+            }
+            for sc in staged_containers.iter().rev() {
+                if sc.had_kind_net {
+                    let _ = docker
+                        .connect_network(
+                            "kind",
+                            bollard::models::NetworkConnectRequest {
+                                container: sc.id.clone(),
+                                endpoint_config: sc.ipam.clone().map(|c| bollard::models::EndpointSettings {
+                                    ipam_config: Some(c),
+                                    ..Default::default()
+                                }),
+                            },
+                        )
+                        .await;
+                }
+                let _ = docker
+                    .rename_container(
+                        &sc.id,
+                        bollard::query_parameters::RenameContainerOptionsBuilder::default()
+                            .name(&sc.orig_name)
+                            .build(),
+                    )
+                    .await;
+            }
         }
+        super::kind::invalidate_kind_clusters_cache().await;
         return Err(e);
     }
 
-    super::kind::invalidate_kind_clusters_cache().await;
-    progress(app, &target, "Starting nodes…", false, None);
-    super::kind::set_cluster_power(app, state, &target, true).await?;
-
-    if cloning {
-        let cp = control_plane_node(&target);
-        wait_containerd(&client, &cp).await?;
-        progress(app, &target, "Re-issuing the API server certificate for the clone…", false, None);
-        client
-            .exec_capture(
-                &cp,
-                vec!["bash".into(), "-c".into(), clone_cp_script(&meta.cluster, &target), "create".into(), "--timeout=150".into()],
-            )
-            .await
-            .map_err(|e| format!("clone fix-up: {e:#}"))?;
-        progress(app, &target, "Waiting for the API server…", false, None);
-        wait_api(&client, &cp).await?;
-        let _ = client
-            .exec_capture(&cp, vec!["bash".into(), "-c".into(), clone_cm_script(&meta.cluster, &target)])
-            .await;
-        for c in created.iter().filter(|c| **c != cp) {
-            if wait_containerd(&client, c).await.is_ok() {
-                let _ = client
-                    .exec_capture(c, vec!["bash".into(), "-c".into(), clone_worker_script(&meta.cluster, &target)])
-                    .await;
-            }
+    if !cloning {
+        for sc in &staged_containers {
+            let _ = docker
+                .remove_container(
+                    &sc.id,
+                    Some(bollard::query_parameters::RemoveContainerOptionsBuilder::default().force(true).v(true).build()),
+                )
+                .await;
+        }
+        for (_, bak) in &staged_dirs {
+            let _ = super::kind::remove_state_dir(bak);
         }
     }
     // A clone inherits its source's MetalLB pool, and an older snapshot may
@@ -851,7 +1131,7 @@ async fn wait_api(client: &crate::docker::client::DockerClient, cp: &str) -> Res
                 vec![
                     "sh".into(),
                     "-c".into(),
-                    "kubectl --kubeconfig=/etc/kubernetes/admin.conf get --raw /readyz 2>/dev/null || true".into(),
+                    "kubectl --kubeconfig=/etc/kubernetes/admin.conf --request-timeout=5s get --raw /readyz 2>/dev/null || true".into(),
                 ],
             )
             .await
@@ -900,27 +1180,41 @@ pub(crate) fn clone_extra_hosts(nodes: &[SnapshotNode], ips: &[String]) -> Vec<S
 }
 
 /// Helper script that replaces a node's /var with the archived one. For a
-/// clone it pins the kubelet to the original node name, since the container
-/// hostname changes.
-pub(crate) fn restore_var_script(suffix: &str, keep_node_name: Option<String>) -> String {
+/// clone it pins the kubelet to the original node name via `HSX2DOCK_KEEP_NODE`
+/// (passed as an env var rather than shell-interpolated).
+pub(crate) fn restore_var_script(suffix: &str, keep_node_name: bool) -> String {
     let mut s = format!(
         "find /var -mindepth 1 -delete 2>/dev/null; tar -C /var --numeric-owner -xpf /snap/{suffix}.tar 2>/snap/.helper.err"
     );
-    if let Some(node) = keep_node_name {
-        s.push_str(&format!(
-            " && f=/var/lib/kubelet/kubeadm-flags.env && {{ grep -q -- --hostname-override $f || \
-             sed -i 's#^KUBELET_KUBEADM_ARGS=\"#KUBELET_KUBEADM_ARGS=\"--hostname-override={node} #' $f; }} 2>>/snap/.helper.err"
-        ));
+    if keep_node_name {
+        s.push_str(
+            " && f=/var/lib/kubelet/kubeadm-flags.env && { grep -q -- --hostname-override \"$f\" || \
+             sed -i \"s#^KUBELET_KUBEADM_ARGS=\\\"#KUBELET_KUBEADM_ARGS=\\\"--hostname-override=${HSX2DOCK_KEEP_NODE} #\" \"$f\"; } 2>>/snap/.helper.err",
+        );
     }
     s
 }
 
 /// Every IPv4 address a container on the kind network holds or has pinned,
-/// running or not (a stopped clone keeps its fixed address).
-async fn kind_network_addresses(docker: &bollard::Docker) -> std::collections::HashSet<std::net::Ipv4Addr> {
+/// running or not (a stopped clone keeps its fixed address). Optionally
+/// excludes containers belonging to `exclude_cluster` (used before in-place
+/// restores where those containers will be replaced).
+async fn kind_network_addresses_excluding(
+    docker: &bollard::Docker,
+    exclude_cluster: Option<&str>,
+) -> std::collections::HashSet<std::net::Ipv4Addr> {
     let mut used = std::collections::HashSet::new();
     let opts = bollard::query_parameters::ListContainersOptionsBuilder::default().all(true).build();
     for c in docker.list_containers(Some(opts)).await.unwrap_or_default() {
+        if let Some(ex) = exclude_cluster {
+            if c.labels
+                .as_ref()
+                .and_then(|l| l.get(CLUSTER_LABEL))
+                .is_some_and(|cl| cl == ex)
+            {
+                continue;
+            }
+        }
         let Some(ep) = c.network_settings.and_then(|n| n.networks).and_then(|mut n| n.remove("kind")) else {
             continue;
         };
@@ -1053,9 +1347,14 @@ mod tests {
         let n = snap_node("dev2-worker", Some("172.18.254.253"), &["dev-control-plane:172.18.254.254", "dev-worker:172.18.254.253"]);
         assert_eq!(node_k8s_name(&n), "dev-worker");
         assert_eq!(clone_extra_hosts(&[n], &["172.18.254.250".into()]), vec!["dev2-worker:172.18.254.250", "dev-worker:172.18.254.250"]);
-        let s = restore_var_script("worker", Some("dev-worker".into()));
-        assert!(s.contains("--hostname-override=dev-worker "));
-        assert!(!restore_var_script("worker", None).contains("hostname-override"));
+        let s = restore_var_script("worker", true);
+        assert!(s.contains("--hostname-override=${HSX2DOCK_KEEP_NODE} "));
+        assert!(!restore_var_script("worker", false).contains("hostname-override"));
+
+        let cp = clone_cp_script("dev", "dev2");
+        assert!(cp.contains("apiServer:"));
+        assert!(cp.contains("ClusterConfiguration"));
+        assert!(clone_worker_script("dev", "dev2").starts_with("set -e\n"));
     }
 
 }

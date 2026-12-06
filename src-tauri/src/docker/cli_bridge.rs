@@ -80,6 +80,14 @@ fn ensure_symlink_at(link: &Path, engine_socket: &Path) -> anyhow::Result<bool> 
     Ok(true)
 }
 
+fn is_our_runtime_target(target: &Path) -> bool {
+    dirs::runtime_dir()
+        .map(|r| {
+            target.starts_with(r.join("hsx2dock")) || target.starts_with(r.join("docker-manager"))
+        })
+        .unwrap_or(false)
+}
+
 /// Ensure `$XDG_RUNTIME_DIR/docker.sock` points at our engine.
 ///
 /// Repairs the case where it is *our* symlink but the target moved (engine
@@ -93,15 +101,7 @@ pub fn ensure_xdg_symlink(engine_socket: &Path) -> anyhow::Result<bool> {
             // a path under our own runtime dir, it is a stale link of ours —
             // repoint it. Anything else is foreign: leave alone.
             if let Ok(target) = std::fs::read_link(&link) {
-                // `docker-manager` is the pre-rebrand runtime dir: a link there
-                // is still ours (just stale) and must be repointed, not kept.
-                let ours = dirs::runtime_dir()
-                    .map(|r| {
-                        target.starts_with(r.join("hsx2dock"))
-                            || target.starts_with(r.join("docker-manager"))
-                    })
-                    .unwrap_or(false);
-                if ours {
+                if is_our_runtime_target(&target) {
                     let _ = std::fs::remove_file(&link);
                 } else {
                     return Ok(false);
@@ -291,16 +291,39 @@ fn remove_context_named(name: &str) -> bool {
 }
 
 /// Replaces `path` through a temp file in the same directory, keeping the
-/// original's permissions. The user's docker config.json holds registry
+/// original's permissions (or `0o600` for newly created files) and calling
+/// `sync_all()` before rename. The user's docker config.json holds registry
 /// logins; a plain write cut short by a crash or a full disk would lose them.
 fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     // A symlinked config (dotfiles setups) must stay a link to its target.
     let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
     let result = (|| {
-        std::fs::write(&tmp, bytes)?;
-        if let Ok(meta) = std::fs::metadata(path) {
-            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        if let Some(perms) = existing_perms {
+            let _ = std::fs::set_permissions(&tmp, perms);
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
         }
         std::fs::rename(&tmp, path)
     })();
@@ -496,8 +519,7 @@ pub fn reconcile(
 /// Leaves anything foreign untouched.
 pub fn disconnect(engine_socket: &Path) -> anyhow::Result<()> {
     // Explicit disconnect has no stored restore target: fall back to `default`.
-    let _ = teardown_at(&xdg_socket(), engine_socket, "default");
-    Ok(())
+    teardown_at(&xdg_socket(), engine_socket, "default").map(|_| ())
 }
 
 /// Tear down anything the bridge created for this engine. Returns `true` if
@@ -512,15 +534,28 @@ fn teardown(engine_socket: &Path, restore_to: &str) -> anyhow::Result<bool> {
 
 fn teardown_at(link: &Path, engine_socket: &Path, restore_to: &str) -> anyhow::Result<bool> {
     let mut torn = false;
-    if symlink_state_at(link, engine_socket) == Some(true) {
-        let _ = std::fs::remove_file(link);
-        torn = true;
+    match symlink_state_at(link, engine_socket) {
+        Some(true) => {
+            let _ = std::fs::remove_file(link);
+            torn = true;
+        }
+        Some(false)
+            if std::fs::read_link(link)
+                .ok()
+                .is_some_and(|t| is_our_runtime_target(&t)) =>
+        {
+            let _ = std::fs::remove_file(link);
+            torn = true;
+        }
+        _ => {}
     }
     if current_context_name().as_deref() == Some(CONTEXT_NAME) {
         // Hand the default back to whatever the user had before us, not a
         // blind `default` (which would clobber e.g. `desktop-linux`).
+        // If restoring config.json fails, abort before deleting the context so
+        // `currentContext` is never left dangling at a removed context.
         let target = resolve_restore_target(Some(restore_to), &available_context_names());
-        let _ = set_context_default_named(&target);
+        set_context_default_named(&target)?;
         torn = true;
     }
     // Remove our context if it exists under our name (whether it currently
@@ -778,6 +813,20 @@ mod tests {
 
         assert!(remove_context_named(CONTEXT_NAME));
         assert!(!has_our_context(&moved));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_replacing_creates_new_config_with_private_mode() {
+        let dir = tmpdir("mode600");
+        let path = dir.join("config.json");
+        write_replacing(&path, b"{}").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

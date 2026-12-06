@@ -37,9 +37,10 @@ export interface YamlEditorHandle {
 
 export interface YamlEditorProps {
   value: string;
-  onChange: (text: string) => void;
+  onChange?: (text: string) => void;
   /** Ctrl+S / Cmd+S. */
-  onSave: () => void;
+  onSave?: () => void;
+  readOnly?: boolean;
   /** Validation error: underlines this line with `errorMessage` as the tooltip. */
   errorLine?: number | null;
   errorMessage?: string;
@@ -129,7 +130,7 @@ function composeCompletionSource(ctx: CompletionContext): CompletionResult | nul
  * pushed in without echoing back.
  */
 export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function YamlEditor(
-  { value, onChange, onSave, errorLine = null, errorMessage = "", ariaLabel = "Compose file" },
+  { value, onChange, onSave, readOnly = false, errorLine = null, errorMessage = "", ariaLabel = "Compose file" },
   ref
 ) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -150,9 +151,7 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
       highlightActiveLineGutter(),
       highlightActiveLine(),
       foldGutter(),
-      history(),
       drawSelection(),
-      dropCursor(),
       // Single cursor only: the rest of the app has no multi-select.
       EditorState.allowMultipleSelections.of(false),
       indentUnit.of("  "),
@@ -162,30 +161,41 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
       yaml(),
       syntaxHighlighting(highlight),
       search({ top: true }),
-      lintGutter(),
-      autocompletion({ override: [composeCompletionSource], activateOnTyping: true }),
-      keymap.of([
-        {
-          key: "Mod-s",
-          preventDefault: true,
-          run: () => {
-            onSaveRef.current();
-            return true;
-          },
-        },
-        ...completionKeymap,
-        ...searchKeymap,
-        ...historyKeymap,
-        ...foldKeymap,
-        indentWithTab,
-        ...defaultKeymap,
-      ]),
       theme,
       EditorView.contentAttributes.of({ "aria-label": ariaLabel }),
-      EditorView.updateListener.of((update) => {
-        if (update.docChanged && !syncingRef.current) onChangeRef.current(update.state.doc.toString());
-      }),
     ];
+    if (readOnly) {
+      extensions.push(
+        EditorState.readOnly.of(true),
+        keymap.of([...searchKeymap, ...foldKeymap, ...defaultKeymap])
+      );
+    } else {
+      extensions.push(
+        history(),
+        dropCursor(),
+        lintGutter(),
+        autocompletion({ override: [composeCompletionSource], activateOnTyping: true }),
+        keymap.of([
+          {
+            key: "Mod-s",
+            preventDefault: true,
+            run: () => {
+              onSaveRef.current?.();
+              return true;
+            },
+          },
+          ...completionKeymap,
+          ...searchKeymap,
+          ...historyKeymap,
+          ...foldKeymap,
+          indentWithTab,
+          ...defaultKeymap,
+        ]),
+        EditorView.updateListener.of((update) => {
+          if (update.docChanged && !syncingRef.current) onChangeRef.current?.(update.state.doc.toString());
+        })
+      );
+    }
     const view = new EditorView({
       parent: hostRef.current!,
       state: EditorState.create({ doc: value, extensions }),
@@ -196,7 +206,7 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
       viewRef.current = null;
     };
     // `value` is read once here; later changes are pushed by the effect below.
-  }, []);
+  }, [readOnly, ariaLabel]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -209,7 +219,7 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
   // Diagnostics map through later edits, so they only need refreshing when the error itself changes.
   useEffect(() => {
     const view = viewRef.current;
-    if (!view) return;
+    if (!view || readOnly) return;
     const diagnostics: Diagnostic[] = [];
     if (errorLine !== null) {
       const doc = view.state.doc;
@@ -217,7 +227,7 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
       diagnostics.push({ from: line.from, to: line.to, severity: "error", message: errorMessage });
     }
     view.dispatch(setDiagnostics(view.state, diagnostics));
-  }, [errorLine, errorMessage]);
+  }, [errorLine, errorMessage, readOnly]);
 
   useImperativeHandle(
     ref,
@@ -237,5 +247,13 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
     []
   );
 
-  return <div ref={hostRef} className="absolute inset-0" />;
+  return (
+    <div
+      ref={hostRef}
+      className="absolute inset-0"
+      onKeyDown={(e) => {
+        if (e.key === "Escape") e.stopPropagation();
+      }}
+    />
+  );
 });

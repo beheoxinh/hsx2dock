@@ -25,13 +25,18 @@ pub async fn create_network(
     internal: Option<bool>,
     attachable: Option<bool>,
 ) -> Result<(), String> {
+    let subnet_str = subnet.as_deref().unwrap_or_default().trim();
+    let gateway_str = gateway.as_deref().unwrap_or_default().trim();
+    if !gateway_str.is_empty() && subnet_str.is_empty() {
+        return Err("A subnet is required when specifying a gateway".to_string());
+    }
     let client = state.get_client().await?;
     client
         .create_network(
             &name,
             &driver,
-            subnet.as_deref().unwrap_or_default(),
-            gateway.as_deref().unwrap_or_default(),
+            subnet_str,
+            gateway_str,
             internal.unwrap_or(false),
             attachable.unwrap_or(true),
             std::collections::HashMap::new(),
@@ -47,11 +52,12 @@ pub async fn remove_network(state: State<'_, Arc<AppState>>, id: String) -> Resu
 
 /// App-free core of [`remove_network`].
 pub(crate) async fn remove_network_core(state: &AppState, id: &str) -> Result<(), String> {
+    let id = id.trim();
     let client = state.get_client().await?;
     let networks = client.list_networks().await.map_err(|e| e.to_string())?;
     if networks
         .iter()
-        .any(|n| n.protected && (n.id == id || n.name == id))
+        .any(|n| n.protected && (n.id == id || n.name == id || (!id.is_empty() && n.id.starts_with(id))))
     {
         return Err(
             "The 'kind' network carries every cluster node. Remove the cluster \

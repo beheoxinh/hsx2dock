@@ -84,8 +84,9 @@ export const NewProjectDialog: React.FC<{
     api
       .listContainerGroups()
       .then((list) => {
-        setGroups(list);
-        if (list.length > 0) setGroupId(list[0].id);
+        const filtered = list.filter((g) => g.id !== "__isolated__" && !g.id.startsWith("compose:"));
+        setGroups(filtered);
+        if (filtered.length > 0) setGroupId(filtered[0].id);
       })
       .catch((e) => {
         setGroups([]);
@@ -193,7 +194,7 @@ export const NewProjectDialog: React.FC<{
               aria-selected={mode === m.key}
               onClick={() => setMode(m.key)}
               className={cn(
-                "flex-1 px-3 py-1.5 text-xs",
+                "flex-1 rounded-none px-3 py-1.5 text-xs",
                 i > 0 && "border-l border-zinc-700",
                 mode === m.key ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
               )}

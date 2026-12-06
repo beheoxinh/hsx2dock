@@ -55,7 +55,7 @@ export function tokenizeDockerfileLine(line: string): Token[] {
   return out.filter((t) => t.text !== "");
 }
 
-/** Tokens for every line of a file (split on "\n"). */
+/** Tokens for every line of a file (CRLF normalized to LF, split on "\n"). */
 export function highlightDockerfile(text: string): Token[][] {
-  return text.split("\n").map(tokenizeDockerfileLine);
+  return text.replace(/\r\n?/g, "\n").split("\n").map(tokenizeDockerfileLine);
 }

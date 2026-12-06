@@ -702,7 +702,11 @@ pub fn repair(paths: &EnginePaths, ids: &[&str]) -> RepairReport {
     for id in ids {
         let result = match *id {
             CHECK_SNAPSHOTTER_LINKS => engine::ensure_snapshotter_compat(&paths.data_root),
-            CHECK_COMPOSE_PLUGIN => engine::ensure_compose_layout(paths).map(|_| ()),
+            CHECK_COMPOSE_PLUGIN => match engine::ensure_compose_layout(paths) {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => continue,
+                Err(e) => Err(e),
+            },
             // The plugin-failure repair is the snapshotter fix plus a restart;
             // the caller restarts, so only the filesystem part happens here.
             CHECK_CONTAINERD_PLUGINS => engine::ensure_snapshotter_compat(&paths.data_root),
@@ -982,6 +986,20 @@ time="2" level=info msg="loading plugin" id=io.containerd.snapshotter.v1.overlay
         assert_eq!(report.repaired, vec![CHECK_COMPOSE_PLUGIN.to_string()]);
         assert!(compose_plugin_dir(&paths).join("docker-compose").is_file());
         assert_eq!(check_compose_plugin(&paths).health, Health::Ok);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_compose_plugin_is_not_reported_as_repaired() {
+        let root = std::env::temp_dir().join(format!("dm-doctor-nocompose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = test_paths(&root);
+        std::fs::create_dir_all(&paths.current_dir).unwrap();
+
+        let report = repair(&paths, &[CHECK_COMPOSE_PLUGIN]);
+        assert!(report.repaired.is_empty());
+        assert!(report.failed.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -37,13 +37,16 @@ endpoints) plus kind/Kubernetes clusters.
 Conventions:
 - Containers are addressed by id or name; a unique name prefix works.
 - `*_list` / `*_get` / `*_inspect` tools are read-only.
-- Destructive tools (remove, prune, exec, apply…) require `confirm: true`; ask \
-the user before setting it. In read-only mode only read tools are listed.
-- Engine lifecycle and self-repair tools only apply to the bundled engine. If a \
-remote endpoint is active they fail by design — call `endpoint_list` and \
-`endpoint_set_active` to switch back first.
-- Long-running operations (pull, build, compose up, cluster create) return once \
-the operation is accepted; poll the matching `*_list` tool for progress.
+- Destructive tools (remove, prune, exec, run, compose up, helm install, apply…) \
+require `confirm: true`; ask the user before setting it. In read-only mode only \
+read tools are listed.
+- Engine lifecycle, self-repair, compose CLI, and local kind/Kubernetes tools only \
+apply to the bundled local engine. If a remote endpoint is active they fail by \
+design — call `endpoint_list` and `endpoint_set_active` to switch back first.
+- Long-running operations (`image_pull`, `image_push`, `image_build`, `compose_up`, \
+`cluster_create`, `storage_migrate_data_root`) run synchronously and return once \
+complete (`builder_start` queues and returns immediately unless `wait: true`). \
+Follow up with the matching `*_list` or `builder_logs` tool to inspect state.
 
 Start with `engine_get_status` and `engine_diagnose` to see whether the engine \
 is running and healthy before issuing other calls.";

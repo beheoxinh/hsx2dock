@@ -256,19 +256,22 @@ export const InteractiveTerminal: React.FC<InteractiveTerminalProps> = ({
       return;
     }
     const sessionId = sessionRef.current;
-    if (sessionId) {
+    if (sessionId && !endedRef.current) {
       void api.resizeExecSession(sessionId, term.cols, term.rows).catch(() => {});
     }
   }, [fontSize]);
 
   if (status === "error" && error) {
+    const noShell = /no interactive shell|distroless|executable file not found|no such file/i.test(error);
     return (
-      <div className="h-full w-full flex flex-col items-center justify-center gap-3 bg-zinc-950 rounded-lg border border-zinc-800 p-6 text-center">
+      <div className="h-full w-full flex flex-col items-center justify-center gap-3 bg-zinc-950 rounded-none border border-zinc-800 p-6 text-center">
         <p className="text-sm text-red-400 max-w-md break-words">{error}</p>
-        <p className="text-xs text-zinc-500">
-          {debug
-            ? "The container could not be started for debugging."
-            : "The terminal session could not be opened."}
+        <p className="text-xs text-zinc-500 max-w-md">
+          {noShell
+            ? "This image appears to have no shell (e.g. distroless or scratch). Check the Logs or Inspect tabs instead."
+            : debug
+              ? "The container could not be started for debugging."
+              : "The terminal session could not be opened."}
         </p>
       </div>
     );

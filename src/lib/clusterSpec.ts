@@ -19,8 +19,44 @@ export const RAM_PER_NODE_GB = 1.5;
 export const LOCAL_REGISTRY_HOST = "localhost:5001";
 
 const NAME_PATTERN = /^[a-z0-9][a-z0-9.-]*$/;
-const CIDR_PATTERN = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/;
+const IPV4_PATTERN = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const FEATURE_GATE_PATTERN = /^[A-Za-z][A-Za-z0-9]*=(true|false)$/;
+const PROTOCOLS = new Set(["TCP", "UDP", "SCTP"]);
+
+function isValidIpv4(ip: string): boolean {
+  const m = IPV4_PATTERN.exec(ip);
+  if (!m) return false;
+  return m.slice(1, 5).every((o) => Number(o) <= 255);
+}
+
+function isValidIpv6(ip: string): boolean {
+  if (!ip || ip.includes(":::")) return false;
+  const halves = ip.split("::");
+  if (halves.length > 2) return false;
+  const parseGroups = (part: string, allowIpv4Tail: boolean): number | null => {
+    if (!part) return 0;
+    const segs = part.split(":");
+    let count = 0;
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i];
+      if (allowIpv4Tail && i === segs.length - 1 && seg.includes(".")) {
+        if (!isValidIpv4(seg)) return null;
+        count += 2;
+      } else if (/^[0-9a-fA-F]{1,4}$/.test(seg)) {
+        count += 1;
+      } else {
+        return null;
+      }
+    }
+    return count;
+  };
+  if (halves.length === 1) {
+    return parseGroups(halves[0], true) === 8;
+  }
+  const left = parseGroups(halves[0], false);
+  const right = parseGroups(halves[1], true);
+  return left !== null && right !== null && left + right < 8;
+}
 
 export function defaultClusterSpec(): ClusterSpec {
   return {
@@ -96,7 +132,18 @@ export function validateClusterName(name: string): string | null {
 }
 
 export function validatePresetName(name: string): string | null {
-  return name.trim() ? null : "Preset name is required.";
+  const trimmed = name.trim();
+  if (!trimmed) return "Preset name is required.";
+  if (trimmed.length > 60) return "Preset name must be 1–60 characters.";
+  return null;
+}
+
+export function validateImage(image: string | null): string | null {
+  if (image === null) return null;
+  if (!image || image.length > 255 || /[\s"'\\]/.test(image)) {
+    return "Node image is not a valid image reference.";
+  }
+  return null;
 }
 
 export function validateContainerPort(port: number): string | null {
@@ -116,16 +163,29 @@ export function validateHostPort(port: number): string | null {
   return null;
 }
 
-/** Empty means "no subnet" (kind default); anything else must be an IPv4 CIDR. */
+/** Empty means "no subnet" (kind default); anything else must be an IPv4 or IPv6 CIDR. */
 export function validateCidr(cidr: string | null): string | null {
   const value = (cidr ?? "").trim();
   if (!value) return null;
-  const m = CIDR_PATTERN.exec(value);
-  if (!m) return "Use IPv4 CIDR notation, e.g. 10.244.0.0/16.";
-  const octets = m.slice(1, 5).map(Number);
-  const prefix = Number(m[5]);
-  if (octets.some((o) => o > 255) || prefix > 32) return "Not a valid IPv4 CIDR.";
-  return null;
+  const slash = value.indexOf("/");
+  if (slash <= 0 || slash === value.length - 1 || value.indexOf("/", slash + 1) !== -1) {
+    return "Use IPv4 or IPv6 CIDR notation, e.g. 10.244.0.0/16 or fd00:10:244::/56.";
+  }
+  const ip = value.slice(0, slash);
+  const lenStr = value.slice(slash + 1);
+  if (!/^\d+$/.test(lenStr)) {
+    return "Use IPv4 or IPv6 CIDR notation, e.g. 10.244.0.0/16 or fd00:10:244::/56.";
+  }
+  const prefix = Number(lenStr);
+  if (IPV4_PATTERN.test(ip)) {
+    if (!isValidIpv4(ip) || prefix > 32) return "Not a valid IPv4 CIDR.";
+    return null;
+  }
+  if (ip.includes(":")) {
+    if (!isValidIpv6(ip) || prefix > 128) return "Not a valid IPv6 CIDR.";
+    return null;
+  }
+  return "Use IPv4 or IPv6 CIDR notation, e.g. 10.244.0.0/16 or fd00:10:244::/56.";
 }
 
 export function validateFeatureGate(gate: string): string | null {
@@ -133,8 +193,23 @@ export function validateFeatureGate(gate: string): string | null {
 }
 
 export function validateMount(mount: HostMountSpec): string | null {
-  if (!mount.hostPath.trim()) return "Host path is required.";
-  if (!mount.containerPath.trim().startsWith("/")) return "Container path must be absolute.";
+  const host = mount.hostPath.trim();
+  if (!host) return "Host path is required.";
+  if (!(host.startsWith("/") || /^[A-Za-z]:[\\/]/.test(host)) || mount.hostPath.includes("..")) {
+    return "Host path must be absolute.";
+  }
+  const target = mount.containerPath.trim();
+  if (!target.startsWith("/") || mount.containerPath.includes("..") || target === "/") {
+    return "Container path must be absolute.";
+  }
+  if (
+    target === "/var/lib/containerd" ||
+    target.startsWith("/var/lib/containerd/") ||
+    target === "/etc/kubernetes" ||
+    target.startsWith("/etc/kubernetes/")
+  ) {
+    return `${mount.containerPath} is managed by the app.`;
+  }
   return null;
 }
 
@@ -144,6 +219,8 @@ export function validateMount(mount: HostMountSpec): string | null {
  */
 export function validateSpec(spec: ClusterSpec): string[] {
   const issues: string[] = [];
+  const imageIssue = validateImage(spec.image);
+  if (imageIssue) issues.push(imageIssue);
   if (!(CONTROL_PLANE_OPTIONS as readonly number[]).includes(spec.controlPlanes)) {
     issues.push("Control planes must be 1, 3 or 5.");
   }
@@ -157,17 +234,29 @@ export function validateSpec(spec: ClusterSpec): string[] {
   spec.portMappings.forEach((p, i) => {
     const c = validateContainerPort(p.containerPort);
     if (c) issues.push(`Port mapping ${i + 1} container port: ${c}`);
+    if (!PROTOCOLS.has((p.protocol ?? "").toUpperCase())) {
+      issues.push(`Port mapping ${i + 1} protocol must be TCP, UDP or SCTP.`);
+    }
     const h = validateHostPort(p.hostPort);
     if (h) issues.push(`Port mapping ${i + 1} host port: ${h}`);
   });
-  const hostPorts = [
-    ...(spec.ingress ? [spec.ingressHttpPort, spec.ingressHttpsPort] : []),
-    ...spec.portMappings.map((p) => p.hostPort),
+  const hostPorts: { port: number; proto: string }[] = [
+    ...(spec.ingress
+      ? [
+          { port: spec.ingressHttpPort, proto: "TCP" },
+          { port: spec.ingressHttpsPort, proto: "TCP" },
+        ]
+      : []),
+    ...spec.portMappings.map((p) => ({
+      port: p.hostPort,
+      proto: (p.protocol || "TCP").toUpperCase(),
+    })),
   ];
-  const seen = new Set<number>();
-  for (const port of hostPorts) {
-    if (seen.has(port)) issues.push(`Host port ${port} is used more than once.`);
-    seen.add(port);
+  const seen = new Set<string>();
+  for (const { port, proto } of hostPorts) {
+    const key = `${port}/${proto}`;
+    if (seen.has(key)) issues.push(`Host port ${port} is used more than once (${proto}).`);
+    seen.add(key);
   }
   const podIssue = validateCidr(spec.podSubnet);
   if (podIssue) issues.push(`Pod subnet: ${podIssue}`);
@@ -177,9 +266,19 @@ export function validateSpec(spec: ClusterSpec): string[] {
     const issue = validateFeatureGate(g);
     if (issue) issues.push(`Feature gate "${g}": ${issue}`);
   });
+  const mountTargets = new Set<string>();
   spec.mounts.forEach((m, i) => {
     const issue = validateMount(m);
-    if (issue) issues.push(`Mount ${i + 1}: ${issue}`);
+    if (issue) {
+      issues.push(`Mount ${i + 1}: ${issue}`);
+      return;
+    }
+    const norm = m.containerPath.trim().replace(/\/+$/, "");
+    if (mountTargets.has(norm)) {
+      issues.push(`Mount ${i + 1}: container path ${m.containerPath} is used twice.`);
+    } else {
+      mountTargets.add(norm);
+    }
   });
   return issues;
 }

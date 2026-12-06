@@ -52,6 +52,15 @@ pub(crate) fn alert_enabled(p: &crate::config::K8sAlertPrefs, kind: &str) -> boo
         }
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AlertFocus {
+    pub cluster: String,
+    pub kind: Option<String>,
+    pub namespace: Option<String>,
+    pub object: Option<String>,
+}
+
 #[derive(Default)]
 struct WatchState {
     /// Current alerts per cluster.
@@ -62,8 +71,8 @@ struct WatchState {
     api_failures: HashMap<String, u32>,
     /// Last notification per alert key.
     notified: HashMap<String, Instant>,
-    /// Cluster of the latest notification, for click-to-open.
-    last_notified: Option<(String, Instant)>,
+    /// Latest notification focus, for click-to-open.
+    last_notified: Option<(AlertFocus, Instant)>,
 }
 
 fn watch() -> &'static Mutex<WatchState> {
@@ -131,12 +140,16 @@ pub(crate) fn pod_alerts(cluster: &str, pods: &serde_json::Value, now: i64) -> (
                 )),
                 _ => {}
             }
-            let term = &cs["lastState"]["terminated"];
-            if term["reason"].as_str() == Some("OOMKilled") {
-                let at = parse_ts(term["finishedAt"].as_str()).unwrap_or(0);
-                if now - at < 600 {
-                    out.push(mk("oom", "warning", format!("{obj} was OOM-killed")));
-                }
+            let is_recent_oom = [&cs["state"]["terminated"], &cs["lastState"]["terminated"]]
+                .into_iter()
+                .any(|term| {
+                    term["reason"].as_str() == Some("OOMKilled") && {
+                        let at = parse_ts(term["finishedAt"].as_str()).unwrap_or(0);
+                        now - at < 600
+                    }
+                });
+            if is_recent_oom {
+                out.push(mk("oom", "warning", format!("{obj} was OOM-killed")));
             }
             counts.push((ns.clone(), name.clone(), cname.to_string(), cs["restartCount"].as_i64().unwrap_or(0)));
         }
@@ -225,6 +238,9 @@ fn spike_alerts(
         let key = format!("{cluster}|{ns}/{pod}/{c}");
         seen.insert(key.clone());
         let q = hist.entry(key).or_default();
+        if q.back().is_some_and(|(_, last_n)| *n < *last_n) {
+            q.clear();
+        }
         q.push_back((now_i, *n));
         while q.front().is_some_and(|(t, _)| now_i.duration_since(*t) > SPIKE_WINDOW) {
             q.pop_front();
@@ -251,33 +267,36 @@ fn spike_alerts(
 /// Collects the current alerts of one running cluster.
 async fn collect(state: &AppState, cluster: &str) -> Vec<ClusterAlert> {
     let now = now_unix();
-    let nodes = kubectl_json(state, cluster, &["get", "nodes", "-o", "json", "--request-timeout=10s"]).await;
-    let nodes = match nodes {
-        Ok(v) => {
-            watch().lock().unwrap_or_else(|e| e.into_inner()).api_failures.remove(cluster);
-            v
+    let (nodes_res, pods_res, pvcs_res) = tokio::join!(
+        kubectl_json(state, cluster, &["get", "nodes", "-o", "json", "--request-timeout=10s"]),
+        kubectl_json(state, cluster, &["get", "pods", "-A", "-o", "json", "--request-timeout=15s"]),
+        kubectl_json(state, cluster, &["get", "pvc", "-A", "-o", "json", "--request-timeout=10s"]),
+    );
+    if let (Err(e), Err(_)) = (&nodes_res, &pods_res) {
+        let mut w = watch().lock().unwrap_or_else(|e| e.into_inner());
+        let n = w.api_failures.entry(cluster.to_string()).or_default();
+        *n += 1;
+        if *n >= 2 {
+            return vec![ClusterAlert {
+                key: format!("{cluster}|api-down|apiserver"),
+                cluster: cluster.into(),
+                kind: "api-down".into(),
+                severity: "error".into(),
+                namespace: None,
+                object: "kube-apiserver".into(),
+                message: format!("The API server is not answering: {}", first_line(e)),
+                since: now,
+            }];
         }
-        Err(e) => {
-            let mut w = watch().lock().unwrap_or_else(|e| e.into_inner());
-            let n = w.api_failures.entry(cluster.to_string()).or_default();
-            *n += 1;
-            if *n >= 2 {
-                return vec![ClusterAlert {
-                    key: format!("{cluster}|api-down|apiserver"),
-                    cluster: cluster.into(),
-                    kind: "api-down".into(),
-                    severity: "error".into(),
-                    namespace: None,
-                    object: "kube-apiserver".into(),
-                    message: format!("The API server is not answering: {}", first_line(&e)),
-                    since: now,
-                }];
-            }
-            return Vec::new();
-        }
+        return Vec::new();
+    }
+    watch().lock().unwrap_or_else(|e| e.into_inner()).api_failures.remove(cluster);
+
+    let mut out = match nodes_res {
+        Ok(ref nodes) => node_alerts(cluster, nodes, now),
+        Err(_) => Vec::new(),
     };
-    let mut out = node_alerts(cluster, &nodes, now);
-    if let Ok(pods) = kubectl_json(state, cluster, &["get", "pods", "-A", "-o", "json", "--request-timeout=15s"]).await {
+    if let Ok(pods) = pods_res {
         let (a, counts) = pod_alerts(cluster, &pods, now);
         out.extend(a);
         let mut w = watch().lock().unwrap_or_else(|e| e.into_inner());
@@ -291,7 +310,7 @@ async fn collect(state: &AppState, cluster: &str) -> Vec<ClusterAlert> {
             }
         }
     }
-    if let Ok(pvcs) = kubectl_json(state, cluster, &["get", "pvc", "-A", "-o", "json", "--request-timeout=10s"]).await {
+    if let Ok(pvcs) = pvcs_res {
         out.extend(pvc_alerts(cluster, &pvcs, now));
     }
     out
@@ -319,6 +338,9 @@ pub fn spawn_watcher(app: AppHandle) {
             {
                 let mut w = watch().lock().unwrap_or_else(|e| e.into_inner());
                 w.alerts.retain(|c, _| running.contains(c));
+                w.api_failures.retain(|c, _| running.contains(c));
+                w.restarts
+                    .retain(|k, _| k.split_once('|').is_some_and(|(c, _)| running.contains(c)));
             }
             for c in clusters.iter().filter(|c| c.running) {
                 // Nodes still booting: their API is expected to be down.
@@ -355,8 +377,16 @@ pub fn spawn_watcher(app: AppHandle) {
                             ok
                         })
                         .collect();
-                    if !fresh.is_empty() {
-                        w.last_notified = Some((c.name.clone(), now_i));
+                    if let Some(first) = fresh.first() {
+                        w.last_notified = Some((
+                            AlertFocus {
+                                cluster: c.name.clone(),
+                                kind: Some(first.kind.clone()),
+                                namespace: first.namespace.clone(),
+                                object: Some(first.object.clone()),
+                            },
+                            now_i,
+                        ));
                     }
                     w.notified.retain(|_, t| now_i.duration_since(*t) < NOTIFY_COOLDOWN * 4);
                     fresh
@@ -436,14 +466,14 @@ pub(crate) async fn scan_cluster_alerts(state: &AppState, cluster: Option<&str>)
 
 static WATCHER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The cluster of a notification shown in the last two minutes, consumed
+/// Details of a notification shown in the last two minutes, consumed
 /// once: the window calls this when it gains focus (clicking a desktop
-/// notification focuses the app), and opens that cluster.
+/// notification focuses the app), and opens that cluster/resource.
 #[tauri::command]
-pub fn take_alert_focus() -> Option<String> {
+pub fn take_alert_focus() -> Option<AlertFocus> {
     let mut w = watch().lock().unwrap_or_else(|e| e.into_inner());
     match w.last_notified.take() {
-        Some((c, t)) if t.elapsed() < Duration::from_secs(120) => Some(c),
+        Some((focus, t)) if t.elapsed() < Duration::from_secs(120) => Some(focus),
         _ => None,
     }
 }
@@ -479,16 +509,47 @@ fn histories() -> &'static Mutex<HashMap<String, HistoryFile>> {
     H.get_or_init(Default::default)
 }
 
+/// Serializes disk writes (`record_history`, `flush_all_histories`) against
+/// deletions (`forget_cluster`). Whenever both locks are held, acquire
+/// `history_io_lock()` BEFORE `histories()`.
+fn history_io_lock() -> &'static Mutex<()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(Default::default)
+}
+
 fn load_history(cluster: &str) -> HistoryFile {
+    if super::kind::check_cluster_name(cluster).is_err() {
+        return HistoryFile::default();
+    }
     std::fs::read(history_dir().join(format!("{cluster}.json")))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
 
+fn write_history_file(dir: &std::path::Path, name: &str, body: &[u8]) {
+    if super::kind::check_cluster_name(name).is_err() {
+        return;
+    }
+    let tmp = dir.join(format!("{name}.json.tmp"));
+    let res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(body)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, dir.join(format!("{name}.json")))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 /// Appends a minute sample; every 15 minutes folds the last quarter-hour
 /// into the 7-day ring. Returns whether the file should be flushed.
 pub(crate) fn push_sample(h: &mut HistoryFile, s: HistorySample) -> bool {
+    if h.minute.back().is_some_and(|b| s.t < b.t) {
+        return false;
+    }
     let bucket = s.t / 900;
     let prev_bucket = h.minute.back().map(|p| p.t / 900);
     if let Some(pb) = prev_bucket.filter(|pb| *pb != bucket) {
@@ -519,7 +580,10 @@ pub(crate) fn push_sample(h: &mut HistoryFile, s: HistorySample) -> bool {
 /// `histories` lock is held, so a slow disk cannot stall other history callers.
 async fn record_history(clusters: &[super::kind::KindCluster]) {
     let t = now_unix();
-    let running: Vec<&super::kind::KindCluster> = clusters.iter().filter(|c| c.running).collect();
+    let running: Vec<&super::kind::KindCluster> = clusters
+        .iter()
+        .filter(|c| c.running && super::kind::check_cluster_name(&c.name).is_ok())
+        .collect();
     let missing: Vec<String> = {
         let all = histories().lock().unwrap_or_else(|e| e.into_inner());
         running.iter().filter(|c| !all.contains_key(&c.name)).map(|c| c.name.clone()).collect()
@@ -571,12 +635,49 @@ async fn record_history(clusters: &[super::kind::KindCluster]) {
         return;
     }
     let _ = tokio::task::spawn_blocking(move || {
+        let _io = history_io_lock().lock().unwrap_or_else(|e| e.into_inner());
         let dir = history_dir();
         let _ = std::fs::create_dir_all(&dir);
+        let live: HashSet<String> = histories()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
         for (name, body) in writes {
-            let tmp = dir.join(format!("{name}.json.tmp"));
-            if std::fs::write(&tmp, body).is_ok() {
-                let _ = std::fs::rename(&tmp, dir.join(format!("{name}.json")));
+            if live.contains(&name) {
+                write_history_file(&dir, &name, &body);
+            }
+        }
+    })
+    .await;
+}
+
+/// Flushes every in-memory cluster history to disk (e.g. on clean shutdown).
+pub async fn flush_all_histories() {
+    let writes: Vec<(String, Vec<u8>)> = {
+        let all = histories().lock().unwrap_or_else(|e| e.into_inner());
+        all.iter()
+            .filter(|(name, _)| super::kind::check_cluster_name(name).is_ok())
+            .filter_map(|(name, h)| serde_json::to_vec(h).ok().map(|b| (name.clone(), b)))
+            .collect()
+    };
+    if writes.is_empty() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        let _io = history_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = history_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let live: HashSet<String> = histories()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        for (name, body) in writes {
+            if live.contains(&name) {
+                write_history_file(&dir, &name, &body);
             }
         }
     })
@@ -593,14 +694,20 @@ pub(crate) fn history_range(h: &HistoryFile, range: &str, now: i64) -> Result<Ve
         _ => return Err(format!("unknown range '{range}' (1h, 6h, 24h, 7d)")),
     };
     let mut out: Vec<HistorySample> = src.iter().filter(|s| now - s.t <= secs).cloned().collect();
-    // The 7-day view also shows the quarter-hour not folded yet.
+    // The 7-day view also shows the quarter-hour not folded yet (only if still
+    // within the 7-day window and strictly newer than the last folded bucket).
     if range == "7d" {
         if let Some(last) = h.minute.back() {
-            if out.last().is_none_or(|q| last.t / 900 > q.t / 900) {
+            if now - last.t <= secs
+                && out
+                    .last()
+                    .is_none_or(|q| last.t > q.t && last.t / 900 > q.t / 900)
+            {
                 out.push(last.clone());
             }
         }
     }
+    out.sort_by_key(|s| s.t);
     Ok(out)
 }
 
@@ -625,14 +732,20 @@ pub(crate) fn forget_cluster(cluster: &str) {
     if super::kind::check_cluster_name(cluster).is_err() {
         return;
     }
-    histories().lock().unwrap_or_else(|e| e.into_inner()).remove(cluster);
-    let _ = std::fs::remove_file(history_dir().join(format!("{cluster}.json")));
+    {
+        let _io = history_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+        histories().lock().unwrap_or_else(|e| e.into_inner()).remove(cluster);
+        let dir = history_dir();
+        let _ = std::fs::remove_file(dir.join(format!("{cluster}.json")));
+        let _ = std::fs::remove_file(dir.join(format!("{cluster}.json.tmp")));
+    }
     let mut w = watch().lock().unwrap_or_else(|e| e.into_inner());
     w.alerts.remove(cluster);
     // A deleted cluster must not keep its API-failure streak (the next cluster
     // with this name would start one failure from the alert threshold).
     w.api_failures.remove(cluster);
-    w.restarts.remove(cluster);
+    let prefix = format!("{cluster}|");
+    w.restarts.retain(|k, _| !k.starts_with(&prefix));
 }
 
 #[cfg(test)]
@@ -739,5 +852,45 @@ mod tests {
         assert!(!alert_enabled(&p, "oom"));
         p.enabled = false;
         assert!(!alert_enabled(&p, "crash-loop"));
+    }
+
+    #[test]
+    fn oom_in_state_terminated_and_spike_reset_on_recreate() {
+        let now = 1_800_000_000;
+        let fin = chrono::DateTime::from_timestamp(now - 30, 0).unwrap().to_rfc3339();
+        let pods = serde_json::json!({"items": [{
+            "metadata": {"namespace": "app", "name": "job-1"},
+            "spec": {"restartPolicy": "Never"},
+            "status": {"containerStatuses": [{
+                "name": "worker",
+                "restartCount": 0,
+                "state": {"terminated": {"reason": "OOMKilled", "finishedAt": fin, "exitCode": 137}}
+            }]}
+        }]});
+        let (a, _) = pod_alerts("dev", &pods, now);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].kind, "oom");
+
+        let mut hist = HashMap::new();
+        let t0 = Instant::now();
+        let c = |n| vec![("ns".to_string(), "p".to_string(), "c".to_string(), n)];
+        assert!(spike_alerts("dev", &c(5), &mut hist, t0, 0).is_empty());
+        // Pod recreated: restartCount drops back to 0 -> deque resets, then 3 restarts trigger spike.
+        assert!(spike_alerts("dev", &c(0), &mut hist, t0 + Duration::from_secs(30), 0).is_empty());
+        assert_eq!(spike_alerts("dev", &c(3), &mut hist, t0 + Duration::from_secs(60), 0).len(), 1);
+    }
+
+    #[test]
+    fn history_7d_ignores_stale_minute_fallback_and_keeps_order() {
+        let mut h = HistoryFile::default();
+        let base = 1_800_000_000 / 900 * 900;
+        // Stale minute sample older than 7 days must not be returned in 7d view.
+        h.minute.push_back(HistorySample { t: base, cpu_percent: 10.0, ..Default::default() });
+        let far_future = base + 8 * 24 * 3600;
+        assert!(history_range(&h, "7d", far_future).unwrap().is_empty());
+
+        // Out-of-order push_sample is ignored.
+        assert!(!push_sample(&mut h, HistorySample { t: base - 60, cpu_percent: 1.0, ..Default::default() }));
+        assert_eq!(h.minute.len(), 1);
     }
 }

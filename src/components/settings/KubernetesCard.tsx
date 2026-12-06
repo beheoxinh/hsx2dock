@@ -14,32 +14,67 @@ import type { KindInstallStatus } from "../../types";
  * the Create-cluster form. Saves on explicit Save (text fields), always via a
  * fresh config read so other Settings fields are never clobbered.
  */
-export const KubernetesCard: React.FC<{ visible?: boolean }> = ({ visible = true }) => {
+export const KubernetesCard: React.FC<{ visible?: boolean; refreshKey?: number }> = ({
+  visible = true,
+  refreshKey,
+}) => {
   const toast = useToast();
   const [status, setStatus] = useState<KindInstallStatus | null>(null);
-  const [nodes, setNodes] = useState(1);
+  const [nodesDraft, setNodesDraft] = useState("1");
   const [image, setImage] = useState("");
   const [saving, setSaving] = useState(false);
   const [autoStart, setAutoStart] = useState(false);
-  const [startDelay, setStartDelay] = useState(5);
+  const [delayDraft, setDelayDraft] = useState("5");
+
+  const clampNodes = (raw: string) => {
+    const parsed = Number(raw);
+    return Math.min(5, Math.max(1, Number.isFinite(parsed) && raw.trim() !== "" ? Math.round(parsed) : 1));
+  };
+
+  const clampDelay = (raw: string) => {
+    const parsed = Number(raw);
+    return Math.min(120, Math.max(0, Number.isFinite(parsed) && raw.trim() !== "" ? Math.round(parsed) : 0));
+  };
 
   useEffect(() => {
-    api.kindStatus().then(setStatus).catch(() => {});
+    let mounted = true;
+    api
+      .kindStatus()
+      .then((s) => {
+        if (mounted) setStatus(s);
+      })
+      .catch(() => {});
     api
       .getAppConfig()
       .then((cfg) => {
-        setNodes(Math.min(5, Math.max(1, cfg.kind_default_nodes ?? 1)));
+        if (!mounted) return;
+        setNodesDraft(String(Math.min(5, Math.max(1, cfg.kind_default_nodes ?? 1))));
         setImage(cfg.kind_default_image ?? "");
         setAutoStart(cfg.kind_auto_start ?? false);
-        setStartDelay(Math.min(120, Math.max(0, cfg.kind_auto_start_delay ?? 5)));
+        setDelayDraft(String(Math.min(120, Math.max(0, cfg.kind_auto_start_delay ?? 5))));
       })
       .catch(() => {});
-    return onBinaryInstalled((target) => {
-      if (target === "kind") api.kindStatus().then(setStatus).catch(() => {});
+    const unsub = onBinaryInstalled((target) => {
+      if (target === "kind") {
+        api
+          .kindStatus()
+          .then((s) => {
+            if (mounted) setStatus(s);
+          })
+          .catch(() => {});
+      }
     });
-  }, []);
+    return () => {
+      mounted = false;
+      unsub();
+    };
+  }, [visible, refreshKey]);
 
   const handleSave = async () => {
+    const nodes = clampNodes(nodesDraft);
+    const startDelay = clampDelay(delayDraft);
+    setNodesDraft(String(nodes));
+    setDelayDraft(String(startDelay));
     try {
       setSaving(true);
       await api.patchAppConfig({
@@ -90,13 +125,11 @@ export const KubernetesCard: React.FC<{ visible?: boolean }> = ({ visible = true
             Default nodes
           </label>
           <input
-            type="number"
-            min={1}
-            max={5}
-            value={nodes}
-            onChange={(e) =>
-              setNodes(Math.min(5, Math.max(1, Number(e.target.value) || 1)))
-            }
+            type="text"
+            inputMode="numeric"
+            value={nodesDraft}
+            onChange={(e) => setNodesDraft(e.target.value)}
+            onBlur={() => setNodesDraft(String(clampNodes(nodesDraft)))}
             className="w-full h-9 px-3 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500"
           />
         </div>
@@ -137,13 +170,11 @@ export const KubernetesCard: React.FC<{ visible?: boolean }> = ({ visible = true
               Delay between starts (seconds)
             </label>
             <input
-              type="number"
-              min={0}
-              max={120}
-              value={startDelay}
-              onChange={(e) =>
-                setStartDelay(Math.min(120, Math.max(0, Number(e.target.value) || 0)))
-              }
+              type="text"
+              inputMode="numeric"
+              value={delayDraft}
+              onChange={(e) => setDelayDraft(e.target.value)}
+              onBlur={() => setDelayDraft(String(clampDelay(delayDraft)))}
               className="w-full h-9 px-3 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500"
             />
           </div>

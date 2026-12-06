@@ -3,6 +3,7 @@ import { Terminal, Power, Save, FileCode2, Check, HardDrive, Palette, FolderEdit
 import { Card } from "../components/ui/Card";
 import { useToast } from "../components/ui/Toast";
 import { Button } from "../components/ui/Button";
+import { Switch } from "../components/ui/Switch";
 import { EndpointsCard } from "../components/settings/EndpointsCard";
 import { EngineHealthCard } from "../components/settings/EngineHealthCard";
 import { RegistriesCard } from "../components/settings/RegistriesCard";
@@ -14,6 +15,7 @@ import { binaryStatus } from "../lib/binaryUpdateModel";
 import { useModal } from "../components/ui/ModalContext";
 import { api } from "../lib/api";
 import { invalidateTerminalSettings } from "../lib/terminalSettings";
+import { useTheme, type ThemeMode } from "../lib/theme";
 import type {
   AppConfig,
   CliBridgeStatus,
@@ -49,23 +51,6 @@ const SETTINGS_TABS: {
   { id: "registry", label: "Registry", icon: Boxes },
 ];
 
-/** Pill switch shared by the Window Behaviour rows. */
-const Switch: React.FC<{ on: boolean }> = ({ on }) => (
-  <span
-    aria-hidden="true"
-    className={`relative w-10 rounded-none border transition-colors shrink-0 ${
-      on ? "bg-emerald-500/30 border-emerald-500/50" : "bg-zinc-800 border-zinc-700"
-    }`}
-    style={{ height: "1.375rem" }}
-  >
-    <span
-      className={`absolute top-1/2 -translate-y-1/2 w-4 h-4 rounded-none transition-all ${
-        on ? "left-[1.3rem] bg-emerald-400" : "left-0.5 bg-zinc-500"
-      }`}
-    />
-  </span>
-);
-
 /** One labelled switch row; `disabled` keeps the dependent option visible but
  *  explains why it cannot be changed instead of hiding it outright. */
 const ToggleRow: React.FC<{
@@ -75,27 +60,29 @@ const ToggleRow: React.FC<{
   disabled?: boolean;
   onToggle: () => void;
 }> = ({ title, desc, on, disabled = false, onToggle }) => (
-  <button
-    type="button"
-    role="switch"
-    aria-checked={on}
-    disabled={disabled}
-    onClick={onToggle}
+  <div
     className={`w-full flex items-center justify-between gap-4 py-3 text-left ${
-      disabled ? "opacity-50 cursor-not-allowed" : ""
+      disabled ? "opacity-50" : ""
     }`}
   >
-    <span>
+    <div>
       <span className="block font-medium text-sm text-zinc-200">{title}</span>
       <span className="block text-xs text-zinc-400 mt-0.5">{desc}</span>
-    </span>
-    <Switch on={on} />
-  </button>
+    </div>
+    <Switch
+      label={title}
+      hideLabel
+      checked={on}
+      disabled={disabled}
+      onChange={() => onToggle()}
+    />
+  </div>
 );
 
 export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0 }) => {
   const toast = useToast();
   const modal = useModal();
+  const { mode: themeMode, setTheme } = useTheme();
   const [tab, setTabState] = useState<SettingsTab>(() => lastSettingsTab);
   const setTab = (next: SettingsTab) => {
     lastSettingsTab = next;
@@ -103,9 +90,13 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
   };
   const binaries = useBinaryUpdates();
   const [config, setConfig] = useState<AppConfig | null>(null);
+  const [loadingConfig, setLoadingConfig] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [cliStatus, setCliStatus] = useState<CliBridgeStatus | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [fontSizeDraft, setFontSizeDraft] = useState("12");
+  const [memoryLimitDraft, setMemoryLimitDraft] = useState("0");
 
   // Modal Migration State
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -124,22 +115,29 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
 
   const loadSettings = async () => {
     try {
+      setLoadingConfig(true);
+      setLoadError(null);
       const [cfg, cli] = await Promise.all([
         api.getAppConfig(),
-        api.getCliBridgeStatus(),
+        api.getCliBridgeStatus().catch(() => null),
       ]);
       setConfig(cfg);
       setCliStatus(cli);
+      setFontSizeDraft(String(cfg.terminal_font_size ?? 12));
+      setMemoryLimitDraft(String(cfg.engine_memory_limit_mb ?? 0));
     } catch (e) {
       console.error(e);
+      setLoadError(String(e));
+    } finally {
+      setLoadingConfig(false);
     }
   };
 
   // Caddy Gateway state
   const [caddyStatus, setCaddyStatus] = useState<CaddyInstallStatus | null>(null);
   const [togglingCaddy, setTogglingCaddy] = useState(false);
-  const [caddyHttpPort, setCaddyHttpPort] = useState<number>(80);
-  const [caddyHttpsPort, setCaddyHttpsPort] = useState<number>(443);
+  const [caddyHttpPortDraft, setCaddyHttpPortDraft] = useState("80");
+  const [caddyHttpsPortDraft, setCaddyHttpsPortDraft] = useState("443");
   const [savingPorts, setSavingPorts] = useState(false);
 
   const [cliResolution, setCliResolution] = useState<CliResolution | null>(null);
@@ -178,8 +176,8 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
     try {
       const st = await api.getGatewayStatus();
       setCaddyStatus(st);
-      setCaddyHttpPort(st.http_port);
-      setCaddyHttpsPort(st.https_port);
+      setCaddyHttpPortDraft(String(st.http_port));
+      setCaddyHttpsPortDraft(String(st.https_port));
     } catch (e) {
       console.error("Failed to load Caddy status:", e);
     }
@@ -194,7 +192,9 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
       setCaddyStatus((prev) => (prev ? { ...prev, running: isRunning } : prev));
       toast.success(
         isRunning ? "Caddy Gateway Started" : "Caddy Gateway Stopped",
-        isRunning ? `Listening on :${caddyHttpPort} and :${caddyHttpsPort}` : "Process terminated"
+        isRunning
+          ? `Listening on :${caddyStatus.http_port} and :${caddyStatus.https_port}`
+          : "Process terminated"
       );
     } catch (e) {
       toast.error("Gateway toggle failed", String(e));
@@ -204,14 +204,27 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
   };
 
   const handleSavePorts = async () => {
-    if (caddyHttpPort === caddyHttpsPort) {
+    const httpPort = Number(caddyHttpPortDraft.trim());
+    const httpsPort = Number(caddyHttpsPortDraft.trim());
+    if (
+      !Number.isInteger(httpPort) ||
+      httpPort < 1 ||
+      httpPort > 65535 ||
+      !Number.isInteger(httpsPort) ||
+      httpsPort < 1 ||
+      httpsPort > 65535
+    ) {
+      toast.error("Invalid ports", "HTTP and HTTPS ports must be integers between 1 and 65535");
+      return;
+    }
+    if (httpPort === httpsPort) {
       toast.error("Invalid ports", "HTTP and HTTPS ports must be distinct");
       return;
     }
     setSavingPorts(true);
     try {
-      await api.setGatewayPorts(caddyHttpPort, caddyHttpsPort);
-      toast.success("Gateway ports updated", `HTTP: ${caddyHttpPort} · HTTPS: ${caddyHttpsPort}`);
+      await api.setGatewayPorts(httpPort, httpsPort);
+      toast.success("Gateway ports updated", `HTTP: ${httpPort} · HTTPS: ${httpsPort}`);
       await loadCaddyStatus();
     } catch (e) {
       toast.error("Failed to update ports", String(e));
@@ -286,23 +299,31 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
 
     try {
       setSaving(true);
+      const parsedFontSize = parseInt(fontSizeDraft.trim(), 10);
+      const terminal_font_size = Number.isFinite(parsedFontSize)
+        ? Math.min(Math.max(parsedFontSize, 8), 32)
+        : 12;
+      const parsedMemLimit = Number(memoryLimitDraft.trim() || "0");
+      const engine_memory_limit_mb = Number.isFinite(parsedMemLimit)
+        ? Math.max(0, Math.floor(parsedMemLimit))
+        : 0;
+      setFontSizeDraft(String(terminal_font_size));
+      setMemoryLimitDraft(String(engine_memory_limit_mb));
+
       // Only the fields this form owns are sent; the backend merges them into
-      // the live config, so cards that saved in the meantime are not undone.
+      // the live config, so cards that saved in the meantime (like CLI bridge
+      // or notifications) are not undone.
       const fields: Partial<AppConfig> = {
-        cli_bridge_enabled: config.cli_bridge_enabled,
         cli_mode: config.cli_mode,
         auto_start_daemon: config.auto_start_daemon,
-        theme: config.theme,
+        theme: themeMode,
         close_to_tray: !!config.close_to_tray,
         auto_start_on_boot: !!config.auto_start_on_boot,
         start_minimized: !!config.start_minimized,
         compose_file: config.compose_file,
         terminal_shell: config.terminal_shell,
-        terminal_font_size: config.terminal_font_size,
-        engine_memory_limit_mb: Math.max(
-          0,
-          Math.floor(Number(config.engine_memory_limit_mb) || 0)
-        ),
+        terminal_font_size,
+        engine_memory_limit_mb,
         engine_cpu_cores: (config.engine_cpu_cores ?? "").trim(),
       };
       await api.patchAppConfig(fields);
@@ -318,7 +339,42 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
     }
   };
 
-  if (!config) return null;
+  if (loadingConfig && !config) {
+    return (
+      <div className="flex h-full items-center justify-center p-8 text-xs text-zinc-500">
+        Loading settings…
+      </div>
+    );
+  }
+
+  if (loadError && !config) {
+    return (
+      <div className="flex h-full items-center justify-center p-8">
+        <div className="max-w-md w-full rounded-none border border-rose-500/30 bg-rose-500/5 p-6 space-y-4">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-white">Failed to load settings</h3>
+              <p className="text-xs text-rose-300/90 mt-1 break-words">{loadError}</p>
+            </div>
+          </div>
+          <Button type="button" variant="primary" size="sm" onClick={loadSettings}>
+            Retry
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!config) {
+    return (
+      <div className="flex h-full items-center justify-center p-8">
+        <Button type="button" variant="primary" size="sm" onClick={loadSettings}>
+          Retry
+        </Button>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -347,7 +403,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                   aria-selected={active}
                   aria-controls={`settings-panel-${id}`}
                   onClick={() => setTab(id)}
-                  className={`group relative -mb-px flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-t-lg border-b-2 px-4 py-3 text-sm font-medium transition-colors ${
+                  className={`group relative -mb-px flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-none border-b-2 px-4 py-3 text-sm font-medium transition-colors ${
                     active
                       ? "border-emerald-500 text-white"
                       : "border-transparent text-zinc-400 hover:bg-zinc-900/40 hover:text-zinc-200"
@@ -402,28 +458,13 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                 </span>
               </div>
               <select
-                value={config.theme || "dark"}
+                value={themeMode}
                 onChange={(e) => {
-                  const val = e.target.value;
+                  const val = e.target.value as ThemeMode;
+                  setTheme(val);
                   setConfig({ ...config, theme: val });
-                  if (val === "dark") {
-                    document.documentElement.classList.add("dark");
-                    document.documentElement.classList.remove("light");
-                    localStorage.setItem("theme", "dark");
-                  } else if (val === "light") {
-                    document.documentElement.classList.remove("dark");
-                    document.documentElement.classList.add("light");
-                    localStorage.setItem("theme", "light");
-                  } else {
-                    localStorage.removeItem("theme");
-                    if (window.matchMedia("(prefers-color-scheme: dark)").matches) {
-                      document.documentElement.classList.add("dark");
-                    } else {
-                      document.documentElement.classList.remove("dark");
-                    }
-                  }
                 }}
-                className="h-10 px-3 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-white focus:outline-none focus:border-blue-500 cursor-pointer [&>option]:bg-zinc-900 [&>option]:text-white"
+                className="h-10 px-3 rounded-none bg-zinc-900 border border-zinc-800 text-xs text-white focus:outline-none focus:border-blue-500 cursor-pointer"
               >
                 <option value="dark">Dark Theme</option>
                 <option value="light">Light Theme</option>
@@ -432,7 +473,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
             </div>
           </Card>
 
-          <NotificationsCard />
+          <NotificationsCard refreshKey={refreshKey} />
 
           {/* Interactive Terminal */}
           <Card className="space-y-4">
@@ -460,7 +501,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                 value={config.terminal_shell || "sh"}
                 onChange={(e) => setConfig({ ...config, terminal_shell: e.target.value })}
                 placeholder="sh"
-                className="w-full h-10 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500 font-mono"
+                className="w-full h-10 px-3.5 rounded-none bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500 font-mono"
               />
               <datalist id="terminal-shell-presets">
                 <option value="sh" />
@@ -484,17 +525,9 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                 type="number"
                 min={8}
                 max={32}
-                value={config.terminal_font_size ?? 12}
-                onChange={(e) => {
-                  const n = parseInt(e.target.value, 10);
-                  setConfig({
-                    ...config,
-                    terminal_font_size: Number.isFinite(n)
-                      ? Math.min(Math.max(n, 8), 32)
-                      : 12,
-                  });
-                }}
-                className="w-24 h-10 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500 font-mono text-center"
+                value={fontSizeDraft}
+                onChange={(e) => setFontSizeDraft(e.target.value)}
+                className="w-24 h-10 px-3.5 rounded-none bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500 font-mono text-center"
               />
             </div>
           </Card>
@@ -573,7 +606,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
             </div>
 
             {/* Endpoints (bundled + remote) — the "which engine" half of this card. */}
-            <EndpointsCard />
+            <EndpointsCard refreshKey={refreshKey} />
 
             {/* Lifecycle: the one engine setting that is not an update. */}
             <div className="flex items-center justify-between py-2">
@@ -585,17 +618,12 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                   Boot the rootless dockerd when this app opens
                 </span>
               </div>
-              <label className="relative inline-flex items-center cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={config.auto_start_daemon}
-                  onChange={(e) =>
-                    setConfig({ ...config, auto_start_daemon: e.target.checked })
-                  }
-                  className="sr-only peer"
-                />
-                <div className="w-11 h-6 bg-zinc-800 peer-focus:outline-none rounded-none peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-none after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600"></div>
-              </label>
+              <Switch
+                label="Auto-start on App Launch"
+                hideLabel
+                checked={!!config.auto_start_daemon}
+                onChange={(next) => setConfig({ ...config, auto_start_daemon: next })}
+              />
             </div>
 
             {/* Resource limits */}
@@ -617,19 +645,11 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                     type="number"
                     min={0}
                     step={128}
-                    value={config.engine_memory_limit_mb ?? 0}
-                    onChange={(e) =>
-                      setConfig({
-                        ...config,
-                        engine_memory_limit_mb: Math.max(
-                          0,
-                          Math.floor(Number(e.target.value) || 0)
-                        ),
-                      })
-                    }
+                    value={memoryLimitDraft}
+                    onChange={(e) => setMemoryLimitDraft(e.target.value)}
                     placeholder="0 = unlimited"
                     aria-label="Engine memory cap in MiB"
-                    className="h-9 w-full rounded-lg bg-zinc-900 border border-zinc-800 px-3 text-sm text-white focus:outline-none focus:border-blue-500 transition-colors"
+                    className="h-9 w-full rounded-none bg-zinc-900 border border-zinc-800 px-3 text-sm text-white focus:outline-none focus:border-blue-500 transition-colors"
                   />
                 </label>
                 <label className="space-y-1">
@@ -645,7 +665,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                     }
                     placeholder="e.g. 2.5 — empty = unlimited"
                     aria-label="Engine CPU cap in cores"
-                    className="h-9 w-full rounded-lg bg-zinc-900 border border-zinc-800 px-3 text-sm text-white focus:outline-none focus:border-blue-500 transition-colors"
+                    className="h-9 w-full rounded-none bg-zinc-900 border border-zinc-800 px-3 text-sm text-white focus:outline-none focus:border-blue-500 transition-colors"
                   />
                 </label>
               </div>
@@ -690,7 +710,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                   readOnly
                   disabled
                   value={config.data_root || "Default: ~/.local/share/hsx2dock/data"}
-                  className="flex-1 h-10 px-3.5 rounded-xl bg-zinc-950/80 border border-zinc-800 text-sm text-zinc-300 font-mono cursor-not-allowed select-text opacity-90"
+                  className="flex-1 h-10 px-3.5 rounded-none bg-zinc-950/80 border border-zinc-800 text-sm text-zinc-300 font-mono cursor-not-allowed select-text opacity-90"
                 />
                 <Button
                   type="button"
@@ -732,7 +752,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
               </div>
             </div>
 
-            <EngineHealthCard />
+            <EngineHealthCard refreshKey={refreshKey} />
           </Card>
 
           <KubernetesCard visible={tab === "engine"} />
@@ -749,7 +769,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
           {/* Docker CLI */}
           <Card className="space-y-4">
             <div className="flex items-center gap-3 pb-3 border-b border-zinc-800">
-              <div className="p-2 rounded-lg bg-zinc-800/80 border border-zinc-700/50">
+              <div className="p-2 rounded-none bg-zinc-800/80 border border-zinc-700/50">
                 <Terminal className="w-5 h-5 text-emerald-400" />
               </div>
               <div className="flex-1">
@@ -764,7 +784,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
               <div className="space-y-3">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span
-                    className={`text-xs font-medium px-2 py-0.5 rounded border ${
+                    className={`text-xs font-medium px-2 py-0.5 rounded-none border ${
                       cliResolution.source === "system"
                         ? "bg-sky-500/10 text-sky-300 border-sky-500/30"
                         : "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
@@ -777,7 +797,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                 </div>
 
                 <div className="grid gap-2 text-xs">
-                  <div className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-zinc-950 border border-zinc-800">
+                  <div className="flex items-center justify-between gap-3 p-2.5 rounded-none bg-zinc-950 border border-zinc-800">
                     <span className="text-zinc-400">System</span>
                     <span className="font-mono text-zinc-300 truncate">
                       {cliResolution.system_path
@@ -785,7 +805,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                         : "not installed"}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-zinc-950 border border-zinc-800">
+                  <div className="flex items-center justify-between gap-3 p-2.5 rounded-none bg-zinc-950 border border-zinc-800">
                     <span className="text-zinc-400">Bundled</span>
                     <span className="font-mono text-zinc-300 truncate">
                       {cliResolution.bundled_version
@@ -807,7 +827,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
               <select
                 value={config?.cli_mode ?? "auto"}
                 onChange={(e) => setConfig((c) => (c ? { ...c, cli_mode: e.target.value } : c))}
-                className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white focus:border-blue-500 focus:outline-none"
+                className="w-full px-3 py-2 rounded-none bg-zinc-950 border border-zinc-800 text-sm text-white focus:border-blue-500 focus:outline-none"
               >
                 <option value="auto">Automatic — use whichever is newer</option>
                 <option value="system">Always use the system docker</option>
@@ -823,7 +843,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                 Terminal access
               </p>
 
-              <div className="flex items-start justify-between gap-4 p-3 rounded-lg bg-zinc-950 border border-zinc-800">
+              <div className="flex items-start justify-between gap-4 p-3 rounded-none bg-zinc-950 border border-zinc-800">
                 <div className="flex-1">
                   <p className="text-sm text-zinc-200">Socket bridge</p>
                   <p className="text-xs text-zinc-500 mt-0.5">
@@ -832,15 +852,12 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                     <span className="font-mono">docker</span> reaches this app's engine.
                   </p>
                 </div>
-                <label className="relative inline-flex items-center cursor-pointer shrink-0">
-                  <input
-                    type="checkbox"
-                    className="sr-only peer"
-                    checked={config.cli_bridge_enabled}
-                    onChange={(e) => handleToggleCliBridge(e.target.checked)}
-                  />
-                  <div className="w-11 h-6 bg-zinc-800 peer-focus:outline-none rounded-none peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-none after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
-                </label>
+                <Switch
+                  label="Socket bridge"
+                  hideLabel
+                  checked={!!config.cli_bridge_enabled}
+                  onChange={(next) => void handleToggleCliBridge(next)}
+                />
               </div>
 
               <div className="flex items-center justify-between px-3 py-2 text-xs">
@@ -866,7 +883,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
               </div>
             </div>
 
-            <div className="flex items-start justify-between gap-4 p-3 rounded-lg bg-zinc-950 border border-zinc-800">
+            <div className="flex items-start justify-between gap-4 p-3 rounded-none bg-zinc-950 border border-zinc-800">
               <div className="flex-1">
                 <p className="text-sm text-zinc-200">Expose docker in your terminal</p>
                 <p className="text-xs text-zinc-500 mt-0.5">
@@ -905,7 +922,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                 type="button"
                 onClick={handleToggleShim}
                 disabled={shimBusy}
-                className={`shrink-0 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors border ${
+                className={`shrink-0 px-3 py-1.5 rounded-none text-xs font-medium transition-colors border ${
                   shimStatus?.installed
                     ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20"
                     : "bg-zinc-800 text-zinc-300 border-zinc-700 hover:bg-zinc-700"
@@ -974,7 +991,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
           <Card className="space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-zinc-800">
               <div className="flex items-center gap-3">
-                <div className="p-2 rounded-lg bg-zinc-800/80 border border-zinc-700/50">
+                <div className="p-2 rounded-none bg-zinc-800/80 border border-zinc-700/50">
                   <Globe className="w-5 h-5 text-sky-400" />
                 </div>
                 <div>
@@ -1037,9 +1054,9 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                     type="number"
                     min={1}
                     max={65535}
-                    value={caddyHttpPort}
-                    onChange={(e) => setCaddyHttpPort(parseInt(e.target.value, 10) || 80)}
-                    className="w-full h-9 px-3 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white font-mono focus:outline-none focus:border-blue-500"
+                    value={caddyHttpPortDraft}
+                    onChange={(e) => setCaddyHttpPortDraft(e.target.value)}
+                    className="w-full h-9 px-3 rounded-none bg-zinc-950 border border-zinc-800 text-sm text-white font-mono focus:outline-none focus:border-blue-500"
                   />
                 </div>
                 <span className="text-[11px] text-zinc-500 block">
@@ -1056,9 +1073,9 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                     type="number"
                     min={1}
                     max={65535}
-                    value={caddyHttpsPort}
-                    onChange={(e) => setCaddyHttpsPort(parseInt(e.target.value, 10) || 443)}
-                    className="w-full h-9 px-3 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white font-mono focus:outline-none focus:border-blue-500"
+                    value={caddyHttpsPortDraft}
+                    onChange={(e) => setCaddyHttpsPortDraft(e.target.value)}
+                    className="w-full h-9 px-3 rounded-none bg-zinc-950 border border-zinc-800 text-sm text-white font-mono focus:outline-none focus:border-blue-500"
                   />
                 </div>
                 <span className="text-[11px] text-zinc-500 block">
@@ -1077,8 +1094,8 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                 size="sm"
                 disabled={
                   savingPorts ||
-                  (caddyHttpPort === (caddyStatus?.http_port ?? 80) &&
-                    caddyHttpsPort === (caddyStatus?.https_port ?? 443))
+                  (caddyHttpPortDraft.trim() === String(caddyStatus?.http_port ?? 80) &&
+                    caddyHttpsPortDraft.trim() === String(caddyStatus?.https_port ?? 443))
                 }
                 onClick={handleSavePorts}
                 className="gap-1.5"
@@ -1108,7 +1125,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                 placeholder="e.g. ~/projects/my-app/docker-compose.yml"
                 value={config.compose_file}
                 onChange={(e) => setConfig({ ...config, compose_file: e.target.value })}
-                className="w-full h-10 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500 font-mono"
+                className="w-full h-10 px-3.5 rounded-none bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500 font-mono"
               />
             </div>
           </Card>
@@ -1149,7 +1166,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
       {/* Change Data Root Interactive Wizard Modal */}
       {isModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-in fade-in duration-200">
-          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-full max-w-xl overflow-hidden shadow-2xl flex flex-col">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-none w-full max-w-xl overflow-hidden shadow-2xl flex flex-col">
             {/* Modal Header */}
             <div className="h-14 px-6 border-b border-zinc-800 flex items-center justify-between">
               <div className="flex items-center gap-2.5">
@@ -1170,7 +1187,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
             {/* Modal Body */}
             <div className="p-6 space-y-5">
               {migrationError && (
-                <div className="p-3 bg-rose-500/10 border border-rose-500/20 rounded-xl flex items-center gap-2.5 text-xs text-rose-400">
+                <div className="p-3 bg-rose-500/10 border border-rose-500/20 rounded-none flex items-center gap-2.5 text-xs text-rose-400">
                   <AlertTriangle className="w-4 h-4 shrink-0" />
                   <span>{migrationError}</span>
                 </div>
@@ -1191,10 +1208,10 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                       placeholder="e.g. /mnt/data/docker-storage"
                       value={newPathInput}
                       onChange={(e) => setNewPathInput(e.target.value)}
-                      className="w-full h-11 px-3.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500 font-mono"
+                      className="w-full h-11 px-3.5 rounded-none bg-zinc-950 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500 font-mono"
                     />
                   </div>
-                  <div className="text-xs text-zinc-400 bg-zinc-950/60 p-3.5 rounded-xl border border-zinc-800/60 flex flex-col gap-1.5">
+                  <div className="text-xs text-zinc-400 bg-zinc-950/60 p-3.5 rounded-none border border-zinc-800/60 flex flex-col gap-1.5">
                     <span className="font-semibold text-zinc-300 block mb-0.5">Note:</span>
                     <p className="m-0 block leading-relaxed">• The folder will be checked to determine if it is brand new or already has files.</p>
                     <p className="m-0 block leading-relaxed">• If the folder is empty or not yet created, you can choose to transfer existing data.</p>
@@ -1205,7 +1222,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
               {/* Step 2: Destination is empty/new -> Ask to move existing data */}
               {step === "ask_move" && (
                 <div className="space-y-4">
-                  <div className="p-4 bg-blue-500/10 border border-blue-500/20 rounded-xl space-y-2">
+                  <div className="p-4 bg-blue-500/10 border border-blue-500/20 rounded-none space-y-2">
                     <div className="flex items-center gap-2 font-medium text-sm text-blue-300">
                       <Check className="w-4 h-4 text-blue-400" />
                       <span>Destination Directory is Empty / New</span>
@@ -1226,7 +1243,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                         setShouldMoveData(true);
                         setStep("ask_clear");
                       }}
-                      className="p-4 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-left transition-colors group cursor-pointer"
+                      className="p-4 rounded-none border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-left transition-colors group cursor-pointer"
                     >
                       <span className="font-semibold text-sm text-white block group-hover:text-emerald-300">
                         Yes, Move Data
@@ -1242,7 +1259,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                         setShouldMoveData(false);
                         setStep("ask_clear");
                       }}
-                      className="p-4 rounded-xl border border-zinc-800 bg-zinc-950 hover:bg-zinc-800/60 text-left transition-colors group cursor-pointer"
+                      className="p-4 rounded-none border border-zinc-800 bg-zinc-950 hover:bg-zinc-800/60 text-left transition-colors group cursor-pointer"
                     >
                       <span className="font-semibold text-sm text-white block group-hover:text-zinc-200">
                         No, Start Fresh
@@ -1258,7 +1275,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
               {/* Step 3: Ask to clear old data root directory */}
               {step === "ask_clear" && (
                 <div className="space-y-4">
-                  <div className="p-4 bg-amber-500/10 border border-amber-500/20 rounded-xl space-y-2">
+                  <div className="p-4 bg-amber-500/10 border border-amber-500/20 rounded-none space-y-2">
                     <div className="flex items-center gap-2 font-medium text-sm text-amber-300">
                       <AlertTriangle className="w-4 h-4 text-amber-400" />
                       <span>Clean Up Old Storage</span>
@@ -1279,7 +1296,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                         setShouldClearOld(true);
                         await performMigration(true);
                       }}
-                      className="p-4 rounded-xl border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-left transition-colors group cursor-pointer"
+                      className="p-4 rounded-none border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-left transition-colors group cursor-pointer"
                     >
                       <span className="font-semibold text-sm text-white block group-hover:text-rose-300">
                         Yes, Delete Old Files
@@ -1295,7 +1312,7 @@ export const SettingsPage: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0
                         setShouldClearOld(false);
                         await performMigration(false);
                       }}
-                      className="p-4 rounded-xl border border-zinc-800 bg-zinc-950 hover:bg-zinc-800/60 text-left transition-colors group cursor-pointer"
+                      className="p-4 rounded-none border border-zinc-800 bg-zinc-950 hover:bg-zinc-800/60 text-left transition-colors group cursor-pointer"
                     >
                       <span className="font-semibold text-sm text-white block group-hover:text-zinc-200">
                         Keep Old Files

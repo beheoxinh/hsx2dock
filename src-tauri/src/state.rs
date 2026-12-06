@@ -60,6 +60,8 @@ pub struct AppState {
     /// Restart policy last seen/applied per container id, so a group edit
     /// does not inspect every container on the engine again.
     pub restart_policy_seen: Arc<std::sync::Mutex<HashMap<String, (String, std::time::Instant)>>>,
+    /// Notified whenever `invalidate_client()` switches or resets the active endpoint.
+    pub endpoint_changed: Arc<tokio::sync::Notify>,
 }
 
 /// How long a successful ping vouches for the cached client.
@@ -70,12 +72,19 @@ impl AppState {
         let config = AppConfig::load().await.unwrap_or_default();
         let paths = EnginePaths::with_custom_data_root(Some(&config.data_root));
         let engine = Arc::new(EngineManager::new(paths));
-        let socket = engine.socket();
-        let client = match DockerClient::connect(Some(&socket)) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                tracing::warn!("Failed initial connection to Docker: {e}");
-                None
+        let is_remote = !matches!(config.active_endpoint.as_deref(), None | Some("local"));
+        let client = if is_remote {
+            // Connect lazily via `get_client()` so a remote endpoint never
+            // hits the local bundled socket at startup.
+            None
+        } else {
+            let socket = engine.socket();
+            match DockerClient::connect(Some(&socket)) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!("Failed initial connection to Docker: {e}");
+                    None
+                }
             }
         };
 
@@ -99,6 +108,7 @@ impl AppState {
             restart_policy_lock: Arc::new(tokio::sync::Mutex::new(())),
             restart_policy_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             restart_policy_seen: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            endpoint_changed: Arc::new(tokio::sync::Notify::new()),
             client_gen: std::sync::atomic::AtomicU64::new(0),
             cached_gen: std::sync::atomic::AtomicU64::new(0),
         }
@@ -145,12 +155,19 @@ impl AppState {
             *g = None;
         }
 
-        let active = { self.config.read().await.active_endpoint.clone() };
-        let remote = match active.as_deref() {
-            None | Some("local") => None,
-            Some(id) => {
-                let cfg = self.config.read().await;
-                cfg.endpoints.iter().find(|e| e.id == id).cloned()
+        let remote = {
+            let cfg = self.config.read().await;
+            match cfg.active_endpoint.as_deref() {
+                None | Some("local") => None,
+                Some(id) => {
+                    let ep = cfg
+                        .endpoints
+                        .iter()
+                        .find(|e| e.id == id)
+                        .cloned()
+                        .ok_or_else(|| format!("Active endpoint '{id}' no longer exists"))?;
+                    Some(ep)
+                }
             }
         };
 
@@ -246,6 +263,30 @@ impl AppState {
         if let Ok(mut stats) = self.cached_stats.try_write() {
             stats.clear();
         }
+        self.endpoint_changed.notify_waiters();
+    }
+
+    /// Returns the `DOCKER_HOST` URI for the currently active endpoint (either
+    /// the remote TCP/SSH endpoint or the local bundled rootless socket).
+    pub async fn active_docker_host(&self) -> Result<String, String> {
+        let cfg = self.config.read().await;
+        match cfg.active_endpoint.as_deref() {
+            None | Some("local") => Ok(format!("unix://{}", self.engine.socket().display())),
+            Some(id) => {
+                let ep = cfg
+                    .endpoints
+                    .iter()
+                    .find(|e| e.id == id)
+                    .ok_or_else(|| format!("Active endpoint '{id}' no longer exists"))?;
+                crate::docker::models::endpoint_docker_host(&ep.kind, &ep.uri)
+                    .ok_or_else(|| format!("Unsupported endpoint '{}' ({})", ep.name, ep.kind))
+            }
+        }
+    }
+
+    /// Current client generation counter; bumped on every `invalidate_client()`.
+    pub fn current_client_gen(&self) -> u64 {
+        self.client_gen.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Persists the in-memory config to disk.
@@ -280,10 +321,7 @@ impl AppState {
     /// bundled engine is doing.
     pub async fn remote_endpoint_active(&self) -> bool {
         let cfg = self.config.read().await;
-        match cfg.active_endpoint.as_deref() {
-            None | Some("local") => false,
-            Some(id) => cfg.endpoints.iter().any(|e| e.id == id),
-        }
+        !matches!(cfg.active_endpoint.as_deref(), None | Some("local"))
     }
 
     /// Mirrors the persisted preference into the flag the window-close handler

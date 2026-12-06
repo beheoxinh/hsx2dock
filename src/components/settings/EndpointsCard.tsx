@@ -42,7 +42,7 @@ const EMPTY_DRAFT: DraftState = { id: null, name: "", kind: "tcp", uri: "" };
  * place an endpoint is added, tested or switched. Switching is refused unless
  * the target answers, so the app never ends up pointed at a dead daemon.
  */
-export const EndpointsCard: React.FC = () => {
+export const EndpointsCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0 }) => {
   const toast = useToast();
   const modal = useModal();
 
@@ -67,7 +67,7 @@ export const EndpointsCard: React.FC = () => {
   useEffect(() => {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [refreshKey]);
 
   const openNew = () => {
     setDraft({ ...EMPTY_DRAFT });
@@ -202,7 +202,7 @@ export const EndpointsCard: React.FC = () => {
             return (
               <div
                 key={ep.id}
-                className={`flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5 ${
+                className={`flex items-center justify-between gap-3 rounded-none border px-3 py-2.5 ${
                   ep.is_active
                     ? "border-cyan-500/40 bg-cyan-500/5"
                     : "border-zinc-800 bg-zinc-900/40"
@@ -210,7 +210,7 @@ export const EndpointsCard: React.FC = () => {
               >
                 <div className="flex min-w-0 items-center gap-3">
                   <div
-                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-900/70 ${
+                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-none bg-zinc-900/70 ${
                       ep.kind === "local" ? "text-emerald-400" : "text-indigo-400"
                     }`}
                   >
@@ -223,7 +223,7 @@ export const EndpointsCard: React.FC = () => {
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <span className="truncate text-sm text-zinc-100">{ep.name}</span>
-                      <span className="shrink-0 rounded border border-zinc-700/70 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-zinc-400">
+                      <span className="shrink-0 rounded-none border border-zinc-700/70 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-zinc-400">
                         {KIND_LABEL[ep.kind] ?? ep.kind}
                       </span>
                       {ep.is_active && (
@@ -304,7 +304,7 @@ export const EndpointsCard: React.FC = () => {
       )}
 
       {draft && (
-        <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-900/30 p-3">
+        <div className="space-y-3 rounded-none border border-zinc-800 bg-zinc-900/30 p-3">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-zinc-400">Name</label>
@@ -314,7 +314,7 @@ export const EndpointsCard: React.FC = () => {
                 value={draft.name}
                 onChange={(e) => setDraft({ ...draft, name: e.target.value })}
                 placeholder="Prod swarm"
-                className="h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 text-sm text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
+                className="h-9 w-full rounded-none border border-zinc-800 bg-zinc-900/60 px-2.5 text-sm text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
               />
             </div>
             <div className="space-y-1.5">
@@ -322,7 +322,7 @@ export const EndpointsCard: React.FC = () => {
               <select
                 value={draft.kind}
                 onChange={(e) => setDraft({ ...draft, kind: e.target.value })}
-                className="h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 text-sm text-white outline-none focus:border-zinc-700"
+                className="h-9 w-full rounded-none border border-zinc-800 bg-zinc-900/60 px-2.5 text-sm text-white outline-none focus:border-zinc-700"
               >
                 <option value="tcp">TCP (unix socket over http)</option>
                 <option value="ssh">SSH</option>
@@ -340,7 +340,7 @@ export const EndpointsCard: React.FC = () => {
                 setTested(null);
               }}
               placeholder={KIND_PLACEHOLDER[draft.kind] ?? "host:2375"}
-              className="h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 font-mono text-xs text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
+              className="h-9 w-full rounded-none border border-zinc-800 bg-zinc-900/60 px-2.5 font-mono text-xs text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
             />
             <p className="text-[11px] text-zinc-600">
               {draft.kind === "tcp"

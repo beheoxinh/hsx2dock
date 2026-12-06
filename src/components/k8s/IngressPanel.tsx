@@ -1,6 +1,5 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { open } from "@tauri-apps/plugin-shell";
-import { api } from "../../lib/api";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { api, openExternalUrl } from "../../lib/api";
 import { INGRESS_ADDON_ID } from "../../lib/addons";
 import type { IngressInfo, IngressUrl } from "../../types";
 import { Button } from "../ui/Button";
@@ -8,11 +7,17 @@ import { useToast } from "../ui/Toast";
 
 const POLL_MS = 15000;
 
-export const IngressPanel: React.FC<{ cluster: string; onOpenAddons: () => void }> = ({
-  cluster,
-  onOpenAddons,
-}) => {
+export const IngressPanel: React.FC<{
+  cluster: string;
+  onOpenAddons: () => void;
+  refreshKey?: number;
+}> = ({ cluster, onOpenAddons, refreshKey }) => {
   const toast = useToast();
+  const activeClusterRef = useRef(cluster);
+  activeClusterRef.current = cluster;
+  const inFlightRef = useRef(false);
+  const inFlightClusterRef = useRef(cluster);
+
   const [ingresses, setIngresses] = useState<IngressInfo[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   /** null = addon state unknown (its list request failed). */
@@ -22,53 +27,87 @@ export const IngressPanel: React.FC<{ cluster: string; onOpenAddons: () => void 
   const [busyHost, setBusyHost] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
+    const target = cluster;
+    if (inFlightRef.current && inFlightClusterRef.current === target) return;
+    inFlightRef.current = true;
+    inFlightClusterRef.current = target;
     setRefreshing(true);
-    const [list, addons] = await Promise.allSettled([
-      api.listClusterIngresses(cluster),
-      api.listClusterAddons(cluster),
-    ]);
-    if (list.status === "fulfilled") {
-      setIngresses(list.value);
-      setLoadError(null);
-    } else {
-      setLoadError(String(list.reason));
+    try {
+      const [list, addons] = await Promise.allSettled([
+        api.listClusterIngresses(target),
+        api.listClusterAddons(target),
+      ]);
+      if (activeClusterRef.current !== target) return;
+      if (list.status === "fulfilled") {
+        setIngresses(list.value);
+        setLoadError(null);
+      } else {
+        setLoadError(String(list.reason));
+      }
+      if (addons.status === "fulfilled") {
+        setIngressReady(addons.value.find((a) => a.id === INGRESS_ADDON_ID)?.state === "ready");
+      }
+    } finally {
+      if (inFlightClusterRef.current === target) {
+        inFlightRef.current = false;
+      }
+      if (activeClusterRef.current === target) {
+        setRefreshing(false);
+      }
     }
-    if (addons.status === "fulfilled") {
-      setIngressReady(addons.value.find((a) => a.id === INGRESS_ADDON_ID)?.state === "ready");
-    }
-    setRefreshing(false);
   }, [cluster]);
 
   // Switching cluster drops the previous cluster's rows.
   useEffect(() => {
+    inFlightRef.current = false;
     setIngresses(null);
     setLoadError(null);
     setIngressReady(null);
+    setBusyHost(null);
   }, [cluster]);
 
   useEffect(() => {
-    void refresh();
+    if (refreshKey) void refresh();
+  }, [refreshKey, refresh]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!document.hidden) void refresh();
     const id = window.setInterval(() => {
-      if (!document.hidden) void refresh();
+      if (!cancelled && !document.hidden) void refresh();
     }, POLL_MS);
-    return () => window.clearInterval(id);
+    const onVisible = () => {
+      if (!cancelled && !document.hidden) void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [refresh]);
 
   const toggleExpose = async (u: IngressUrl) => {
+    const target = cluster;
     setBusyHost(u.host);
     try {
-      await api.exposeIngressHost(cluster, u.host, !u.exposed);
+      await api.exposeIngressHost(target, u.host, !u.exposed);
+      if (activeClusterRef.current !== target) return;
       await refresh();
     } catch (e) {
-      toast.error(u.exposed ? "Unexpose failed" : "Expose failed", String(e));
+      if (activeClusterRef.current === target) {
+        toast.error(u.exposed ? "Unexpose failed" : "Expose failed", String(e));
+      }
     } finally {
-      setBusyHost(null);
+      if (activeClusterRef.current === target) {
+        setBusyHost(null);
+      }
     }
   };
 
   const openUrl = async (url: string) => {
     try {
-      await open(url);
+      await openExternalUrl(url);
     } catch (e) {
       toast.error("Could not open the URL", String(e));
     }

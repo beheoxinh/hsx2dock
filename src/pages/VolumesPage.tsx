@@ -6,7 +6,11 @@ import { HardDrive, Plus, Trash2, Search, X, AlertTriangle, Copy, Check } from "
 import { Card } from "../components/ui/Card";
 import { SkeletonList } from "../components/ui/Skeleton";
 import { Button } from "../components/ui/Button";
+import { ModalShell } from "../components/ui/ModalShell";
 import { api } from "../lib/api";
+
+/** Docker names anonymous volumes with a random 64-hex id; `prune_volumes` only removes these. */
+const isAnonymousVolume = (name: string) => /^[0-9a-f]{64}$/.test(name);
 import { formatBytes } from "../lib/utils";
 import type { VolumeItem, DaemonState } from "../types";
 import { EngineGate } from "../components/ui/EngineGate";
@@ -45,6 +49,7 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
   const [volumes, setVolumes] = useState<VolumeItem[]>([]);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [newVolumeName, setNewVolumeName] = useState("");
   const [newDriver, setNewDriver] = useState("local");
@@ -56,6 +61,7 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
   const loadVolumes = async (checkAutoPrune: boolean = true) => {
     try {
       setLoading(true);
+      setLoadError(null);
       const list = await api.listVolumes();
       setVolumes(list);
 
@@ -65,14 +71,20 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
           const enabled = !!cfg.auto_prune_isolated_volumes;
           setAutoPrune(enabled);
 
-          // An isolated/alone volume is one not protected and not currently mounted by any container
-          const hasIsolated = list.some((v) => !v.protected && !v.in_use);
+          // Backend prune_volumes only removes unused anonymous (64-hex) volumes;
+          // named volumes are preserved even when unmounted.
+          const hasAnonymousUnused = list.some(
+            (v) => !v.protected && !v.in_use && isAnonymousVolume(v.name)
+          );
 
-          if (enabled && hasIsolated) {
+          if (enabled && hasAnonymousUnused) {
             setPruningAuto(true);
             const count = await api.pruneVolumes();
             if (count > 0) {
-              toast.success("Auto-cleared Isolated Volumes", `Cleaned ${count} unused volume${count === 1 ? "" : "s"}`);
+              toast.success(
+                "Auto-cleared Anonymous Volumes",
+                `Cleaned ${count} unused anonymous volume${count === 1 ? "" : "s"}`
+              );
               const updated = await api.listVolumes();
               setVolumes(updated);
             }
@@ -84,7 +96,9 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
         }
       }
     } catch (e) {
-      console.error(e);
+      const msg = String(e);
+      setLoadError(msg);
+      toast.error("Failed to load volumes", msg);
     } finally {
       setLoading(false);
     }
@@ -109,8 +123,8 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
     try {
       await api.patchAppConfig({ auto_prune_isolated_volumes: next });
       toast.success(
-        next ? "Auto-clean Isolated Enabled" : "Auto-clean Isolated Disabled",
-        next ? "Unused/alone volumes will be cleaned automatically" : "Automatic cleaning turned off"
+        next ? "Auto-clean Anonymous Enabled" : "Auto-clean Anonymous Disabled",
+        next ? "Unused anonymous volumes will be cleaned automatically" : "Automatic cleaning turned off"
       );
       if (next) {
         await loadVolumes(true);
@@ -127,9 +141,10 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
 
     try {
       setCreating(true);
-      await api.createVolume(newVolumeName.trim(), newDriver);
+      await api.createVolume(newVolumeName.trim(), newDriver.trim() || "local");
       setModalOpen(false);
       setNewVolumeName("");
+      setNewDriver("local");
       await loadVolumes();
     } catch (err) {
       toast.error("Create Volume Failed", String(err));
@@ -223,22 +238,22 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
               placeholder="Search volumes..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="w-full h-9 pl-9 pr-4 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder-zinc-400 focus:outline-none focus:border-blue-500"
+              className="w-full h-9 pl-9 pr-4 rounded-none bg-zinc-900 border border-zinc-800 text-sm text-white placeholder-zinc-400 focus:outline-none focus:border-blue-500"
             />
           </div>
 
           <SortControl value={sort} options={VOLUME_SORT_OPTIONS} onChange={setSort} label="Sort volumes" />
 
-          {/* Auto-prune Isolated Volumes Toggle */}
+          {/* Auto-prune Anonymous Volumes Toggle */}
           <button
             type="button"
             onClick={handleToggleAutoPrune}
             title={
               autoPrune
-                ? "Auto-clear isolated/unused volumes is ON (automatically removes unattached volumes)"
-                : "Auto-clear isolated/unused volumes is OFF (click to enable)"
+                ? "Auto-clean anonymous volumes is ON (automatically removes unused anonymous volumes)"
+                : "Auto-clean anonymous volumes is OFF (click to enable)"
             }
-            className={`flex items-center gap-2 h-9 px-3 rounded-xl border text-xs font-medium transition-all ${
+            className={`flex items-center gap-2 h-9 px-3 rounded-none border text-xs font-medium transition-all ${
               autoPrune
                 ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20 shadow-sm shadow-emerald-500/10"
                 : "bg-zinc-900/90 border-zinc-800 text-zinc-400 hover:text-zinc-200 hover:border-zinc-700"
@@ -253,7 +268,7 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
                   : "bg-zinc-600"
               }`}
             />
-            <span className="whitespace-nowrap font-medium">Auto-clean Isolated</span>
+            <span className="whitespace-nowrap font-medium">Auto-clean Anonymous</span>
             <div
               className={`relative inline-flex h-4 w-7 shrink-0 cursor-pointer rounded-none border-2 border-transparent transition-colors duration-200 ease-in-out ${
                 autoPrune ? "bg-emerald-500" : "bg-zinc-700"
@@ -275,7 +290,11 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
           <Button
             variant="primary"
             size="sm"
-            onClick={() => setModalOpen(true)}
+            onClick={() => {
+              setNewVolumeName("");
+              setNewDriver("local");
+              setModalOpen(true);
+            }}
             className="gap-2"
           >
             <Plus className="w-4 h-4" />
@@ -287,6 +306,14 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
       {/* Volumes List */}
       <div className="flex-1 overflow-y-auto space-y-3 pb-8">
         {loading && volumes.length === 0 && <SkeletonList rows={4} actions={4} />}
+        {loadError && (
+          <div className="p-4 border border-rose-500/30 bg-rose-500/10 rounded-none flex items-center justify-between gap-3 text-xs text-rose-300">
+            <span className="truncate">Could not load volumes: {loadError}</span>
+            <Button variant="outline" size="sm" onClick={() => loadVolumes(false)} className="shrink-0">
+              Retry
+            </Button>
+          </div>
+        )}
         <AnimatePresence>
           {progressive.visible.map((vol) => (
             <motion.div
@@ -296,25 +323,25 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.98 }}
             >
-              <Card className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 hover:border-zinc-700/80 transition-all">
+              <Card className="rounded-none flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 hover:border-zinc-700/80 transition-all">
                 <div className="flex items-start gap-3.5 min-w-0 flex-1">
-                  <div className="w-10 h-10 rounded-xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400 shrink-0 mt-0.5">
+                  <div className="w-10 h-10 rounded-none bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400 shrink-0 mt-0.5">
                     <HardDrive className="w-5 h-5" />
                   </div>
 
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       {vol.in_use ? (
-                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 shrink-0">
+                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-none bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 shrink-0">
                           in use
                         </span>
                       ) : (
-                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 border border-zinc-700/60 shrink-0">
+                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-none bg-zinc-800 text-zinc-400 border border-zinc-700/60 shrink-0">
                           isolated
                         </span>
                       )}
                       {vol.protected && (
-                        <span className="text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 border border-sky-500/30 shrink-0">
+                        <span className="text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded-none bg-sky-500/10 text-sky-300 border border-sky-500/30 shrink-0">
                           kind
                         </span>
                       )}
@@ -324,7 +351,7 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
                     </div>
 
                     <div className="flex items-center gap-2 text-xs text-zinc-400 mt-1.5">
-                      <span className="px-1.5 py-0.5 rounded bg-zinc-800/80 text-zinc-300 text-[11px] font-mono shrink-0">
+                      <span className="px-1.5 py-0.5 rounded-none bg-zinc-800/80 text-zinc-300 text-[11px] font-mono shrink-0">
                         {vol.driver}
                       </span>
                       {typeof vol.size === "number" && (
@@ -348,7 +375,7 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
                           type="button"
                           onClick={() => handleCopyPath(vol.mountpoint)}
                           title="Copy mountpoint path"
-                          className="p-1 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 transition-all shrink-0 opacity-70 group-hover/path:opacity-100"
+                          className="p-1 rounded-none text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 transition-all shrink-0 opacity-70 group-hover/path:opacity-100"
                         >
                           {copiedPath === vol.mountpoint ? (
                             <Check className="w-3.5 h-3.5 text-emerald-400" />
@@ -393,7 +420,7 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
         </AnimatePresence>
         {progressive.hasMore && <div ref={progressive.sentinelRef} className="h-8" aria-hidden="true" />}
 
-        {!loading && filteredVolumes.length === 0 && (
+        {!loading && !loadError && filteredVolumes.length === 0 && (
           <div className="py-16 text-center text-zinc-400">
             <HardDrive className="w-10 h-10 mx-auto text-zinc-400 mb-3" />
             <p className="font-medium text-white">No volumes found</p>
@@ -405,64 +432,63 @@ export const VolumesPage: React.FC<VolumesPageProps> = ({
       </div>
 
       {/* Create Modal */}
-      {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div
-            className="fixed inset-0 bg-black/70 backdrop-blur-md"
+      <ModalShell
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        busy={creating}
+        ariaLabel="Create Volume"
+        className="w-full max-w-md bg-zinc-950 border border-zinc-800 rounded-none shadow-2xl p-6 space-y-5"
+      >
+        <div className="flex items-center justify-between">
+          <h3 className="font-semibold text-lg text-white">Create Volume</h3>
+          <Button
+            variant="ghost"
+            size="icon"
             onClick={() => setModalOpen(false)}
-          />
-          <motion.div
-            initial={{ opacity: 0, scale: 0.95 }}
-            animate={{ opacity: 1, scale: 1 }}
-            exit={{ opacity: 0, scale: 0.95 }}
-            className="relative w-full max-w-md bg-zinc-950 border border-zinc-800 rounded-2xl shadow-2xl p-6 z-10 space-y-5"
+            disabled={creating}
+            title="Close"
           >
-            <div className="flex items-center justify-between">
-              <h3 className="font-semibold text-lg text-white">Create Volume</h3>
-              <Button variant="ghost" size="icon" onClick={() => setModalOpen(false)} title="Close">
-                <X className="w-5 h-5" />
-              </Button>
-            </div>
-
-            <form onSubmit={handleCreate} className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-                  Volume Name *
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. pg_data, app_uploads"
-                  value={newVolumeName}
-                  onChange={(e) => setNewVolumeName(e.target.value)}
-                  required
-                  className="w-full h-10 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-                  Driver
-                </label>
-                <input
-                  type="text"
-                  value={newDriver}
-                  onChange={(e) => setNewDriver(e.target.value)}
-                  className="w-full h-10 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500"
-                />
-              </div>
-
-              <div className="pt-2 flex justify-end gap-3">
-                <Button type="button" variant="ghost" onClick={() => setModalOpen(false)}>
-                  Cancel
-                </Button>
-                <Button type="submit" variant="primary" isLoading={creating}>
-                  Create
-                </Button>
-              </div>
-            </form>
-          </motion.div>
+            <X className="w-5 h-5" />
+          </Button>
         </div>
-      )}
+
+        <form onSubmit={handleCreate} className="space-y-4">
+          <div>
+            <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
+              Volume Name *
+            </label>
+            <input
+              type="text"
+              placeholder="e.g. pg_data, app_uploads"
+              value={newVolumeName}
+              onChange={(e) => setNewVolumeName(e.target.value)}
+              required
+              className="w-full h-10 px-3.5 rounded-none bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
+              Driver
+            </label>
+            <input
+              type="text"
+              value={newDriver}
+              onChange={(e) => setNewDriver(e.target.value)}
+              className="w-full h-10 px-3.5 rounded-none bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500"
+            />
+          </div>
+
+          <div className="pt-2 flex justify-end gap-3">
+            <Button type="button" variant="ghost" onClick={() => setModalOpen(false)} disabled={creating}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" isLoading={creating}>
+              Create
+            </Button>
+          </div>
+        </form>
+      </ModalShell>
     </div>
   );
 };

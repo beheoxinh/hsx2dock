@@ -15,14 +15,29 @@ type TimedCache<T> = std::sync::Arc<tokio::sync::RwLock<Option<(std::time::Insta
 
 /// How long container RW-layer sizes are reused before a background re-walk.
 const CONTAINER_SIZES_TTL: std::time::Duration = std::time::Duration::from_secs(300);
-static SIZES_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static SIZES_COLD_FLIGHT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Cap on `container_logs_since` capture so chatty containers cannot OOM the app.
+const MAX_LOG_BYTES: usize = 16 * 1024 * 1024;
+
+struct ResetFlagOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for ResetFlagOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 
 #[derive(Clone)]
 pub struct DockerClient {
     docker: Docker,
     network_cache: TimedCache<Vec<NetworkItem>>,
     sizes_cache: TimedCache<std::collections::HashMap<String, u64>>,
+    sizes_refreshing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    sizes_cold_flight: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Snapshot images committed by `kind_snapshots` must be hidden from the
+/// generic Images list and protected from prune/delete.
+pub fn is_snapshot_image(tags: &[String]) -> bool {
+    tags.iter().any(|t| t.starts_with("hsx2dock-snap/"))
 }
 
 /// A stopped container is a prune candidate unless it is a kind node — those
@@ -78,7 +93,15 @@ impl DockerClient {
         };
         let network_cache = std::sync::Arc::new(tokio::sync::RwLock::new(None));
         let sizes_cache = std::sync::Arc::new(tokio::sync::RwLock::new(None));
-        Ok(Self { docker, network_cache, sizes_cache })
+        let sizes_refreshing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sizes_cold_flight = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        Ok(Self {
+            docker,
+            network_cache,
+            sizes_cache,
+            sizes_refreshing,
+            sizes_cold_flight,
+        })
     }
 
     /// Connects to an explicit endpoint.
@@ -114,7 +137,15 @@ impl DockerClient {
         };
         let network_cache = std::sync::Arc::new(tokio::sync::RwLock::new(None));
         let sizes_cache = std::sync::Arc::new(tokio::sync::RwLock::new(None));
-        Ok(Self { docker, network_cache, sizes_cache })
+        let sizes_refreshing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sizes_cold_flight = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        Ok(Self {
+            docker,
+            network_cache,
+            sizes_cache,
+            sizes_refreshing,
+            sizes_cold_flight,
+        })
     }
 
     /// The daemon's reported version, used to label a reachable endpoint.
@@ -176,19 +207,19 @@ impl DockerClient {
         let cached = self.sizes_cache.read().await.clone();
         if let Some((ts, map)) = cached {
             if ts.elapsed() >= CONTAINER_SIZES_TTL
-                && !SIZES_REFRESHING.swap(true, Ordering::AcqRel)
+                && !self.sizes_refreshing.swap(true, Ordering::AcqRel)
             {
                 let this = self.clone();
                 tokio::spawn(async move {
+                    let _reset = ResetFlagOnDrop(this.sizes_refreshing.clone());
                     // Bounded so a wedged daemon cannot leave the flag set.
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(120), this.walk_sizes()).await;
-                    SIZES_REFRESHING.store(false, Ordering::Release);
                 });
             }
             return Ok(map);
         }
         // Cold cache: one caller walks, concurrent callers wait for it.
-        let _turn = SIZES_COLD_FLIGHT.lock().await;
+        let _turn = self.sizes_cold_flight.lock().await;
         if let Some((_, map)) = self.sizes_cache.read().await.clone() {
             return Ok(map);
         }
@@ -475,18 +506,25 @@ impl DockerClient {
     /// that are actually published on the host, which is what the exposure
     /// check in the UI cares about.
     pub fn published_ports_static(ports: &[bollard::models::PortSummary]) -> Vec<PublishedPort> {
-        ports
-            .iter()
-            .filter_map(|p| {
-                let host_port = p.public_port?;
-                Some(PublishedPort {
-                    host_ip: p.ip.clone().unwrap_or_default(),
-                    host_port,
-                    container_port: p.private_port,
-                    protocol: p.typ.as_ref().map(|t| t.to_string()).unwrap_or_default(),
-                })
-            })
-            .collect()
+        let mut out: Vec<PublishedPort> = Vec::new();
+        let mut seen_wildcard = std::collections::HashSet::new();
+        for p in ports {
+            let Some(host_port) = p.public_port else { continue };
+            let host_ip = p.ip.clone().unwrap_or_default();
+            let protocol = p.typ.as_ref().map(|t| t.to_string()).unwrap_or_default();
+            if matches!(host_ip.as_str(), "0.0.0.0" | "::" | "[::]" | "")
+                && !seen_wildcard.insert((host_port, p.private_port, protocol.clone()))
+            {
+                continue;
+            }
+            out.push(PublishedPort {
+                host_ip,
+                host_port,
+                container_port: p.private_port,
+                protocol,
+            });
+        }
+        out
     }
 
     pub async fn start_container(&self, id: &str) -> anyhow::Result<()> {
@@ -497,7 +535,20 @@ impl DockerClient {
     }
 
     pub async fn stop_container(&self, id: &str) -> anyhow::Result<()> {
-        self.docker.stop_container(id, None).await?;
+        self.stop_container_with_timeout(id, None).await
+    }
+
+    pub async fn stop_container_with_timeout(
+        &self,
+        id: &str,
+        timeout_secs: Option<i64>,
+    ) -> anyhow::Result<()> {
+        let opts = timeout_secs.map(|t| {
+            bollard::query_parameters::StopContainerOptionsBuilder::default()
+                .t(i32::try_from(t).unwrap_or(i32::MAX))
+                .build()
+        });
+        self.docker.stop_container(id, opts).await?;
         Ok(())
     }
 
@@ -671,13 +722,20 @@ impl DockerClient {
             builder = builder.since(i32::try_from(since).unwrap_or(i32::MAX));
         }
         let opts = builder.build();
-        let mut out = String::new();
+        let mut raw = Vec::new();
         let mut stream = self.docker.logs(id, Some(opts));
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
-            out.push_str(&String::from_utf8_lossy(&chunk.into_bytes()));
+            let bytes = chunk.into_bytes();
+            if raw.len() + bytes.len() > MAX_LOG_BYTES {
+                let keep_from = raw.len() + bytes.len() - MAX_LOG_BYTES;
+                raw.extend_from_slice(&bytes);
+                raw.drain(..keep_from);
+            } else {
+                raw.extend_from_slice(&bytes);
+            }
         }
-        Ok(out)
+        Ok(String::from_utf8_lossy(&raw).into_owned())
     }
 
     /// Every image, including kind's node images. Callers that render lists
@@ -759,6 +817,7 @@ impl DockerClient {
             .into_iter()
             .filter(|i| {
                 !crate::docker::kind::is_kind_image(&i.tags, configured_kind_image)
+                    && !is_snapshot_image(&i.tags)
                     && !kind_images.contains(i.id.trim_start_matches("sha256:"))
             })
             .collect())
@@ -847,8 +906,10 @@ impl DockerClient {
             let clean_id = img.id.trim_start_matches("sha256:");
             let short_id = &img.short_id;
 
-            // Protect kind images (by tag or node container reference)
+            // Protect kind images (by tag or node container reference) and
+            // cluster snapshot images (`hsx2dock-snap/*`).
             if crate::docker::kind::is_kind_image(&img.tags, configured_kind_image)
+                || is_snapshot_image(&img.tags)
                 || protected_kind_ids.contains(clean_id)
             {
                 continue;
@@ -930,19 +991,18 @@ impl DockerClient {
         let all_containers_opts = bollard::query_parameters::ListContainersOptionsBuilder::default()
             .all(true)
             .build();
-        if let Ok(containers) = self.docker.list_containers(Some(all_containers_opts)).await {
-            for c in containers {
-                let is_kind = c
-                    .labels
-                    .as_ref()
-                    .map(|l| l.contains_key(crate::docker::kind::CLUSTER_LABEL))
-                    .unwrap_or(false);
-                for m in c.mounts.into_iter().flatten() {
-                    if let Some(name) = m.name.filter(|n| !n.is_empty()) {
-                        used_volume_names.insert(name.clone());
-                        if is_kind {
-                            kind_volume_names.insert(name);
-                        }
+        let containers = self.docker.list_containers(Some(all_containers_opts)).await?;
+        for c in containers {
+            let is_kind = c
+                .labels
+                .as_ref()
+                .map(|l| l.contains_key(crate::docker::kind::CLUSTER_LABEL))
+                .unwrap_or(false);
+            for m in c.mounts.into_iter().flatten() {
+                if let Some(name) = m.name.filter(|n| !n.is_empty()) {
+                    used_volume_names.insert(name.clone());
+                    if is_kind {
+                        kind_volume_names.insert(name);
                     }
                 }
             }
@@ -1178,7 +1238,7 @@ impl DockerClient {
         recreate_if_missing: bool,
     ) -> anyhow::Result<()> {
         // 1. If target network does not exist and recreate_if_missing is true, create it
-        let current_networks = self.list_networks().await.unwrap_or_default();
+        let current_networks = self.list_networks().await?;
         let target_exists = current_networks.iter().any(|n| n.name == target_network || n.id == target_network);
         if !target_exists {
             if recreate_if_missing {
@@ -1214,24 +1274,29 @@ impl DockerClient {
     pub async fn prune_networks(&self) -> anyhow::Result<u64> {
         // Collect networks referenced by ANY container (running or stopped) so
         // stopped containers don't have their networks pulled out from under them.
+        // Fail closed if listing containers errors.
         let mut referenced_network_names = std::collections::HashSet::new();
         let mut referenced_network_ids = std::collections::HashSet::new();
-        if let Ok(containers) = self.list_containers(true).await {
-            for c in containers {
-                for net in c.networks {
-                    referenced_network_names.insert(net);
+        let raw_containers = self
+            .docker
+            .list_containers(Some(
+                bollard::query_parameters::ListContainersOptionsBuilder::default()
+                    .all(true)
+                    .build(),
+            ))
+            .await?;
+        for rc in raw_containers {
+            if let Some(mode) = rc.host_config.and_then(|h| h.network_mode) {
+                if !mode.is_empty() {
+                    referenced_network_names.insert(mode);
                 }
             }
-        }
-        if let Ok(raw_containers) = self.docker.list_containers(Some(bollard::query_parameters::ListContainersOptionsBuilder::default().all(true).build())).await {
-            for rc in raw_containers {
-                if let Some(ns) = rc.network_settings.and_then(|n| n.networks) {
-                    for (k, v) in ns {
-                        referenced_network_names.insert(k);
-                        if let Some(id) = v.network_id {
-                            if !id.is_empty() {
-                                referenced_network_ids.insert(id);
-                            }
+            if let Some(ns) = rc.network_settings.and_then(|n| n.networks) {
+                for (k, v) in ns {
+                    referenced_network_names.insert(k);
+                    if let Some(id) = v.network_id {
+                        if !id.is_empty() {
+                            referenced_network_ids.insert(id);
                         }
                     }
                 }
@@ -1301,6 +1366,7 @@ impl DockerClient {
                     id,
                     created: h.created,
                     created_by: h.created_by,
+                    comment: h.comment,
                     tags: h.tags,
                     size: h.size,
                 }
@@ -1789,9 +1855,40 @@ impl DockerClient {
             .timestamps(false)
             .build();
         let mut stream = self.docker.logs(id, Some(opts));
+        let mut carry: Vec<u8> = Vec::new();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
-            let text = chunk.to_string();
+            carry.extend_from_slice(&chunk.into_bytes());
+            let valid_up_to = match std::str::from_utf8(&carry) {
+                Ok(_) => carry.len(),
+                Err(e) => e.valid_up_to(),
+            };
+            if valid_up_to > 0 {
+                let text = String::from_utf8_lossy(&carry[..valid_up_to]).into_owned();
+                for line in text.split_inclusive('\n') {
+                    if !line.is_empty() {
+                        on_line(line.to_string());
+                    }
+                }
+                carry.drain(..valid_up_to);
+            }
+            // If there is an invalid UTF-8 byte sequence (not merely an
+            // incomplete trailing scalar), flush lossily up to the error.
+            if let Err(e) = std::str::from_utf8(&carry) {
+                if let Some(err_len) = e.error_len() {
+                    let drop_to = e.valid_up_to() + err_len;
+                    let text = String::from_utf8_lossy(&carry[..drop_to]).into_owned();
+                    for line in text.split_inclusive('\n') {
+                        if !line.is_empty() {
+                            on_line(line.to_string());
+                        }
+                    }
+                    carry.drain(..drop_to);
+                }
+            }
+        }
+        if !carry.is_empty() {
+            let text = String::from_utf8_lossy(&carry).into_owned();
             for line in text.split_inclusive('\n') {
                 if !line.is_empty() {
                     on_line(line.to_string());
@@ -1869,6 +1966,63 @@ fn container_details_from_inspect(
             names
         })
         .unwrap_or_default();
+    let ip_address = info
+        .network_settings
+        .as_ref()
+        .and_then(|ns| ns.networks.as_ref())
+        .and_then(|nets| {
+            nets.values()
+                .filter_map(|e| e.ip_address.as_deref())
+                .find(|ip| !ip.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let created = info.created.clone().unwrap_or_default();
+    let status = state.clone();
+    let ports = port_mappings_from_inspect(info)
+        .iter()
+        .map(|p| {
+            let host = if p.host_ip.is_empty() {
+                "0.0.0.0"
+            } else {
+                p.host_ip.as_str()
+            };
+            format!("{host}:{}:{}", p.host_port, p.container_port)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let raw_json = serde_json::to_string_pretty(info).unwrap_or_default();
+    let mut volume_mounts: Vec<VolumeMount> = info
+        .host_config
+        .as_ref()
+        .and_then(|h| h.binds.clone())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|b| VolumeMount::parse(b).ok())
+        .collect();
+    if let Some(hc_mounts) = info.host_config.as_ref().and_then(|h| h.mounts.as_ref()) {
+        for m in hc_mounts {
+            let (Some(src), Some(dst)) = (m.source.as_deref(), m.target.as_deref()) else {
+                continue;
+            };
+            if src.is_empty() || dst.is_empty() {
+                continue;
+            }
+            let kind = match m.typ {
+                Some(bollard::models::MountType::VOLUME) => crate::docker::models::MountKind::Volume,
+                _ => crate::docker::models::MountKind::Bind,
+            };
+            let read_only = m.read_only.unwrap_or(false);
+            if !volume_mounts.iter().any(|v| v.source == src && v.target == dst) {
+                volume_mounts.push(VolumeMount {
+                    kind,
+                    source: src.to_string(),
+                    target: dst.to_string(),
+                    read_only,
+                });
+            }
+        }
+    }
     ContainerDetails {
         short_id: id.chars().take(12).collect(),
         id,
@@ -1878,13 +2032,13 @@ fn container_details_from_inspect(
             .or_else(|| info.image.clone())
             .unwrap_or_default(),
         state,
-        status: String::new(),
-        created: String::new(),
+        status,
+        created,
         command,
         env: config.and_then(|c| c.env.clone()).unwrap_or_default(),
         mounts,
         networks,
-        ports: String::new(),
+        ports,
         restart_policy: info
             .host_config
             .as_ref()
@@ -1892,12 +2046,7 @@ fn container_details_from_inspect(
             .and_then(|r| r.name)
             .map(|n| crate::docker::models::RestartPolicy::from_bollard_name(&n).to_string())
             .unwrap_or_default(),
-        command_vec: info
-            .path
-            .clone()
-            .into_iter()
-            .chain(info.args.clone().unwrap_or_default())
-            .collect(),
+        command_vec: config.and_then(|c| c.cmd.clone()).unwrap_or_default(),
         entrypoint: config
             .and_then(|c| c.entrypoint.clone())
             .unwrap_or_default(),
@@ -1913,14 +2062,7 @@ fn container_details_from_inspect(
                 })
             })
             .collect(),
-        volume_mounts: info
-            .host_config
-            .as_ref()
-            .and_then(|h| h.binds.clone())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|b| VolumeMount::parse(b).ok())
-            .collect(),
+        volume_mounts,
         labels: config
             .and_then(|c| c.labels.clone())
             .unwrap_or_default()
@@ -2020,6 +2162,8 @@ fn container_details_from_inspect(
             .as_ref()
             .and_then(|h| h.readonly_rootfs)
             .unwrap_or(false),
+        ip_address,
+        raw_json,
         limits: limits_from_host_config(info.host_config.as_ref()),
     }
 }
@@ -2234,9 +2378,24 @@ impl DockerIgnore {
     /// True when some `!` rule could re-include a path below `dir`, so an
     /// excluded directory still has to be walked.
     pub(crate) fn may_reinclude_under(&self, dir: &str) -> bool {
-        let depth = dir.split('/').filter(|s| !s.is_empty()).count();
+        let dir_segs: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
         self.rules.iter().any(|(negate, pat)| {
-            *negate && (pat.iter().any(|s| s.contains("**")) || pat.len() > depth)
+            if !*negate {
+                return false;
+            }
+            if pat.len() <= dir_segs.len() && !pat.iter().any(|s| s == "**") {
+                return false;
+            }
+            // Only descend if `pat`'s leading segments can actually match `dir_segs`
+            // (or hit `**` before diverging).
+            for (i, seg) in dir_segs.iter().enumerate() {
+                match pat.get(i) {
+                    Some(p) if p == "**" => return true,
+                    Some(p) if glob_seg(p.as_bytes(), seg.as_bytes()) => {}
+                    _ => return false,
+                }
+            }
+            true
         })
     }
 }

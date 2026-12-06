@@ -69,6 +69,59 @@ pub fn legacy_dir_pairs() -> Vec<(PathBuf, PathBuf)> {
     pairs
 }
 
+/// True when `new` is an otherwise-empty directory containing only a `log/`
+/// subdirectory (created if logging initialized before migration ran).
+fn is_log_only_dir(new: &Path) -> bool {
+    let Ok(mut entries) = std::fs::read_dir(new) else {
+        return false;
+    };
+    let Some(Ok(first)) = entries.next() else {
+        return false;
+    };
+    if entries.next().is_some() {
+        return false;
+    }
+    first.file_name() == "log" && first.path().is_dir()
+}
+
+/// Moves `new/log` contents into `old/log` and removes the empty `new` dir so
+/// `migrate_dir` can proceed without losing logs or hitting `BothExist`.
+fn absorb_log_only_new_dir(old: &Path, new: &Path) -> bool {
+    let new_log = new.join("log");
+    let old_log = old.join("log");
+    if !old_log.exists() {
+        if std::fs::rename(&new_log, &old_log).is_err() {
+            return false;
+        }
+    } else if old_log.is_dir() {
+        let Ok(entries) = std::fs::read_dir(&new_log) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let src = entry.path();
+            let dest = old_log.join(entry.file_name());
+            if !dest.exists() {
+                if std::fs::rename(&src, &dest).is_err() {
+                    return false;
+                }
+            } else {
+                // Keep old log file intact if names collide; drop duplicate empty/new one.
+                if src.is_dir() {
+                    let _ = std::fs::remove_dir_all(&src);
+                } else {
+                    let _ = std::fs::remove_file(&src);
+                }
+            }
+        }
+        if std::fs::remove_dir(&new_log).is_err() {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    std::fs::remove_dir(new).is_ok()
+}
+
 /// Rename `old` to `new`, then link `old` back so absolute paths recorded
 /// elsewhere keep resolving.
 pub fn migrate_dir(old: &Path, new: &Path) -> MoveOutcome {
@@ -78,7 +131,9 @@ pub fn migrate_dir(old: &Path, new: &Path) -> MoveOutcome {
     if meta.file_type().is_symlink() {
         return MoveOutcome::AlreadyMigrated;
     }
-    if std::fs::symlink_metadata(new).is_ok() {
+    if std::fs::symlink_metadata(new).is_ok()
+        && !(is_log_only_dir(new) && absorb_log_only_new_dir(old, new))
+    {
         return MoveOutcome::BothExist;
     }
     if let Some(parent) = new.parent() {
@@ -200,6 +255,29 @@ mod tests {
         let new = root.join("hsx2dock");
         assert_eq!(migrate_dir(&old, &new), MoveOutcome::Missing);
         assert!(!new.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrates_when_new_dir_only_contains_log_dir() {
+        let root = temp_case("log-only");
+        let old = root.join("docker-manager");
+        let new = root.join("hsx2dock");
+        std::fs::create_dir_all(old.join("versions")).expect("seed old");
+        std::fs::write(old.join("versions/marker"), "state").expect("seed old file");
+        std::fs::create_dir_all(new.join("log")).expect("seed new log");
+        std::fs::write(new.join("log/app.log"), "boot").expect("seed log file");
+
+        assert_eq!(migrate_dir(&old, &new), MoveOutcome::Migrated);
+        assert!(new.join("versions/marker").exists());
+        assert_eq!(
+            std::fs::read_to_string(new.join("log/app.log")).unwrap(),
+            "boot"
+        );
+        assert!(std::fs::symlink_metadata(&old)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

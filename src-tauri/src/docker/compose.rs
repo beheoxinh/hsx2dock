@@ -110,6 +110,8 @@ pub struct Target {
     pub env_file: Option<PathBuf>,
     /// `--profile NAME`, repeated.
     pub profiles: Vec<String>,
+    /// Active `DOCKER_HOST` URI (local socket or remote endpoint).
+    pub docker_host: Option<String>,
 }
 
 impl Target {
@@ -334,6 +336,26 @@ pub fn service_action_args(
     Ok(args)
 }
 
+/// Separated stdout and stderr from a CLI invocation.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CmdOutput {
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CmdOutput {
+    pub fn combined(&self) -> String {
+        let mut out = self.stdout.clone();
+        if !self.stderr.trim().is_empty() {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&self.stderr);
+        }
+        out
+    }
+}
+
 /// Run one compose invocation (global options from `target`, then `verb`).
 /// With a `sink` every output line is passed on as it arrives.
 pub async fn run(
@@ -341,44 +363,73 @@ pub async fn run(
     verb: Vec<String>,
     sink: Option<LineSink>,
 ) -> anyhow::Result<String> {
+    run_split(target, verb, sink).await.map(|o| o.combined())
+}
+
+pub(crate) async fn run_split(
+    target: Target,
+    verb: Vec<String>,
+    sink: Option<LineSink>,
+) -> anyhow::Result<CmdOutput> {
     let limit = match verb.first().map(String::as_str) {
         Some("ps" | "logs" | "config") => QUERY_TIMEOUT,
         _ => LIFECYCLE_TIMEOUT,
     };
+    let docker_host = target.docker_host.clone();
     tokio::task::spawn_blocking(move || {
         let mut args = target.global_args()?;
         args.extend(verb);
-        run_args(&args, limit, sink, None)
+        run_args_split(&args, limit, sink, None, docker_host.as_deref())
     })
     .await
     .context("compose task join")?
 }
 
-fn run_args(
+fn run_args_split(
     args: &[String],
     limit: Duration,
     sink: Option<LineSink>,
     stdin: Option<String>,
-) -> anyhow::Result<String> {
+    docker_host: Option<&str>,
+) -> anyhow::Result<CmdOutput> {
     let paths = crate::docker::engine::EnginePaths::new();
     let mut cmd = crate::docker::engine::docker_command_resolved(&paths);
+    if let Some(host) = docker_host {
+        cmd.env("DOCKER_HOST", host);
+    }
     cmd.args(args);
     if sink.is_none() && stdin.is_none() {
         let out = crate::procutil::output_with_timeout(cmd, limit, "docker compose")
             .context("failed to run `docker compose`")?;
-        return finish_output("compose", out);
+        return finish_output_split("compose", out);
     }
-    run_streaming(cmd, limit, sink, stdin)
+    run_streaming_split(cmd, limit, sink, stdin)
+}
+
+enum StreamLine {
+    Out(String),
+    Err(String),
 }
 
 /// Like `output_with_timeout`, but hands each line to `sink` as it arrives
-/// and can feed `stdin` (used for `-f -` validation).
-fn run_streaming(
-    mut cmd: std::process::Command,
+/// and returns combined stdout+stderr for helper containers.
+pub(crate) fn run_streaming(
+    cmd: std::process::Command,
     limit: Duration,
     sink: Option<LineSink>,
     stdin: Option<String>,
 ) -> anyhow::Result<String> {
+    run_streaming_split(cmd, limit, sink, stdin).map(|o| o.combined())
+}
+
+/// Like `output_with_timeout`, but hands each line to `sink` as it arrives,
+/// keeps stdout and stderr separated, and can feed `stdin` (used for `-f -`).
+fn run_streaming_split(
+    mut cmd: std::process::Command,
+    limit: Duration,
+    sink: Option<LineSink>,
+    stdin: Option<String>,
+) -> anyhow::Result<CmdOutput> {
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -389,32 +440,49 @@ fn run_streaming(
             let _ = pipe.write_all(text.as_bytes());
         });
     }
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    let pump = |pipe: Option<Box<dyn Read + Send>>, tx: std::sync::mpsc::Sender<String>| {
+    let (tx, rx) = std::sync::mpsc::channel::<StreamLine>();
+    let pump = |pipe: Option<Box<dyn Read + Send>>,
+                tx: std::sync::mpsc::Sender<StreamLine>,
+                is_err: bool| {
         std::thread::spawn(move || {
             if let Some(p) = pipe {
                 for line in BufReader::new(p).lines().map_while(Result::ok) {
-                    if tx.send(line).is_err() {
+                    let msg = if is_err { StreamLine::Err(line) } else { StreamLine::Out(line) };
+                    if tx.send(msg).is_err() {
                         break;
                     }
                 }
             }
         })
     };
-    let t_out = pump(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), tx.clone());
-    let t_err = pump(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>), tx);
+    let t_out = pump(
+        child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        tx.clone(),
+        false,
+    );
+    let t_err = pump(
+        child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        tx,
+        true,
+    );
     let deadline = Instant::now() + limit;
-    let mut lines: std::collections::VecDeque<String> = Default::default();
+    let mut stdout_lines: std::collections::VecDeque<String> = Default::default();
+    let mut stderr_lines: std::collections::VecDeque<String> = Default::default();
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(line) => {
+            Ok(msg) => {
+                let (is_err, line) = match msg {
+                    StreamLine::Out(l) => (false, l),
+                    StreamLine::Err(l) => (true, l),
+                };
                 if let Some(s) = &sink {
                     s(&line);
                 }
-                if lines.len() == MAX_KEPT_LINES {
-                    lines.pop_front();
+                let buf = if is_err { &mut stderr_lines } else { &mut stdout_lines };
+                if buf.len() == MAX_KEPT_LINES {
+                    buf.pop_front();
                 }
-                lines.push_back(line);
+                buf.push_back(line);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -428,11 +496,13 @@ fn run_streaming(
     let status = child.wait().context("waiting for `docker compose`")?;
     let _ = t_out.join();
     let _ = t_err.join();
-    let combined = Vec::from(lines).join("\n");
+    let stdout = Vec::from(stdout_lines).join("\n");
+    let stderr = Vec::from(stderr_lines).join("\n");
     if status.success() {
-        Ok(combined)
+        Ok(CmdOutput { stdout, stderr })
     } else {
-        bail!("compose failed: {}", tail_lines(&combined, 5))
+        let err_src = if stderr.trim().is_empty() { &stdout } else { &stderr };
+        bail!("compose failed: {}", tail_lines(err_src, 5))
     }
 }
 
@@ -441,19 +511,14 @@ fn tail_lines(text: &str, n: usize) -> String {
     tail.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
-fn finish_output(label: &str, out: std::process::Output) -> anyhow::Result<String> {
-    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !stderr.trim().is_empty() {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
-        }
-        combined.push_str(&stderr);
-    }
+fn finish_output_split(label: &str, out: std::process::Output) -> anyhow::Result<CmdOutput> {
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if out.status.success() {
-        Ok(combined)
+        Ok(CmdOutput { stdout, stderr })
     } else {
-        bail!("{label} failed: {}", tail_lines(&combined, 5))
+        let err_src = if stderr.trim().is_empty() { &stdout } else { &stderr };
+        bail!("{label} failed: {}", tail_lines(err_src, 5))
     }
 }
 
@@ -485,6 +550,16 @@ pub async fn project_action_streaming(
     subcommand: &str,
     sink: Option<LineSink>,
 ) -> anyhow::Result<String> {
+    project_action_with_host(project, subcommand, None, sink).await
+}
+
+/// [`project_action`] targeting an explicit `DOCKER_HOST` URI.
+pub async fn project_action_with_host(
+    project: &str,
+    subcommand: &str,
+    docker_host: Option<String>,
+    sink: Option<LineSink>,
+) -> anyhow::Result<String> {
     let project = project.trim();
     if project.is_empty() {
         bail!("project name is required");
@@ -492,38 +567,60 @@ pub async fn project_action_streaming(
     if !matches!(subcommand, "start" | "stop" | "restart" | "down") {
         bail!("unsupported compose project action '{subcommand}'");
     }
-    run(Target::project(project), vec![subcommand.to_string()], sink).await
+    let mut target = Target::project(project);
+    target.docker_host = docker_host;
+    run(target, vec![subcommand.to_string()], sink).await
 }
 
 /// List the project's services via `ps --format json`.
 pub async fn ps(file: &Path) -> anyhow::Result<Vec<ComposeService>> {
-    let out = run(
+    let out = run_split(
         Target::file(file),
         vec!["ps".into(), "--all".into(), "--format".into(), "json".into()],
         None,
     )
     .await?;
-    Ok(parse_ps_output(&out))
+    Ok(parse_ps_output(&out.stdout))
 }
 
 /// Fetch the project's combined logs (last `tail` lines), optionally only
 /// for some services.
 pub async fn logs(file: &Path, tail: usize, services: &[String]) -> anyhow::Result<String> {
+    logs_with_host(file, tail, services, None).await
+}
+
+pub async fn logs_with_host(
+    file: &Path,
+    tail: usize,
+    services: &[String],
+    docker_host: Option<String>,
+) -> anyhow::Result<String> {
     let mut verb = vec!["logs".to_string(), "--no-color".into(), format!("--tail={tail}")];
     for s in services {
         check_service_name(s)?;
         verb.push(s.clone());
     }
-    run(Target::file(file), verb, None).await
+    let mut target = Target::file(file);
+    target.docker_host = docker_host;
+    run_split(target, verb, None).await.map(|o| o.stdout)
 }
 
 /// The project's resolved model, every profile included.
 pub async fn config(file: &Path, env_file: Option<PathBuf>) -> anyhow::Result<ComposeModel> {
+    config_with_host(file, env_file, None).await
+}
+
+pub async fn config_with_host(
+    file: &Path,
+    env_file: Option<PathBuf>,
+    docker_host: Option<String>,
+) -> anyhow::Result<ComposeModel> {
     let target = Target {
         file: Some(file.to_path_buf()),
         extra_files: override_file_for(file).into_iter().collect(),
         env_file,
         profiles: vec!["*".into()],
+        docker_host,
         ..Default::default()
     };
     config_of(target).await
@@ -534,20 +631,16 @@ pub async fn config_of(mut target: Target) -> anyhow::Result<ComposeModel> {
     if target.profiles.is_empty() {
         target.profiles = vec!["*".into()];
     }
-    let out = run(target, vec!["config".into(), "--format".into(), "json".into()], None).await?;
-    parse_config(&out)
+    let out = run_split(target, vec!["config".into(), "--format".into(), "json".into()], None).await?;
+    parse_config(&out.stdout)
 }
 
 /// The merged configuration as compose resolves it (YAML, every profile, the
 /// override file and `.env` interpolation applied), for read-only display.
 pub async fn merged_yaml(mut target: Target) -> anyhow::Result<String> {
     target.profiles = vec!["*".into()];
-    let out = run(target, vec!["config".into()], None).await?;
-    // Warnings (obsolete `version:` …) come first on stderr; keep the YAML.
-    Ok(match out.find("name:") {
-        Some(i) => out[i..].to_string(),
-        None => out,
-    })
+    let out = run_split(target, vec!["config".into()], None).await?;
+    Ok(out.stdout)
 }
 
 /// Override files compose itself merges when it is run without `-f`, in its
@@ -579,7 +672,16 @@ pub async fn validate_text(
     text: String,
     env_file: Option<PathBuf>,
 ) -> anyhow::Result<ComposeModel> {
-    validate_in_stack(file, text, env_file, &[]).await
+    validate_in_stack_with_host(file, text, env_file, &[], None).await
+}
+
+pub async fn validate_text_with_host(
+    file: &Path,
+    text: String,
+    env_file: Option<PathBuf>,
+    docker_host: Option<String>,
+) -> anyhow::Result<ComposeModel> {
+    validate_in_stack_with_host(file, text, env_file, &[], docker_host).await
 }
 
 /// Validate unsaved text of `file` as part of `stack` (every `-f` in merge
@@ -590,6 +692,16 @@ pub async fn validate_in_stack(
     text: String,
     env_file: Option<PathBuf>,
     stack: &[PathBuf],
+) -> anyhow::Result<ComposeModel> {
+    validate_in_stack_with_host(file, text, env_file, stack, None).await
+}
+
+pub async fn validate_in_stack_with_host(
+    file: &Path,
+    text: String,
+    env_file: Option<PathBuf>,
+    stack: &[PathBuf],
+    docker_host: Option<String>,
 ) -> anyhow::Result<ComposeModel> {
     let base = stack.first().map(PathBuf::as_path).unwrap_or(file);
     let dir = base
@@ -618,10 +730,8 @@ pub async fn validate_in_stack(
             args.push(e.display().to_string());
         }
         args.extend(["--profile", "*", "config", "--format", "json"].map(String::from));
-        let out = run_args(&args, QUERY_TIMEOUT, None, Some(text))?;
-        // stderr warnings (e.g. obsolete `version:`) precede the JSON body.
-        let json_start = out.find('{').unwrap_or(0);
-        parse_config(&out[json_start..])
+        let out = run_args_split(&args, QUERY_TIMEOUT, None, Some(text), docker_host.as_deref())?;
+        parse_config(&out.stdout)
     })
     .await
     .context("compose validate task join")?
@@ -894,9 +1004,34 @@ pub fn scan_dir(root: &Path, max_depth: usize) -> Vec<PathBuf> {
     found
 }
 
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Verify that `file` resides directly inside its canonicalized parent
+/// directory and is not a symlink (neither `file` itself nor its filename).
+pub fn verify_project_file(file: &Path) -> anyhow::Result<PathBuf> {
+    let dir = file.parent().context("compose file has no parent directory")?;
+    let canon_dir = dir
+        .canonicalize()
+        .with_context(|| format!("cannot resolve project directory {}", dir.display()))?;
+    let fname = file.file_name().context("compose file has no file name")?;
+    let candidate = canon_dir.join(fname);
+    let meta = std::fs::symlink_metadata(&candidate)
+        .with_context(|| format!("cannot inspect {}", candidate.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("refusing symlink file inside project directory: {}", candidate.display());
+    }
+    let canon_file = candidate
+        .canonicalize()
+        .with_context(|| format!("cannot resolve {}", candidate.display()))?;
+    if !canon_file.starts_with(&canon_dir) {
+        bail!("file escapes the project directory: {}", candidate.display());
+    }
+    Ok(canon_file)
+}
+
 /// The env file of a project: `name` (default `.env`) relative to the
-/// compose file's directory. Absolute paths and `..` are refused so the
-/// editor cannot be pointed at arbitrary files.
+/// compose file's directory. Absolute paths, `..`, symlinks, and any target
+/// escaping the canonicalized project directory are refused.
 pub fn env_path(compose_file: &Path, name: Option<&str>) -> anyhow::Result<PathBuf> {
     let name = name.map(str::trim).filter(|n| !n.is_empty()).unwrap_or(".env");
     let rel = Path::new(name);
@@ -906,14 +1041,40 @@ pub fn env_path(compose_file: &Path, name: Option<&str>) -> anyhow::Result<PathB
         bail!("env file must be a path inside the project directory");
     }
     let dir = compose_file.parent().context("compose file has no parent directory")?;
-    Ok(dir.join(rel))
+    match dir.canonicalize() {
+        Ok(canon_dir) => {
+            let mut cur = canon_dir.clone();
+            for comp in rel.components() {
+                cur.push(comp);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(m) => {
+                        if m.file_type().is_symlink() {
+                            bail!("refusing symlink component inside project directory: {}", cur.display());
+                        }
+                        let canon_cur = cur
+                            .canonicalize()
+                            .with_context(|| format!("cannot resolve {}", cur.display()))?;
+                        if !canon_cur.starts_with(&canon_dir) {
+                            bail!("env file escapes the project directory");
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e).with_context(|| format!("cannot inspect {}", cur.display())),
+                }
+            }
+            Ok(canon_dir.join(rel))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(dir.join(rel)),
+        Err(e) => Err(e).with_context(|| format!("cannot resolve project directory {}", dir.display())),
+    }
 }
 
-/// Read a text file for editing (size-capped). A missing file reads as `None`.
+/// Read a text file for editing (size-capped, symlinks refused). A missing file reads as `None`.
 pub fn read_text(path: &Path) -> anyhow::Result<Option<String>> {
-    match std::fs::metadata(path) {
+    match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+        Ok(m) if m.file_type().is_symlink() => bail!("refusing to read symlink {}", path.display()),
         Ok(m) if m.len() > MAX_EDIT_BYTES => bail!("{} is too large to edit here", path.display()),
         Ok(_) => {}
     }
@@ -930,13 +1091,19 @@ pub fn write_text_checked(path: &Path, content: &str, expected: Option<&str>) ->
     if content.len() as u64 > MAX_EDIT_BYTES {
         bail!("content is too large");
     }
+    if let Ok(m) = std::fs::symlink_metadata(path) {
+        if m.file_type().is_symlink() {
+            bail!("refusing to write through symlink {}", path.display());
+        }
+    }
     let current = read_text(path)?;
     if current.as_deref() != expected {
         bail!("{} changed on disk since it was opened; reload it first", path.display());
     }
     let dir = path.parent().context("file has no parent directory")?;
     let file_name = path.file_name().context("file has no name")?.to_string_lossy();
-    let tmp = dir.join(format!(".{file_name}.hsx2dock-{}.tmp", std::process::id()));
+    let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{file_name}.hsx2dock-{}-{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, content).with_context(|| format!("cannot write {}", tmp.display()))?;
     if let Ok(meta) = std::fs::metadata(path) {
         let _ = std::fs::set_permissions(&tmp, meta.permissions());
@@ -1136,5 +1303,29 @@ mod tests {
         write_text_checked(&f, "two", Some("one")).unwrap();
         assert_eq!(read_text(&f).unwrap().as_deref(), Some("two"));
         assert_eq!(read_text(&dir.join("missing")).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_in_project_are_rejected() {
+        use std::os::unix::fs::symlink;
+        let dir = tmp_dir("symlink");
+        let outside = tmp_dir("outside");
+        let secret = outside.join("secret.env");
+        std::fs::write(&secret, "SECRET=1\n").unwrap();
+        let compose = dir.join("compose.yaml");
+        std::fs::write(&compose, "services: {}\n").unwrap();
+        let link_env = dir.join(".env");
+        let _ = std::fs::remove_file(&link_env);
+        symlink(&secret, &link_env).unwrap();
+        assert!(env_path(&compose, None).is_err());
+
+        let link_compose = dir.join("link.yaml");
+        let _ = std::fs::remove_file(&link_compose);
+        symlink(&secret, &link_compose).unwrap();
+        assert!(verify_project_file(&link_compose).is_err());
+        assert!(read_text(&link_env).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

@@ -33,7 +33,7 @@ const KindTarget: React.FC<{ value: string; onChange: (cluster: string) => void 
   return (
     <div>
       <label className={sectionLabel} htmlFor="bp-kind">Load into a kind cluster</label>
-      <select id="bp-kind" className={inputClass} value={value} onChange={(e) => onChange(e.target.value)}>
+      <select id="bp-kind" className={cn(inputClass, "rounded-none")} value={value} onChange={(e) => onChange(e.target.value)}>
         <option value="">None</option>
         {value && !(clusters ?? []).some((c) => c.name === value) && <option value={value}>{value} (not found)</option>}
         {(clusters ?? []).map((c) => (
@@ -96,7 +96,7 @@ const ComposeTarget: React.FC<{
         <label className={sectionLabel} htmlFor="bp-compose-file">Compose file</label>
         <select
           id="bp-compose-file"
-          className={inputClass}
+          className={cn(inputClass, "rounded-none")}
           value={file}
           onChange={(e) => onChange(e.target.value, "")}
         >
@@ -113,7 +113,7 @@ const ComposeTarget: React.FC<{
         <label className={sectionLabel} htmlFor="bp-compose-service">Service</label>
         <select
           id="bp-compose-service"
-          className={inputClass}
+          className={cn(inputClass, "rounded-none")}
           value={service}
           disabled={!file}
           onChange={(e) => onChange(file, e.target.value)}
@@ -143,6 +143,7 @@ export const OutputSection: React.FC<{
   const outputs: BuildOutput[] = p.kind === "bake" ? ["load", "push"] : ["load", "push", "oci", "tar"];
   const load = p.output === "load";
   const fileOutput = p.output === "oci" || p.output === "tar";
+  const hasTags = p.tags.some((t) => t.trim() !== "");
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -150,9 +151,16 @@ export const OutputSection: React.FC<{
           <label className={sectionLabel} htmlFor="bp-output">Output</label>
           <select
             id="bp-output"
-            className={inputClass}
+            className={cn(inputClass, "rounded-none")}
             value={p.output}
-            onChange={(e) => onChange({ output: e.target.value as BuildOutput })}
+            onChange={(e) => {
+              const nextOutput = e.target.value as BuildOutput;
+              onChange({
+                output: nextOutput,
+                ...(nextOutput !== "load" ? { push_after: false, kind_cluster: "" } : {}),
+                ...(nextOutput !== "oci" && nextOutput !== "tar" ? { output_dest: "" } : {}),
+              });
+            }}
           >
             {outputs.map((o) => (
               <option key={o} value={o}>
@@ -167,7 +175,7 @@ export const OutputSection: React.FC<{
             <label className={sectionLabel} htmlFor="bp-output-dest">File path</label>
             <input
               id="bp-output-dest"
-              className={cn(inputClass, "font-mono")}
+              className={cn(inputClass, "rounded-none font-mono")}
               value={p.output_dest}
               placeholder="/home/me/exports/app.tar"
               onChange={(e) => onChange({ output_dest: e.target.value })}
@@ -178,14 +186,19 @@ export const OutputSection: React.FC<{
       </div>
 
       {load && (
-        <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300" title="Push every tag after the image is loaded">
+        <label
+          className={cn("flex items-center gap-2 text-xs", hasTags ? "cursor-pointer text-zinc-300" : "cursor-not-allowed text-zinc-500")}
+          title={hasTags ? "Push every tag after the image is loaded" : "Add at least one image tag above to push after build"}
+        >
           <input
             type="checkbox"
             className="h-3.5 w-3.5 accent-blue-500"
             checked={p.push_after}
+            disabled={!hasTags && !p.push_after}
             onChange={(e) => onChange({ push_after: e.target.checked })}
           />
           Push after build
+          {!hasTags && <span className="text-[11px] text-zinc-500">(needs at least one tag)</span>}
         </label>
       )}
       {errors.push_after && <p className={errorText}>{errors.push_after}</p>}

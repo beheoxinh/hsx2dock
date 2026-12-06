@@ -6,9 +6,9 @@ export function cn(...inputs: ClassValue[]) {
 }
 
 export function formatBytes(bytes: number | null | undefined, decimals = 1): string {
-  if (bytes === null || bytes === undefined || isNaN(bytes) || bytes <= 0) return "0 B";
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const k = 1024;
-  const dm = decimals < 0 ? 0 : decimals;
+  const dm = Number.isFinite(decimals) && decimals >= 0 ? Math.floor(decimals) : 0;
   const sizes = ["B", "KB", "MB", "GB", "TB", "PB"];
   const i = Math.floor(Math.log(bytes) / Math.log(k));
   if (i < 0 || i >= sizes.length) return "0 B";
@@ -16,9 +16,9 @@ export function formatBytes(bytes: number | null | undefined, decimals = 1): str
 }
 
 export function formatRelativeTime(timestamp: number): string {
-  if (!timestamp) return "-";
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return "-";
   const now = Math.floor(Date.now() / 1000);
-  const diff = now - timestamp;
+  const diff = Math.max(0, now - timestamp);
 
   if (diff < 60) return `${diff}s ago`;
   if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
@@ -29,7 +29,7 @@ export function formatRelativeTime(timestamp: number): string {
 
 /** Compact duration for uptimes, e.g. `2d 3h`, `4h 12m`, `7m`, `42s`. */
 export function formatDuration(secs: number | null | undefined): string {
-  if (secs == null || secs < 0) return "—";
+  if (secs == null || !Number.isFinite(secs) || secs < 0) return "—";
   const s = Math.floor(secs);
   const d = Math.floor(s / 86400);
   const h = Math.floor((s % 86400) / 3600);
@@ -42,7 +42,8 @@ export function formatDuration(secs: number | null | undefined): string {
 
 export function truncateId(id: string, len = 12): string {
   if (!id) return "";
-  return id.length > len ? id.substring(0, len) : id;
+  const safeLen = Number.isFinite(len) && len >= 0 ? Math.floor(len) : 12;
+  return id.length > safeLen ? id.substring(0, safeLen) : id;
 }
 
 /**

@@ -1,5 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
-import { motion, AnimatePresence } from "framer-motion";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   X,
   FileText,
@@ -11,8 +10,13 @@ import {
   RotateCw,
   Pencil,
   Settings2,
+  Play,
+  Pause,
+  AlertTriangle,
 } from "lucide-react";
 import { Button } from "../components/ui/Button";
+import { ModalShell } from "../components/ui/ModalShell";
+import { useModal } from "../components/ui/ModalContext";
 import { TerminalViewer } from "../components/ui/TerminalViewer";
 import { InteractiveTerminal } from "../components/terminal/InteractiveTerminal";
 import { useTerminalFontSize } from "../lib/terminalSettings";
@@ -55,7 +59,14 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
   const [renaming, setRenaming] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
   const [savingName, setSavingName] = useState(false);
+  const [inspectError, setInspectError] = useState<string | null>(null);
+  const [logsError, setLogsError] = useState<string | null>(null);
+  const [followLogs, setFollowLogs] = useState(false);
+  const [terminalActive, setTerminalActive] = useState(false);
+  const [confirmingClose, setConfirmingClose] = useState(false);
+  const confirmingCloseRef = useRef(false);
   const toast = useToast();
+  const modal = useModal();
   const terminalFontSize = useTerminalFontSize();
   const isRunning = details?.state === "running";
 
@@ -168,6 +179,8 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
     const seq = ++loadSeq.current;
     try {
       setLoading(true);
+      setInspectError(null);
+      setLogsError(null);
       const [det, log, st] = await Promise.allSettled([
         api.inspectContainer(containerId),
         api.getContainerLogs(containerId, "400"),
@@ -175,8 +188,16 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
       ]);
       if (seq !== loadSeq.current) return;
 
-      if (det.status === "fulfilled") setDetails(det.value);
-      if (log.status === "fulfilled") setLogs(log.value);
+      if (det.status === "fulfilled") {
+        setDetails(det.value);
+      } else {
+        setInspectError(String(det.reason));
+      }
+      if (log.status === "fulfilled") {
+        setLogs(log.value);
+      } else {
+        setLogsError(String(log.reason));
+      }
       if (st.status === "fulfilled") setStats(st.value);
     } catch (e) {
       console.error(e);
@@ -192,8 +213,11 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
     setDetails(null);
     setStats(null);
     setLogs("");
+    setInspectError(null);
+    setLogsError(null);
     setLimitsDraft(null);
     setRenaming(false);
+    setTerminalActive(false);
     if (containerId) {
       loadAll();
     }
@@ -201,6 +225,39 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
       loadSeq.current++;
     };
   }, [containerId]);
+
+  useEffect(() => {
+    if (activeTab !== "terminal") {
+      setTerminalActive(false);
+    }
+  }, [activeTab]);
+
+  // Optional live-tail follow on the Logs tab.
+  useEffect(() => {
+    if (!containerId || activeTab !== "logs" || !followLogs) return;
+    let cancelled = false;
+    let busy = false;
+    const tick = async () => {
+      if (busy || (typeof document !== "undefined" && document.hidden)) return;
+      busy = true;
+      try {
+        const next = await api.getContainerLogs(containerId, "400");
+        if (!cancelled) {
+          setLogsError(null);
+          setLogs((prev) => (prev === next ? prev : next));
+        }
+      } catch (err) {
+        if (!cancelled) setLogsError(String(err));
+      } finally {
+        busy = false;
+      }
+    };
+    const timer = setInterval(tick, 2500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [containerId, activeTab, followLogs]);
 
   // Live telemetry: while the Stats tab is open on a running container, refresh
   // the figures every 2s. One request at a time; a switch of container or tab
@@ -229,22 +286,53 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
     };
   }, [containerId, activeTab, isRunning]);
 
-  const handleCopyInspect = () => {
+  const handleCopyInspect = async () => {
     if (!details?.raw_json) return;
-    navigator.clipboard.writeText(details.raw_json);
-    setCopied(true);
-    toast.success("Copied to clipboard", "Raw container inspect JSON copied.");
-    setTimeout(() => setCopied(false), 2000);
+    try {
+      await navigator.clipboard.writeText(details.raw_json);
+      setCopied(true);
+      toast.success("Copied to clipboard", "Raw container inspect JSON copied.");
+      setTimeout(() => setCopied(false), 2000);
+    } catch (err) {
+      toast.error("Could not copy inspect JSON", String(err));
+    }
   };
 
-  const handleCopyLogs = () => {
-    const textToCopy = filteredLogs || logs;
-    if (!textToCopy) return;
-    navigator.clipboard.writeText(textToCopy);
-    setLogsCopied(true);
-    toast.success("Logs copied", "Container logs copied to clipboard.");
-    setTimeout(() => setLogsCopied(false), 2000);
+  const handleCopyLogs = async () => {
+    const textToCopy = logFilter ? filteredLogs : logs;
+    if (!textToCopy) {
+      toast.info("Nothing to copy", "No matching log lines to copy.");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(textToCopy);
+      setLogsCopied(true);
+      toast.success("Logs copied", "Container logs copied to clipboard.");
+      setTimeout(() => setLogsCopied(false), 2000);
+    } catch (err) {
+      toast.error("Could not copy logs", String(err));
+    }
   };
+
+  const handleRequestClose = useCallback(async () => {
+    if (confirmingCloseRef.current) return;
+    if (terminalActive && activeTab === "terminal") {
+      confirmingCloseRef.current = true;
+      setConfirmingClose(true);
+      try {
+        const confirmed = await modal.showConfirm(
+          "An interactive terminal session is still active. Closing this dialog will terminate the session.",
+          "Close Active Terminal?",
+          "warning"
+        );
+        if (!confirmed) return;
+      } finally {
+        confirmingCloseRef.current = false;
+        setConfirmingClose(false);
+      }
+    }
+    onClose();
+  }, [terminalActive, activeTab, modal, onClose]);
 
   if (!containerId) return null;
 
@@ -256,27 +344,15 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
     : logs;
 
   return (
-    <AnimatePresence>
-      <div className="fixed inset-0 z-50 flex justify-end">
-        {/* Backdrop */}
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          className="fixed inset-0 bg-black/60 backdrop-blur-sm"
-          onClick={onClose}
-        />
-
-        {/* Slide-over Drawer */}
-        <motion.div
-          initial={{ x: "100%" }}
-          animate={{ x: 0 }}
-          exit={{ x: "100%" }}
-          transition={{ type: "spring", damping: 28, stiffness: 260 }}
-          className="relative w-full max-w-3xl bg-zinc-950 border-l border-zinc-800/80 h-full flex flex-col shadow-2xl z-10"
-        >
-          {/* Header */}
-          <div className="h-16 px-6 border-b border-zinc-800 flex items-center justify-between">
+    <ModalShell
+      open={!!containerId}
+      onClose={handleRequestClose}
+      busy={confirmingClose}
+      ariaLabel={`Container details: ${details?.name.replace(/^\//, "") || containerId.slice(0, 12)}`}
+      className="w-full max-w-4xl h-[90vh] bg-zinc-950 border border-zinc-800/80 rounded-none flex flex-col shadow-2xl"
+    >
+      {/* Header */}
+      <div className="h-16 px-6 border-b border-zinc-800 flex items-center justify-between shrink-0">
             <div className="flex items-center gap-3 min-w-0">
               {renaming ? (
                 <div className="flex items-center gap-2">
@@ -342,7 +418,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                 </Button>
               )}
 
-              <Button variant="ghost" size="icon" onClick={onClose} title="Close">
+              <Button variant="ghost" size="icon" onClick={handleRequestClose} title="Close">
                 <X className="w-5 h-5" />
               </Button>
             </div>
@@ -411,8 +487,26 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                       className="w-full h-8 pl-8 pr-3 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-blue-500"
                     />
                   </div>
-                  <div className="flex items-center gap-3">
-                    <span className="text-xs text-zinc-500 font-mono hidden sm:inline">ANSI Interactive Shell</span>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant={followLogs ? "secondary" : "outline"}
+                      size="sm"
+                      onClick={() => setFollowLogs((v) => !v)}
+                      className="gap-1.5"
+                      title={followLogs ? "Pause live log tail" : "Follow live log output"}
+                    >
+                      {followLogs ? (
+                        <>
+                          <Pause className="w-3.5 h-3.5 text-emerald-400" />
+                          <span className="text-emerald-300">Live</span>
+                        </>
+                      ) : (
+                        <>
+                          <Play className="w-3.5 h-3.5 text-zinc-400" />
+                          <span>Follow</span>
+                        </>
+                      )}
+                    </Button>
                     <Button variant="outline" size="sm" onClick={handleCopyLogs} className="gap-2">
                       {logsCopied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                       <span>{logsCopied ? "Copied" : "Copy logs"}</span>
@@ -420,8 +514,26 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                   </div>
                 </div>
 
-                <div className="flex-1 bg-zinc-950 border border-zinc-800 rounded-2xl p-3 overflow-hidden shadow-inner flex flex-col select-text">
-                  <TerminalViewer logs={filteredLogs || "No logs output recorded."} />
+                {logsError && (
+                  <div className="p-2.5 rounded-none border border-rose-500/30 bg-rose-500/10 text-xs text-rose-300 flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 break-words">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      Failed to load logs: {logsError}
+                    </span>
+                    <Button variant="ghost" size="sm" onClick={loadAll} className="text-rose-200 h-7">
+                      Retry
+                    </Button>
+                  </div>
+                )}
+
+                <div className="flex-1 bg-zinc-950 border border-zinc-800 rounded-none p-3 overflow-hidden shadow-inner flex flex-col select-text">
+                  <TerminalViewer
+                    logs={
+                      logFilter
+                        ? filteredLogs || "No log lines match your filter."
+                        : logs || (logsError ? "Unable to display logs." : "No logs output recorded.")
+                    }
+                  />
                 </div>
               </div>
             )}
@@ -497,6 +609,17 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
 
             {activeTab === "inspect" && (
               <div className="h-full flex flex-col space-y-3">
+                {inspectError && (
+                  <div className="p-2.5 rounded-none border border-rose-500/30 bg-rose-500/10 text-xs text-rose-300 flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 break-words">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      Failed to inspect container: {inspectError}
+                    </span>
+                    <Button variant="ghost" size="sm" onClick={loadAll} className="text-rose-200 h-7">
+                      Retry
+                    </Button>
+                  </div>
+                )}
                 <div className="flex items-center justify-between">
                   <span className="text-xs text-zinc-500 font-mono">
                     Complete Docker Container Inspection
@@ -732,9 +855,10 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                   )}
                 </div>
 
-                <div className="flex-1 bg-zinc-950 border border-zinc-800 rounded-2xl p-4 overflow-hidden shadow-inner">
+                <div className="flex-1 bg-zinc-950 border border-zinc-800 rounded-none p-4 overflow-hidden shadow-inner">
                   <pre className="h-full font-mono text-xs text-blue-300/90 overflow-y-auto whitespace-pre-wrap select-text leading-relaxed">
-                    {details?.raw_json || "Loading inspect JSON..."}
+                    {details?.raw_json ||
+                      (inspectError ? `Inspect failed: ${inspectError}` : "Loading inspect JSON...")}
                   </pre>
                 </div>
               </div>
@@ -757,7 +881,7 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                   )}
                 </div>
 
-                <div className="flex-1 bg-zinc-950 border border-zinc-800 rounded-2xl p-3 overflow-hidden shadow-inner flex flex-col min-h-0">
+                <div className="flex-1 bg-zinc-950 border border-zinc-800 rounded-none p-3 overflow-hidden shadow-inner flex flex-col min-h-0">
                   {isRunning || debug ? (
                     <InteractiveTerminal
                       key={containerId + (debug ? ":debug" : "")}
@@ -765,8 +889,12 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
                       debug={debug}
                       fontSize={terminalFontSize}
                       onSessionLive={() => {
+                        setTerminalActive(true);
                         // the Debug flow may have just started the container
                         void loadAll();
+                      }}
+                      onSessionEnded={() => {
+                        setTerminalActive(false);
                       }}
                     />
                   ) : (
@@ -789,8 +917,6 @@ export const ContainerDetailsDrawer: React.FC<ContainerDetailsDrawerProps> = ({
               </div>
             )}
           </div>
-        </motion.div>
-      </div>
-    </AnimatePresence>
+    </ModalShell>
   );
 };

@@ -18,7 +18,7 @@ import { Card } from "../components/ui/Card";
 import { Button } from "../components/ui/Button";
 import { StatusBadge } from "../components/ui/StatusBadge";
 import { Switch } from "../components/ui/Switch";
-import { ClusterMonitor } from "../components/k8s/ClusterMonitor";
+import { ClusterMonitor, type MonitorTab } from "../components/k8s/ClusterMonitor";
 import { ClusterCard } from "../components/k8s/ClusterCard";
 import { ClusterToolbar, type BulkProgress } from "../components/k8s/ClusterToolbar";
 import { ClusterPrefsDialog } from "../components/k8s/ClusterPrefsDialog";
@@ -27,6 +27,8 @@ import { KubeShellModal } from "../components/k8s/KubeShellModal";
 import { CreateClusterWizard } from "../components/k8s/CreateClusterWizard";
 import { LocalRegistryModal } from "../components/k8s/LocalRegistryModal";
 import { SnapshotsModal } from "../components/k8s/SnapshotsModal";
+import { HistoryPanel } from "../components/k8s/HistoryPanel";
+import { AlertsPanel } from "../components/k8s/AlertsPanel";
 import { listen } from "@tauri-apps/api/event";
 import { api, disposeListener, events } from "../lib/api";
 import { HISTORY_REFRESH_MS, historyToCardSeries } from "../lib/clusterHistory";
@@ -61,19 +63,68 @@ import type {
 import type { DaemonState } from "../types";
 import { EngineGate } from "../components/ui/EngineGate";
 
+export type OpenClusterFocus =
+  | string
+  | { cluster: string; tab?: MonitorTab; initialTab?: MonitorTab }
+  | { name: string; tab?: MonitorTab; initialTab?: MonitorTab };
+
 interface KubernetesPageProps {
   refreshKey?: number;
   /** Engine state — the page renders an EngineGate panel unless Running. */
   daemonState?: DaemonState;
-  /** Cluster a tray row asked to open; null opens the cluster list. */
-  openCluster?: string | null;
+  /** Cluster a tray row or alert asked to open; null opens the cluster list. */
+  openCluster?: OpenClusterFocus | null;
+  onOpenClusterConsumed?: () => void;
+}
+
+function parseOpenCluster(val: unknown): { name: string; tab?: MonitorTab } | null {
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    return trimmed ? { name: trimmed } : null;
+  }
+  if (val && typeof val === "object") {
+    const obj = val as Record<string, unknown>;
+    const rawName = obj.cluster ?? obj.name;
+    if (typeof rawName === "string" && rawName.trim()) {
+      const rawTab = obj.tab ?? obj.initialTab;
+      return {
+        name: rawName.trim(),
+        tab: typeof rawTab === "string" ? (rawTab as MonitorTab) : undefined,
+      };
+    }
+  }
+  return null;
 }
 
 export const KubernetesPage: React.FC<KubernetesPageProps> = ({
   refreshKey,
   daemonState = "Running",
   openCluster,
+  onOpenClusterConsumed,
 }) => {
+  // Engine off → clusters are unreachable by definition; keep zero polling or
+  // fetch effects mounted while the engine is not Running.
+  if (daemonState !== "Running") {
+    return (
+      <EngineGate state={daemonState} resource="Kubernetes clusters">
+        {null}
+      </EngineGate>
+    );
+  }
+  return (
+    <KubernetesView
+      refreshKey={refreshKey}
+      openCluster={openCluster}
+      onOpenClusterConsumed={onOpenClusterConsumed}
+    />
+  );
+};
+
+const KubernetesView: React.FC<{
+  refreshKey?: number;
+  openCluster?: OpenClusterFocus | null;
+  onOpenClusterConsumed?: () => void;
+}> = ({ refreshKey, openCluster, onOpenClusterConsumed }) => {
   const modal = useModal();
   const toast = useToast();
   const [status, setStatus] = useState<KindInstallStatus | null>(null);
@@ -116,18 +167,38 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
 
   // Full monitoring screen for the selected cluster (null = cluster list).
   const [detailFor, setDetailFor] = useState<string | null>(null);
+  const [detailInitialTab, setDetailInitialTab] = useState<MonitorTab | undefined>(undefined);
+  const [offlineTab, setOfflineTab] = useState<"history" | "alerts">("history");
+  const [apiReadyOverride, setApiReadyOverride] = useState<Record<string, boolean>>({});
   const detailCluster = clusters.find((c) => c.name === detailFor) ?? null;
 
-  // A tray cluster row sets `openCluster`; open that monitor. Keeping the name
-  // in app state also covers the page mounting after the event fired.
+  // A tray cluster row sets `openCluster`; open that monitor once per change.
+  const consumedOpenRef = useRef<OpenClusterFocus | null>(null);
   useEffect(() => {
-    if (openCluster) setDetailFor(openCluster);
-  }, [openCluster]);
+    if (!openCluster) {
+      consumedOpenRef.current = null;
+      return;
+    }
+    if (openCluster === consumedOpenRef.current) return;
+    consumedOpenRef.current = openCluster;
+    const parsed = parseOpenCluster(openCluster);
+    if (!parsed) return;
+    setDetailFor(parsed.name);
+    setDetailInitialTab(parsed.tab);
+    if (parsed.tab === "alerts") setOfflineTab("alerts");
+    else if (parsed.tab === "history") setOfflineTab("history");
+    onOpenClusterConsumed?.();
+  }, [openCluster, onOpenClusterConsumed]);
 
   // A window-level request (e.g. an alert click-through) opens that monitor.
   useEffect(() => {
     const onOpenCluster = (event: Event) => {
-      setDetailFor((event as CustomEvent<string>).detail);
+      const parsed = parseOpenCluster((event as CustomEvent<unknown>).detail);
+      if (!parsed) return;
+      setDetailFor(parsed.name);
+      setDetailInitialTab(parsed.tab);
+      if (parsed.tab === "alerts") setOfflineTab("alerts");
+      else if (parsed.tab === "history") setOfflineTab("history");
     };
     window.addEventListener("hsx:open-cluster", onOpenCluster);
     return () => window.removeEventListener("hsx:open-cluster", onOpenCluster);
@@ -280,6 +351,26 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
     }
   };
 
+  // Disk samples for the card sparklines (capped ring buffer), recorded once
+  // per poll only when the backend reported a non-null disk size.
+  const recordDiskSamples = (list: KindCluster[]) => {
+    setHistory((prev) => {
+      const next: typeof prev = {};
+      for (const c of list) {
+        if (prev[c.name]) next[c.name] = prev[c.name];
+      }
+      for (const c of list) {
+        if (!c.running || c.disk_size_bytes == null) continue;
+        const cur = next[c.name] ?? { pods: [], cpu: [], mem: [], disk: [] };
+        next[c.name] = {
+          ...cur,
+          disk: [...cur.disk, c.disk_size_bytes].slice(-40),
+        };
+      }
+      return next;
+    });
+  };
+
   // Each load gets a sequence number: a slow pass that started before a
   // newer one (refresh clicked twice, engine restarted) must not overwrite it.
   const loadSeq = useRef(0);
@@ -296,6 +387,7 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
       const list = await api.listKindClusters();
       if (seq !== loadSeq.current) return;
       setClusters(list);
+      recordDiskSamples(list);
       setLoadError(null);
     } catch (e) {
       if (seq === loadSeq.current) setLoadError(String(e));
@@ -322,6 +414,7 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
       // A full load started meanwhile owns the list now.
       if (seq !== loadSeq.current) return;
       setClusters(list);
+      recordDiskSamples(list);
       setLoadError(null);
     } catch {
       /* keep last-known list; cards simply stop updating until the next poll */
@@ -344,24 +437,54 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasRunning]);
 
-  // Disk samples for the card sparklines (capped ring buffer), taken from the
-  // polled list. Rebuilt from the live list, so a deleted cluster's entry is
-  // dropped instead of lingering for the lifetime of the page.
+  // When detail view is waiting on /readyz (`api_ready === false`), probe the
+  // cluster summary and refresh the list past the 8s coalesce TTL so it
+  // unblocks promptly as soon as the API server answers.
+  const waitingReadyName =
+    detailCluster && detailCluster.running && detailCluster.api_ready === false
+      ? detailCluster.name
+      : null;
   useEffect(() => {
-    setHistory((prev) => {
-      const next: typeof prev = {};
-      for (const c of clusters) {
-        if (prev[c.name]) next[c.name] = prev[c.name];
+    if (!waitingReadyName) return;
+    let cancelled = false;
+    const probe = async () => {
+      if (document.hidden || cancelled) return;
+      await refreshClusters();
+      if (cancelled) return;
+      try {
+        const s = await api.getClusterSummary(waitingReadyName);
+        if (!cancelled && s.ready) {
+          setApiReadyOverride((prev) => ({ ...prev, [waitingReadyName]: true }));
+        }
+      } catch {
+        /* still starting */
       }
-      for (const c of clusters) {
-        if (!c.running || c.pod_count == null) continue;
-        const cur = next[c.name] ?? { pods: [], cpu: [], mem: [], disk: [] };
-        next[c.name] = {
-          ...cur,
-          disk: [...cur.disk, c.disk_size_bytes ?? 0].slice(-40),
-        };
+    };
+    const timer = window.setInterval(() => void probe(), 9_000);
+    const onVisible = () => {
+      if (!document.hidden) void probe();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [waitingReadyName]);
+
+  useEffect(() => {
+    setApiReadyOverride((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const name of Object.keys(next)) {
+        const c = clusters.find((x) => x.name === name);
+        if (!c || !c.running || c.api_ready === true) {
+          delete next[name];
+          changed = true;
+        }
       }
-      return next;
+      return changed ? next : prev;
     });
   }, [clusters]);
 
@@ -497,6 +620,7 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
       setBusyOp("create");
       setLogLines([{ action: "create", name, line: `Creating cluster ${name}…` }]);
       await api.createKindClusterAdvanced(name, spec, config);
+      setLogLines((prev) => prev.filter((l) => l.name !== name));
       setCreateOpen(false);
       toast.success("Cluster ready", `kind cluster '${name}' is up.`);
       await loadAll();
@@ -616,6 +740,8 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
   // Host access per cluster. Fetched only for running clusters, reused for
   // 30 s, so the 10 s poll does not turn into a TCP probe per card per tick.
   const [access, setAccess] = useState<Record<string, { data: ClusterAccess | null; at: number }>>({});
+  const accessRef = useRef(access);
+  accessRef.current = access;
   const accessInflight = useRef(new Set<string>());
   const refreshAccess = (name: string) => {
     if (accessInflight.current.has(name)) return;
@@ -632,7 +758,9 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
     for (const c of clusters) {
       if (!c.running) continue;
       live.add(c.name);
-      if (isAccessStale(access[c.name]?.at, now)) refreshAccess(c.name);
+      if (!document.hidden && isAccessStale(accessRef.current[c.name]?.at, now)) {
+        refreshAccess(c.name);
+      }
     }
     // A stopped cluster's entry is dropped, so its next start fetches afresh
     // instead of showing the answer from before it stopped.
@@ -644,7 +772,22 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
       return next;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clusters, access]);
+  }, [clusters]);
+
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.hidden) return;
+      const now = Date.now();
+      for (const c of clustersRef.current) {
+        if (c.running && isAccessStale(accessRef.current[c.name]?.at, now)) {
+          refreshAccess(c.name);
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const [powerFor, setPowerFor] = useState<string | null>(null);
   const [shellFor, setShellFor] = useState<string | null>(null);
@@ -783,16 +926,6 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
     (l) => !clusters.some((c) => c.name === l.name)
   );
 
-  // Engine off → clusters are unreachable by definition; show the designed
-  // engine panel (with a start button) instead of empty lists and fetch errors.
-  if (daemonState !== "Running") {
-    return (
-      <EngineGate state={daemonState} resource="Kubernetes clusters">
-        {null}
-      </EngineGate>
-    );
-  }
-
   return (
     <div className="p-8 space-y-6 max-w-7xl mx-auto h-full flex flex-col overflow-y-auto">
       {/* Header */}
@@ -817,7 +950,7 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
           {status?.installed && (
             <span
               title={status.path ?? undefined}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs font-medium"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-none bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs font-medium"
             >
               <Hexagon className="w-3.5 h-3.5" />
               kind v{status.version ?? status.latest}
@@ -829,7 +962,7 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
             size="icon"
             onClick={loadAll}
             title="Refresh"
-            className="text-zinc-400 hover:text-white hover:bg-zinc-800"
+            className="rounded-none text-zinc-400 hover:text-white hover:bg-zinc-800"
           >
             <RefreshCw className={loading ? "w-4 h-4 animate-spin" : "w-4 h-4"} />
           </Button>
@@ -851,7 +984,7 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
               size="sm"
               onClick={() => setCreateOpen(true)}
               disabled={!!busyOp}
-              className="gap-2"
+              className="gap-2 rounded-none"
             >
               <Plus className="w-4 h-4" />
               <span>Create Cluster</span>
@@ -862,7 +995,7 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
 
       {/* Engine / load problems */}
       {loadError && (
-        <div className="flex items-center gap-2.5 px-4 py-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-sm text-amber-300">
+        <div className="flex items-center gap-2.5 px-4 py-3 rounded-none bg-amber-500/10 border border-amber-500/30 text-sm text-amber-300">
           <AlertTriangle className="w-4 h-4 shrink-0" />
           <span>{loadError}</span>
         </div>
@@ -925,7 +1058,7 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
         <>
           {/* Kind output for clusters with no card yet (still being created). */}
           {logLines.some((l) => !clusters.some((c) => c.name === l.name)) && (
-            <div className="rounded-xl border border-zinc-800 bg-zinc-950 overflow-hidden">
+            <div className="rounded-none border border-zinc-800 bg-zinc-950 overflow-hidden">
               <div className="flex items-center justify-between px-3.5 py-2 border-b border-zinc-800/80 bg-zinc-900/50">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                   kind output —{" "}
@@ -1034,7 +1167,10 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
                       prefsLoaded={prefsLoaded}
                       logLines={logLines.filter((l) => l.name === c.name)}
                       onToggleAutoStart={() => toggleClusterAutoStart(c)}
-                      onOpenMonitor={() => setDetailFor(c.name)}
+                      onOpenMonitor={() => {
+                        setDetailInitialTab(undefined);
+                        setDetailFor(c.name);
+                      }}
                       onTogglePower={() => handleTogglePower(c)}
                       onOpenShell={() => setShellFor(c.name)}
                       onApply={(tab) => setApplyFor({ cluster: c.name, tab })}
@@ -1101,15 +1237,79 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
         </>
       )}
 
-      {/* Detail monitoring — full ClusterMonitor with a back link. */}
+      {/* Detail monitoring — explicit fallback when missing, stopped, or warming up */}
+      {detailFor && !detailCluster && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setDetailFor(null);
+                setDetailInitialTab(undefined);
+                onOpenClusterConsumed?.();
+              }}
+              className="gap-1.5 rounded-none"
+              title="Back to the cluster list"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>Back to list</span>
+            </Button>
+            <span className="text-white font-medium">{detailFor}</span>
+          </div>
+          {loading && !listLoadedOnce ? (
+            <div className="flex items-center gap-2 rounded-none border border-zinc-800 bg-zinc-900/50 px-4 py-6 text-sm text-zinc-400">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>Loading cluster details…</span>
+            </div>
+          ) : (
+            <div className="space-y-3 rounded-none border border-zinc-800 bg-zinc-900/50 px-5 py-6">
+              <p className="text-sm font-medium text-white">Cluster not found</p>
+              <p className="text-xs text-zinc-400">
+                Cluster <span className="font-mono text-zinc-200">{detailFor}</span> does not exist
+                or has been deleted.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  className="rounded-none gap-1.5"
+                  onClick={() => {
+                    setDetailFor(null);
+                    setDetailInitialTab(undefined);
+                    onOpenClusterConsumed?.();
+                  }}
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Back to list
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="rounded-none gap-1.5"
+                  onClick={() => void loadAll()}
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Refresh
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {detailFor && detailCluster && (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-3">
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setDetailFor(null)}
-              className="gap-1.5"
+              onClick={() => {
+                setDetailFor(null);
+                setDetailInitialTab(undefined);
+                onOpenClusterConsumed?.();
+              }}
+              className="gap-1.5 rounded-none"
               title="Back to the cluster list"
             >
               <ArrowLeft className="w-4 h-4" />
@@ -1118,20 +1318,140 @@ export const KubernetesPage: React.FC<KubernetesPageProps> = ({
             <StatusBadge
               status={detailCluster.running ? "Running" : "Stopped"}
               pulse={detailCluster.running}
+              className="rounded-none"
             />
             <span className="text-white font-medium">{detailCluster.name}</span>
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                className="rounded-none"
+                disabled={!!busyOp}
+                onClick={() => setSnapshotsFor(detailCluster.name)}
+              >
+                Snapshots…
+              </Button>
+              {!detailCluster.running && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  className="rounded-none"
+                  disabled={!!busyOp || !status?.installed}
+                  isLoading={powerFor === detailCluster.name}
+                  onClick={() => void handleTogglePower(detailCluster)}
+                >
+                  Start cluster
+                </Button>
+              )}
+            </div>
           </div>
-          {detailCluster.api_ready === false ? (
-            <div className="rounded-xl border border-amber-500/20 bg-amber-500/5 px-4 py-3 text-sm text-amber-300">
-              The API server for <span className="font-mono">{detailCluster.name}</span> is
-              not ready yet. Monitoring opens automatically as soon as <code>/readyz</code>{" "}
-              passes — this refresh every ~10s.
+
+          {!detailCluster.running ? (
+            <div className="space-y-4">
+              <div className="flex flex-col gap-3 rounded-none border border-zinc-800 bg-zinc-900/60 px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <p className="text-sm font-medium text-white">
+                    Cluster <span className="font-mono">{detailCluster.name}</span> is stopped
+                  </p>
+                  <p className="mt-1 text-xs text-zinc-400">
+                    Start the cluster to inspect live nodes, pods, workloads, and logs. Recorded
+                    history, alerts, and snapshots remain available below.
+                  </p>
+                </div>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  className="shrink-0 rounded-none"
+                  disabled={!!busyOp || !status?.installed}
+                  isLoading={powerFor === detailCluster.name}
+                  onClick={() => void handleTogglePower(detailCluster)}
+                >
+                  Start cluster
+                </Button>
+              </div>
+
+              <div className="flex items-center gap-1 border-b border-zinc-800">
+                {(["history", "alerts"] as const).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setOfflineTab(t)}
+                    className={`px-3 py-2 text-xs font-medium rounded-none transition-colors ${
+                      offlineTab === t
+                        ? "border-b-2 border-indigo-400 bg-zinc-800/40 text-white"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {t === "history" ? "History" : "Alerts"}
+                  </button>
+                ))}
+              </div>
+              {offlineTab === "history" ? (
+                <HistoryPanel cluster={detailCluster.name} />
+              ) : (
+                <AlertsPanel cluster={detailCluster.name} />
+              )}
+            </div>
+          ) : detailCluster.api_ready === false && !apiReadyOverride[detailCluster.name] ? (
+            <div className="space-y-4">
+              <div className="flex flex-col gap-3 rounded-none border border-amber-500/20 bg-amber-500/5 px-4 py-3 text-sm text-amber-300 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  The API server for <span className="font-mono">{detailCluster.name}</span> is not
+                  ready yet. Monitoring opens automatically as soon as <code>/readyz</code> passes
+                  — refreshing every ~9s.
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="shrink-0 rounded-none gap-1.5"
+                  onClick={async () => {
+                    await refreshClusters();
+                    try {
+                      const s = await api.getClusterSummary(detailCluster.name);
+                      if (s.ready) {
+                        setApiReadyOverride((prev) => ({ ...prev, [detailCluster.name]: true }));
+                      }
+                    } catch {
+                      /* still booting */
+                    }
+                  }}
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Check now
+                </Button>
+              </div>
+
+              <div className="flex items-center gap-1 border-b border-zinc-800">
+                {(["history", "alerts"] as const).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setOfflineTab(t)}
+                    className={`px-3 py-2 text-xs font-medium rounded-none transition-colors ${
+                      offlineTab === t
+                        ? "border-b-2 border-indigo-400 bg-zinc-800/40 text-white"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {t === "history" ? "History" : "Alerts"}
+                  </button>
+                ))}
+              </div>
+              {offlineTab === "history" ? (
+                <HistoryPanel cluster={detailCluster.name} />
+              ) : (
+                <AlertsPanel cluster={detailCluster.name} />
+              )}
             </div>
           ) : (
             <ClusterMonitor
               key={detailFor}
               cluster={detailFor}
               clusterStats={detailCluster}
+              initialTab={detailInitialTab}
+              onClusterChanged={() => {
+                void refreshClusters();
+              }}
             />
           )}
         </div>

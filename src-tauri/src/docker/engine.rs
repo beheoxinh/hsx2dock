@@ -287,7 +287,9 @@ impl EngineManager {
                 // policy refuses to enter the netns rootlesskit created for the
                 // engine — "netns dir open: Permission denied". Ship the
                 // allow-rule module and, once it is in, retry the start.
-                if pasta_selinux_blocked(&self.paths(), &e) && install_pasta_selinux_module() {
+                if pasta_selinux_blocked(&self.paths(), &e)
+                    && install_pasta_selinux_module(&self.paths())
+                {
                     tracing::info!("hsx2dock-pasta SELinux module installed; retrying engine start");
                     self.start_once()
                 } else {
@@ -402,6 +404,7 @@ impl EngineManager {
             .arg(format!("--host=unix://{}", paths.socket.display()))
             .arg("--pidfile")
             .arg(paths.dockerd_pid_file())
+            .arg("--shutdown-timeout=35")
             // Required for rootless: the userland proxy can't work without
             // its helper binary (and pasta needs no proxy — port forwarding
             // is handled by the implicit port driver), and bridge netfilter
@@ -511,15 +514,23 @@ impl EngineManager {
     /// killing databases mid-write (see `RESOLV_WRAPPER`).
     pub fn stop(&self) -> Result<()> {
         let paths = self.paths();
-        let (child, lock) = {
+        let (child, mut lock) = {
             let mut guard = self.inner_lock();
             (guard.child.take(), guard.lock.take())
         };
-        if child.is_none() && lock.is_none() && engine_lock_held_elsewhere(&paths) {
-            bail!(
-                "the engine is owned by another Hsx2Dock process (the app or another \
-                 hsx2dock-mcp); stop it from there"
-            );
+        if lock.is_none() {
+            match try_engine_lock(&engine_lock_path(&paths))? {
+                Some(acquired) => lock = Some(acquired),
+                None => {
+                    if let Some(c) = child {
+                        self.inner_lock().child = Some(c);
+                    }
+                    bail!(
+                        "the engine is owned by another Hsx2Dock process (the app or another \
+                         hsx2dock-mcp); stop it from there"
+                    );
+                }
+            }
         }
         let dockerd_pid = pidfile_process(&paths.dockerd_pid_file(), &["dockerd"]);
         if let Some(pid) = dockerd_pid {
@@ -576,6 +587,7 @@ impl EngineManager {
         // A daemon that outlived its supervisor (or ignored the first signal).
         stop_pidfile_process(&paths.dockerd_pid_file(), &["dockerd"], Duration::from_secs(5));
         let _ = fs::remove_file(&paths.pid_file);
+        let _ = fs::remove_file(paths.dockerd_pid_file());
         drop(lock);
         Ok(())
     }
@@ -657,16 +669,13 @@ fn try_engine_lock(path: &Path) -> Result<Option<File>> {
     Ok(Some(file))
 }
 
-fn engine_lock_held_elsewhere(paths: &EnginePaths) -> bool {
-    matches!(try_engine_lock(&engine_lock_path(paths)), Ok(None))
-}
-
 /// Takes engine ownership for a start. `Ok(None)` means another process owns
 /// a live engine (its socket answers), which this one should simply use. While
-/// that owner is still starting, waits for it to finish or give up.
+/// that owner is still starting (or stopping), waits for it to finish or give up.
 fn acquire_engine_lock(paths: &EnginePaths) -> Result<Option<File>> {
     let path = engine_lock_path(paths);
-    let deadline = Instant::now() + Duration::from_secs(HEALTH_TIMEOUT_SECS + 10);
+    let wait_secs = (DOCKERD_SHUTDOWN_GRACE.as_secs() + 20).max(HEALTH_TIMEOUT_SECS + 10);
+    let deadline = Instant::now() + Duration::from_secs(wait_secs);
     loop {
         if let Some(lock) = try_engine_lock(&path)? {
             return Ok(Some(lock));
@@ -859,7 +868,8 @@ pub fn sanitize_containers_on_disk(data_root: &Path) {
             !g.id.starts_with("compose:")
                 && g.id != "__isolated__"
                 && g.container_ids.iter().any(|token| {
-                    token == &cid || token == short_id || token == name
+                    let clean = token.trim_start_matches('/');
+                    clean == cid || clean == short_id || clean == name
                 })
         }) {
             allowed_groups.contains(&g.id)
@@ -868,12 +878,17 @@ pub fn sanitize_containers_on_disk(data_root: &Path) {
         };
 
         if !is_auto_start_on {
-            // Read hostconfig.json and set RestartPolicy: { "Name": "no", "MaximumRetryCount": 0 }
+            // Read hostconfig.json and demote auto-resurrection policies
+            // ("always" / "unless-stopped") to "no", preserving "on-failure".
             if let Ok(host_data) = fs::read_to_string(&hostconfig_path) {
                 if let Ok(mut host_json) = serde_json::from_str::<serde_json::Value>(&host_data) {
                     let mut changed = false;
                     if let Some(restart_obj) = host_json.get_mut("RestartPolicy") {
-                        if restart_obj.get("Name").and_then(|n| n.as_str()) != Some("no") {
+                        let policy_name = restart_obj
+                            .get("Name")
+                            .and_then(|n| n.as_str())
+                            .unwrap_or("");
+                        if matches!(policy_name, "always" | "unless-stopped") {
                             restart_obj["Name"] = serde_json::json!("no");
                             restart_obj["MaximumRetryCount"] = serde_json::json!(0);
                             changed = true;
@@ -887,7 +902,7 @@ pub fn sanitize_containers_on_disk(data_root: &Path) {
                     }
                     if changed {
                         if let Ok(out) = serde_json::to_string(&host_json) {
-                            let _ = fs::write(&hostconfig_path, out);
+                            let _ = write_atomic_preserving_mode(&hostconfig_path, out.as_bytes());
                         }
                     }
                 }
@@ -915,11 +930,51 @@ pub fn sanitize_containers_on_disk(data_root: &Path) {
             }
             if cfg_changed {
                 if let Ok(out) = serde_json::to_string(&cfg_json) {
-                    let _ = fs::write(&config_v2_path, out);
+                    let _ = write_atomic_preserving_mode(&config_v2_path, out.as_bytes());
                 }
             }
         }
     }
+}
+
+/// Atomically writes `bytes` to `path` via a sibling temp file + `sync_all` +
+/// `rename`, preserving the existing file's permissions (or `0o600` when new).
+fn write_atomic_preserving_mode(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = parent.join(format!(".{stem}.{}.tmp", std::process::id()));
+    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    let res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        if let Some(perms) = existing_perms {
+            let _ = fs::set_permissions(&tmp, perms);
+        }
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 impl Drop for EngineManager {
@@ -928,25 +983,9 @@ impl Drop for EngineManager {
         if Arc::strong_count(&self.inner) != 1 {
             return;
         }
-        let child = self.inner_lock().child.take();
-        if let Some(mut child) = child {
-            signal(child.id(), libc::SIGTERM);
-            // The same grace as the normal stop: a 5s cut-off SIGKILLed
-            // rootlesskit while dockerd was still stopping containers.
-            let deadline = Instant::now() + DOCKERD_SHUTDOWN_GRACE;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(100))
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                }
-            }
+        let has_child = self.inner_lock().child.is_some();
+        if has_child {
+            let _ = self.stop();
         }
     }
 }
@@ -982,7 +1021,7 @@ where
         match download_once(url, dest, &mut on_progress).await {
             Ok(()) => return Ok(()),
             Err(e) => {
-                let _ = fs::remove_file(dest);
+                let _ = tokio::fs::remove_file(dest).await;
                 last_error = Some(e);
                 if attempt < ATTEMPTS {
                     tokio::time::sleep(Duration::from_millis(400 * attempt)).await;
@@ -1000,18 +1039,21 @@ async fn download_once<F>(url: &str, dest: &Path, on_progress: &mut F) -> Result
 where
     F: FnMut(u64, Option<u64>),
 {
+    use tokio::io::AsyncWriteExt;
     // `http_get` already turned any non-2xx into an error.
     let resp = http_get(url).await.with_context(|| format!("GET {url}"))?;
     let total = resp.content_length();
-    let mut file = File::create(dest).with_context(|| format!("create {}", dest.display()))?;
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .with_context(|| format!("create {}", dest.display()))?;
     let mut resp = resp;
     let mut done: u64 = 0;
     while let Some(chunk) = resp.chunk().await.context("read body chunk")? {
-        file.write_all(&chunk)?;
+        file.write_all(&chunk).await?;
         done += chunk.len() as u64;
         on_progress(done, total);
     }
-    file.flush()?;
+    file.flush().await?;
     if let Some(expected) = total {
         if done != expected {
             bail!("incomplete download: got {done} of {expected} bytes");
@@ -1194,7 +1236,18 @@ pub fn dir_supports_d_type(dir: &Path) -> Option<bool> {
         }
     }
     if !saw_entry {
-        return dir.parent().and_then(dir_supports_d_type);
+        let parent = dir.parent()?;
+        #[cfg(unix)]
+        if let Ok(dir_meta) = fs::metadata(dir) {
+            use std::os::unix::fs::MetadataExt;
+            let parent_dev = fs::metadata(parent).ok()?.dev();
+            if dir_meta.dev() != parent_dev {
+                // Empty mountpoint on another filesystem: never infer d_type
+                // from the parent filesystem.
+                return None;
+            }
+        }
+        return dir_supports_d_type(parent);
     }
 
     #[cfg(target_os = "linux")]
@@ -1307,11 +1360,23 @@ fn heal_dangling_snapshotter_links(dir: &Path, compat: &Path) -> Result<()> {
         if !meta.file_type().is_symlink() || symlink_resolves(&link) {
             continue;
         }
+        ensure_private_dir(compat)?;
         let target = compat.join(plugin);
         fs::create_dir_all(&target).with_context(|| format!("create {}", target.display()))?;
         fs::remove_file(&link).with_context(|| format!("remove dangling {}", link.display()))?;
         std::os::unix::fs::symlink(&target, &link)
             .with_context(|| format!("relink {}", link.display()))?;
+    }
+    Ok(())
+}
+
+/// Ensures `dir` (and its app-owned parent) exists with `0700` permissions.
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
     Ok(())
 }
@@ -1324,6 +1389,7 @@ fn heal_dangling_snapshotter_links(dir: &Path, compat: &Path) -> Result<()> {
 fn heal_snapshotter_links(dir: &Path, compat: &Path) -> Result<()> {
     let daemon = dir.join("containerd").join("daemon");
     fs::create_dir_all(&daemon).with_context(|| format!("create {}", daemon.display()))?;
+    ensure_private_dir(compat)?;
 
     for plugin in SNAPSHOTTER_DTYPE_PLUGINS {
         let target = compat.join(plugin);
@@ -1381,15 +1447,22 @@ fn symlink_resolves(link: &Path) -> bool {
 
 /// A directory that does report real `d_type` values, to host the retargeted
 /// containerd snapshotter state. Prefers the app's own data dir; falls back to
-/// `/tmp` (tmpfs, always d_type-capable) when that lives on a bad filesystem.
+/// `$XDG_RUNTIME_DIR` (private `0700` tmpfs, always d_type-capable) when that
+/// lives on a bad filesystem.
 pub fn dtype_compat_root() -> Option<PathBuf> {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
-    let candidates = [
-        home.join(".local/share")
-            .join(crate::migrate::APP_DIR)
-            .join("dtype-compat"),
-        PathBuf::from("/tmp").join(crate::migrate::DTYPE_COMPAT_DIR),
-    ];
+    let mut candidates = Vec::new();
+    if let Some(data) = dirs::data_dir() {
+        candidates.push(data.join(crate::migrate::APP_DIR).join("dtype-compat"));
+    } else if let Some(home) = dirs::home_dir() {
+        candidates.push(
+            home.join(".local/share")
+                .join(crate::migrate::APP_DIR)
+                .join("dtype-compat"),
+        );
+    }
+    if let Some(rt) = dirs::runtime_dir() {
+        candidates.push(rt.join(crate::migrate::APP_DIR).join("dtype-compat"));
+    }
 
     candidates.into_iter().find(|candidate| {
         // The dir may not exist yet — probe the nearest ancestor that does,
@@ -1668,17 +1741,51 @@ fn pasta_selinux_module_loaded() -> bool {
 
 /// Install the embedded policy module via `pkexec` (polkit prompts for the
 /// password). Returns whether the module is loaded afterwards.
-fn install_pasta_selinux_module() -> bool {
-    let pp = std::env::temp_dir().join(format!(
-        "{}.pp",
-        PASTA_SELINUX_MODULE_NAME
+fn install_pasta_selinux_module(paths: &EnginePaths) -> bool {
+    if let Err(e) = ensure_private_dir(&paths.runtime_dir) {
+        tracing::warn!("cannot prepare private runtime dir for SELinux module: {e}");
+        return false;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pp = paths.runtime_dir.join(format!(
+        "{}-{}-{}.pp",
+        PASTA_SELINUX_MODULE_NAME,
+        std::process::id(),
+        stamp
     ));
-    if let Err(e) = fs::write(&pp, PASTA_SELINUX_MODULE) {
+    let _guard = StagingFile(pp.clone());
+    let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&pp)?
+        };
+        #[cfg(not(unix))]
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&pp)?;
+        f.write_all(PASTA_SELINUX_MODULE)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
         tracing::warn!("cannot stage SELinux module: {e}");
         return false;
     }
+    let Some(pp_str) = pp.to_str() else {
+        tracing::warn!("SELinux staging path is not valid UTF-8");
+        return false;
+    };
     let ok = std::process::Command::new("pkexec")
-        .args(["semodule", "-i", pp.to_str().unwrap_or_default()])
+        .args(["semodule", "-i", pp_str])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -1775,20 +1882,8 @@ fn which(bin: &str) -> Option<PathBuf> {
 /// engine start. Both limits at zero is a no-op.
 #[cfg(target_os = "linux")]
 pub fn apply_cgroup_limits(pid: u32, memory_mb: u64, cpu_cores: f64) -> Result<String, String> {
-    if memory_mb == 0 && cpu_cores <= 0.0 {
-        return Ok("engine resource limits are disabled".to_string());
-    }
+    let clearing = memory_mb == 0 && cpu_cores <= 0.0;
 
-    // Our own cgroup path from the unified (`0::`) v2 hierarchy; creating the
-    // child cgroup under it inherits the session's delegation.
-    let self_cgroup = std::fs::read_to_string("/proc/self/cgroup")
-        .map_err(|e| format!("cannot read /proc/self/cgroup: {e}"))?;
-    let cg_rel = self_cgroup
-        .lines()
-        .find_map(|l| l.strip_prefix("0::"))
-        .map(str::trim)
-        .filter(|p| !p.is_empty() && *p != "/")
-        .ok_or_else(|| "the process is not running under a writable cgroup v2 scope".to_string())?;
     // An engine in its own systemd scope (see `engine_command`) is capped
     // there; moving it back under the app would undo what the scope is for.
     let engine_cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
@@ -1796,17 +1891,52 @@ pub fn apply_cgroup_limits(pid: u32, memory_mb: u64, cpu_cores: f64) -> Result<S
         .and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::")).map(|p| p.trim().to_string()))
         .filter(|p| p.contains("hsx2dock-engine-") && p.ends_with(".scope"));
     let dir = match engine_cgroup {
-        Some(scope) => std::path::PathBuf::from("/sys/fs/cgroup").join(scope.trim_start_matches('/')),
+        Some(scope) => {
+            let scope_dir =
+                std::path::PathBuf::from("/sys/fs/cgroup").join(scope.trim_start_matches('/'));
+            if clearing && !scope_dir.is_dir() {
+                return Ok("engine resource limits are disabled".to_string());
+            }
+            scope_dir
+        }
         None => {
+            // Our own cgroup path from the unified (`0::`) v2 hierarchy; creating the
+            // child cgroup under it inherits the session's delegation.
+            let self_cgroup = match std::fs::read_to_string("/proc/self/cgroup") {
+                Ok(s) => s,
+                Err(_) if clearing => {
+                    return Ok("engine resource limits are disabled".to_string());
+                }
+                Err(e) => return Err(format!("cannot read /proc/self/cgroup: {e}")),
+            };
+            let Some(cg_rel) = self_cgroup
+                .lines()
+                .find_map(|l| l.strip_prefix("0::"))
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && *p != "/")
+            else {
+                if clearing {
+                    return Ok("engine resource limits are disabled".to_string());
+                }
+                return Err(
+                    "the process is not running under a writable cgroup v2 scope".to_string()
+                );
+            };
             let dir = std::path::PathBuf::from("/sys/fs/cgroup")
                 .join(cg_rel.trim_start_matches('/'))
                 .join("hsx2dock-engine");
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| format!("cannot create cgroup {}: {e}", dir.display()))?;
-            // Move the engine (and, by inheritance, its whole process tree) in.
-            std::fs::write(dir.join("cgroup.procs"), pid.to_string()).map_err(|e| {
-                format!("cannot move engine pid {pid} into {}: {e}", dir.display())
-            })?;
+            if clearing {
+                if !dir.is_dir() {
+                    return Ok("engine resource limits are disabled".to_string());
+                }
+            } else {
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("cannot create cgroup {}: {e}", dir.display()))?;
+                // Move the engine (and, by inheritance, its whole process tree) in.
+                std::fs::write(dir.join("cgroup.procs"), pid.to_string()).map_err(|e| {
+                    format!("cannot move engine pid {pid} into {}: {e}", dir.display())
+                })?;
+            }
             dir
         }
     };
@@ -1818,16 +1948,23 @@ pub fn apply_cgroup_limits(pid: u32, memory_mb: u64, cpu_cores: f64) -> Result<S
     } else {
         "max".to_string()
     };
-    std::fs::write(dir.join("memory.max"), &mem_value)
-        .map_err(|e| format!("cannot set memory.max to {mem_value}: {e}"))?;
+    if !clearing || dir.join("memory.max").exists() {
+        std::fs::write(dir.join("memory.max"), &mem_value)
+            .map_err(|e| format!("cannot set memory.max to {mem_value}: {e}"))?;
+    }
     // cgroup v2 cpu.max: quota (µs) per 100 ms period; cores * 100000.
     let cpu_value = if cpu_cores > 0.0 {
         format!("{} 100000", (cpu_cores * 100_000.0).round() as u64)
     } else {
         "max 100000".to_string()
     };
-    std::fs::write(dir.join("cpu.max"), &cpu_value)
-        .map_err(|e| format!("cannot set cpu.max to '{cpu_value}': {e}"))?;
+    if !clearing || dir.join("cpu.max").exists() {
+        std::fs::write(dir.join("cpu.max"), &cpu_value)
+            .map_err(|e| format!("cannot set cpu.max to '{cpu_value}': {e}"))?;
+    }
+    if clearing {
+        return Ok("engine resource limits are disabled".to_string());
+    }
 
     Ok(format!(
         "engine capped at {} / {}",
@@ -1861,7 +1998,25 @@ fn signal(_pid: u32, _sig: i32) {}
 
 #[cfg(target_os = "linux")]
 fn pid_alive(pid: i32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    if pid <= 0 {
+        return false;
+    }
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    // `comm` is enclosed in `(...)` and may contain spaces or `)`; find the
+    // last `)` and inspect the single-letter process state right after it.
+    let Some(after_comm) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
+        return false;
+    };
+    let Some(state) = after_comm
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.chars().next())
+    else {
+        return false;
+    };
+    !matches!(state, 'Z' | 'X' | 'x')
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2185,12 +2340,19 @@ where
     let staging = paths
         .versions_dir
         .join(format!(".staging-{}", release.version));
-    let _ = fs::remove_dir_all(&staging);
     let bin_dir = staging.join("bin");
-    fs::create_dir_all(&bin_dir)?;
-
     let tmp = staging.join("download");
-    fs::create_dir_all(&tmp)?;
+    {
+        let (staging_c, bin_c, tmp_c) = (staging.clone(), bin_dir.clone(), tmp.clone());
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _ = fs::remove_dir_all(&staging_c);
+            fs::create_dir_all(&bin_c)?;
+            fs::create_dir_all(&tmp_c)?;
+            Ok(())
+        })
+        .await
+        .context("prepare staging directory")??;
+    }
 
     // 1. Fetch the two Docker tarballs + the compose plugin, verifying each
     //    before anything is unpacked.
@@ -2249,7 +2411,14 @@ where
             Some(0.55),
             format!("Verifying {name} checksum"),
         ));
-        verify(&dest, expected).with_context(|| format!("verifying {name}"))?;
+        let dest_c = dest.clone();
+        let expected_s = (*expected).to_string();
+        let name_s = (*name).to_string();
+        tokio::task::spawn_blocking(move || {
+            verify(&dest_c, &expected_s).with_context(|| format!("verifying {name_s}"))
+        })
+        .await
+        .context("verify checksum task")??;
     }
 
     // 2. Extract. Binaries keep only their file name; compose goes to the
@@ -2261,24 +2430,33 @@ where
         3,
         Some(0.65),
     ));
-    extract_binaries(&tmp.join("docker"), &bin_dir)?;
-    extract_binaries(&tmp.join("rootless-extras"), &bin_dir)?;
-    // Docker finds plugins under `$DOCKER_CONFIG/cli-plugins`, and every
-    // invocation we run sets `DOCKER_CONFIG` to `<current>/docker-config`, so
-    // stage the plugin on that path. The tree becomes `current` by symlink.
-    let compose_src = tmp.join("compose");
-    let compose_dst = staging
-        .join("docker-config")
-        .join("cli-plugins")
-        .join("docker-compose");
-    fs::create_dir_all(
-        compose_dst
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("compose destination has no parent"))?,
-    )?;
-    fs::copy(&compose_src, &compose_dst)?;
-    set_executable(&compose_dst)?;
-    fs::write(staging.join("VERSION"), release.version)?;
+    {
+        let (tmp_c, bin_c, staging_c) = (tmp.clone(), bin_dir.clone(), staging.clone());
+        let ver_s = release.version.to_string();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            extract_binaries(&tmp_c.join("docker"), &bin_c)?;
+            extract_binaries(&tmp_c.join("rootless-extras"), &bin_c)?;
+            // Docker finds plugins under `$DOCKER_CONFIG/cli-plugins`, and every
+            // invocation we run sets `DOCKER_CONFIG` to `<current>/docker-config`, so
+            // stage the plugin on that path. The tree becomes `current` by symlink.
+            let compose_src = tmp_c.join("compose");
+            let compose_dst = staging_c
+                .join("docker-config")
+                .join("cli-plugins")
+                .join("docker-compose");
+            fs::create_dir_all(
+                compose_dst
+                    .parent()
+                    .ok_or_else(|| anyhow::anyhow!("compose destination has no parent"))?,
+            )?;
+            fs::copy(&compose_src, &compose_dst)?;
+            set_executable(&compose_dst)?;
+            fs::write(staging_c.join("VERSION"), &ver_s)?;
+            Ok(())
+        })
+        .await
+        .context("extract engine release")??;
+    }
 
     // 3. Self-check the staged CLI: a tree that cannot report its own version
     //    must never become `current`.
@@ -2289,28 +2467,39 @@ where
         4,
         Some(0.85),
     ));
-    let probe = {
-        let mut cmd = Command::new(bin_dir.join("docker"));
-        cmd.arg("--version");
-        crate::procutil::output_with_timeout(cmd, crate::procutil::PROBE, "docker --version")
-            .context("run the staged docker --version")?
-    };
-    let probe_out = format!(
-        "{}{}",
-        String::from_utf8_lossy(&probe.stdout),
-        String::from_utf8_lossy(&probe.stderr)
-    );
-    let reported = reported_version(&probe_out);
-    if !probe.status.success() || normalize_version(reported) != version {
-        bail!(
-            "staged engine reported {}, but {version} was expected",
-            if reported.is_empty() {
-                "nothing"
-            } else {
-                reported
+    let reported = {
+        let bin_c = bin_dir.clone();
+        let ver_s = version.to_string();
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            let mut cmd = Command::new(bin_c.join("docker"));
+            cmd.arg("--version");
+            let probe = crate::procutil::output_with_timeout(
+                cmd,
+                crate::procutil::PROBE,
+                "docker --version",
+            )
+            .context("run the staged docker --version")?;
+            let probe_out = format!(
+                "{}{}",
+                String::from_utf8_lossy(&probe.stdout),
+                String::from_utf8_lossy(&probe.stderr)
+            );
+            let reported = reported_version(&probe_out);
+            if !probe.status.success() || normalize_version(reported) != ver_s {
+                bail!(
+                    "staged engine reported {}, but {ver_s} was expected",
+                    if reported.is_empty() {
+                        "nothing"
+                    } else {
+                        reported
+                    }
+                );
             }
-        );
-    }
+            Ok(reported.to_string())
+        })
+        .await
+        .context("probe staged docker CLI")??
+    };
     on_progress(InstallProgress::note(
         "engine",
         version,
@@ -2323,9 +2512,19 @@ where
     // 4. Mark complete, move staging into place, then swap the symlink. The
     //    marker is written *before* the move so a half-moved tree never looks
     //    installed; `is_installed()` is checked via the `current` symlink only.
-    fs::write(staging.join(".complete"), "")?;
-    let _ = fs::remove_dir_all(&tmp);
-    activate_staged(paths, &staging, release.version)?;
+    {
+        let paths_c = paths.clone();
+        let staging_c = staging.clone();
+        let tmp_c = tmp.clone();
+        let ver_s = release.version.to_string();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            fs::write(staging_c.join(".complete"), "")?;
+            let _ = fs::remove_dir_all(&tmp_c);
+            activate_staged(&paths_c, &staging_c, &ver_s)
+        })
+        .await
+        .context("activate staged engine")??;
+    }
 
     on_progress(InstallProgress::note(
         "engine",
@@ -2615,7 +2814,11 @@ pub fn installed_engine_version(paths: &EnginePaths) -> Option<String> {
 /// A listing fetch failure is an error rather than an empty result: the UI
 /// needs to say "couldn't check" instead of quietly reporting "up to date".
 pub async fn check_engine_update(paths: &EnginePaths) -> Result<EngineUpdateInfo> {
-    let installed_version = installed_engine_version(paths);
+    let paths_c = paths.clone();
+    let installed_version =
+        tokio::task::spawn_blocking(move || installed_engine_version(&paths_c))
+            .await
+            .context("read installed engine version")?;
     let latest_version = fetch_latest_engine_version().await?;
     let update_available = update_available(&latest_version, installed_version.as_deref());
     Ok(EngineUpdateInfo {
@@ -2648,17 +2851,26 @@ pub async fn install_engine_update<F>(
 where
     F: FnMut(InstallProgress),
 {
+    check_release_version(version)?;
     if version == DEFAULT_RELEASE.version {
         return install_release(paths, &DEFAULT_RELEASE, on_progress).await;
     }
 
     let plan = step_plan(ENGINE_UPDATE_STEPS);
     let staging = paths.versions_dir.join(format!(".staging-{version}"));
-    let _ = fs::remove_dir_all(&staging);
     let bin_dir = staging.join("bin");
-    fs::create_dir_all(&bin_dir)?;
     let tmp = staging.join("download");
-    fs::create_dir_all(&tmp)?;
+    {
+        let (staging_c, bin_c, tmp_c) = (staging.clone(), bin_dir.clone(), tmp.clone());
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _ = fs::remove_dir_all(&staging_c);
+            fs::create_dir_all(&bin_c)?;
+            fs::create_dir_all(&tmp_c)?;
+            Ok(())
+        })
+        .await
+        .context("prepare staging directory")??;
+    }
 
     // 1. Fetch both tarballs, recording what we actually received.
     let artifacts = [
@@ -2706,9 +2918,12 @@ where
             Some(0.55),
             format!("Verifying {name} checksum"),
         ));
-        checksums.push_str(&format!("{}  {}\n", sha256_file(&dest)?, name));
+        let dest_c = dest.clone();
+        let sha = tokio::task::spawn_blocking(move || sha256_file(&dest_c))
+            .await
+            .context("hash artifact task")??;
+        checksums.push_str(&format!("{sha}  {name}\n"));
     }
-    fs::write(staging.join("CHECKSUMS"), &checksums)?;
 
     // 2. Extract. Binaries keep only their file name, as in the pinned path.
     on_progress(InstallProgress::stage(
@@ -2718,21 +2933,33 @@ where
         3,
         Some(0.65),
     ));
-    extract_binaries(&tmp.join("docker"), &bin_dir)?;
-    extract_binaries(&tmp.join("rootless-extras"), &bin_dir)?;
+    let existing = {
+        let (staging_c, tmp_c, bin_c, paths_c) =
+            (staging.clone(), tmp.clone(), bin_dir.clone(), paths.clone());
+        let checksums_c = checksums.clone();
+        tokio::task::spawn_blocking(move || -> Result<bool> {
+            fs::write(staging_c.join("CHECKSUMS"), &checksums_c)?;
+            extract_binaries(&tmp_c.join("docker"), &bin_c)?;
+            extract_binaries(&tmp_c.join("rootless-extras"), &bin_c)?;
+
+            let plugins = staging_c.join("docker-config").join("cli-plugins");
+            fs::create_dir_all(&plugins)?;
+            let existing = paths_c.compose_plugin();
+            if existing.is_file() {
+                fs::copy(&existing, plugins.join("docker-compose"))?;
+                set_executable(&plugins.join("docker-compose"))?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+        .await
+        .context("extract engine update")??
+    };
 
     // 3. Keep the compose plugin the current engine already has; a first ever
     //    install falls back to the pinned release so `docker compose` works.
-    // Stage the plugin on the path Docker will search once this tree becomes
-    // `current`: `$DOCKER_CONFIG/cli-plugins`, and our invocations always set
-    // `DOCKER_CONFIG` to `<current>/docker-config`.
-    let plugins = staging.join("docker-config").join("cli-plugins");
-    fs::create_dir_all(&plugins)?;
-    let existing = paths.compose_plugin();
-    if existing.is_file() {
-        fs::copy(&existing, plugins.join("docker-compose"))?;
-        set_executable(&plugins.join("docker-compose"))?;
-    } else {
+    if !existing {
         let dest = tmp.join("compose");
         download(
             &compose_url(DEFAULT_RELEASE.compose_version),
@@ -2740,9 +2967,15 @@ where
             |_, _| {},
         )
         .await?;
-        verify(&dest, DEFAULT_RELEASE.compose_sha256).context("verifying compose")?;
-        fs::copy(&dest, plugins.join("docker-compose"))?;
-        set_executable(&plugins.join("docker-compose"))?;
+        let plugins = staging.join("docker-config").join("cli-plugins");
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            verify(&dest, DEFAULT_RELEASE.compose_sha256).context("verifying compose")?;
+            fs::copy(&dest, plugins.join("docker-compose"))?;
+            set_executable(&plugins.join("docker-compose"))?;
+            Ok(())
+        })
+        .await
+        .context("install bundled compose")??;
     }
 
     // 4. Self-check before anything is swapped: a CLI that cannot report its
@@ -2754,31 +2987,42 @@ where
         4,
         Some(0.85),
     ));
-    let probe = {
-        let mut cmd = Command::new(bin_dir.join("docker"));
-        cmd.arg("--version");
-        crate::procutil::output_with_timeout(cmd, crate::procutil::PROBE, "docker --version")
-            .context("run the staged docker --version")?
+    let reported = {
+        let bin_c = bin_dir.clone();
+        let ver_s = version.to_string();
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            let mut cmd = Command::new(bin_c.join("docker"));
+            cmd.arg("--version");
+            let probe = crate::procutil::output_with_timeout(
+                cmd,
+                crate::procutil::PROBE,
+                "docker --version",
+            )
+            .context("run the staged docker --version")?;
+            let probe_out = format!(
+                "{}{}",
+                String::from_utf8_lossy(&probe.stdout),
+                String::from_utf8_lossy(&probe.stderr)
+            );
+            // `docker --version` prints `Docker version <ver>, build <hash>`; match the
+            // version token exactly so `29.9.1` can never pass as `29.9.10`.
+            let reported = reported_version(&probe_out);
+            if !probe.status.success() || normalize_version(reported) != ver_s {
+                bail!(
+                    "staged engine reported {}, but {ver_s} was expected: {}",
+                    if reported.is_empty() {
+                        "no readable version"
+                    } else {
+                        reported
+                    },
+                    probe_out.trim()
+                );
+            }
+            Ok(reported.to_string())
+        })
+        .await
+        .context("probe staged docker CLI")??
     };
-    let probe_out = format!(
-        "{}{}",
-        String::from_utf8_lossy(&probe.stdout),
-        String::from_utf8_lossy(&probe.stderr)
-    );
-    // `docker --version` prints `Docker version <ver>, build <hash>`; match the
-    // version token exactly so `29.9.1` can never pass as `29.9.10`.
-    let reported = reported_version(&probe_out);
-    if !probe.status.success() || normalize_version(reported) != version {
-        bail!(
-            "staged engine reported {}, but {version} was expected: {}",
-            if reported.is_empty() {
-                "no readable version"
-            } else {
-                reported
-            },
-            probe_out.trim()
-        );
-    }
     on_progress(InstallProgress::note(
         "engine",
         version,
@@ -2791,10 +3035,20 @@ where
     // 5. Mark complete, move staging into place, then swap the symlink. The
     //    marker is written *before* the move so a half-moved tree never looks
     //    installed.
-    fs::write(staging.join("VERSION"), version)?;
-    let _ = fs::remove_dir_all(&tmp);
-    fs::write(staging.join(".complete"), "")?;
-    activate_staged(paths, &staging, version)?;
+    {
+        let paths_c = paths.clone();
+        let staging_c = staging.clone();
+        let tmp_c = tmp.clone();
+        let ver_s = version.to_string();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            fs::write(staging_c.join("VERSION"), &ver_s)?;
+            let _ = fs::remove_dir_all(&tmp_c);
+            fs::write(staging_c.join(".complete"), "")?;
+            activate_staged(&paths_c, &staging_c, &ver_s)
+        })
+        .await
+        .context("activate staged engine")??;
+    }
 
     on_progress(InstallProgress::note(
         "engine",
@@ -2848,38 +3102,18 @@ pub fn probe_cli_version(bin: &Path) -> Option<String> {
     // Bounded: a `docker` on PATH that hangs (a broken wrapper, a slow
     // network mount) must not freeze compose or the settings page. The
     // version probe is only ever a sniff, so a timeout just means "unknown".
-    let mut child = std::process::Command::new(bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                break;
-            }
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Err(_) => return None,
-        }
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--version");
+    let out = crate::procutil::output_with_timeout(
+        cmd,
+        PROBE_TIMEOUT,
+        &bin.display().to_string(),
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
     }
-
-    let mut out = Vec::new();
-    child.stdout.as_mut()?.read_to_end(&mut out).ok()?;
-    let stdout = String::from_utf8_lossy(&out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
     let version = reported_version(&stdout);
     if version.is_empty() {
         None
@@ -3115,18 +3349,80 @@ fn parse_shim_exec(body: &str) -> Option<PathBuf> {
             continue;
         };
         let rest = rest.trim();
-        // Generated shims write the path unquoted (`exec /p/docker "$@"`), but
-        // accept a quoted form too so a hand-edited shim still parses.
-        if let Some(stripped) = rest.strip_prefix('"') {
-            if let Some(end) = stripped.find('"') {
-                return Some(PathBuf::from(&stripped[..end]));
-            }
-        }
-        if let Some(part) = rest.split_whitespace().next() {
-            return Some(PathBuf::from(part));
+        if let Some(word) = unquote_posix_word(rest) {
+            return Some(PathBuf::from(word));
         }
     }
     None
+}
+
+/// Parses one leading POSIX-shell word (supporting single quotes `'...'`,
+/// backslash escapes `\'`, double quotes `"..."`, or unquoted text) up to the
+/// first unquoted whitespace.
+fn unquote_posix_word(input: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = input.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut saw_token = false;
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                out.push(c);
+            }
+            saw_token = true;
+        } else if in_double {
+            match c {
+                '"' => in_double = false,
+                '\\' => {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\' | '$' | '`') {
+                            out.push(chars.next().unwrap());
+                        } else {
+                            out.push('\\');
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                other => out.push(other),
+            }
+            saw_token = true;
+        } else {
+            match c {
+                c if c.is_whitespace() => break,
+                '\'' => {
+                    in_single = true;
+                    saw_token = true;
+                }
+                '"' => {
+                    in_double = true;
+                    saw_token = true;
+                }
+                '\\' => {
+                    let next = chars.next()?;
+                    out.push(next);
+                    saw_token = true;
+                }
+                other => {
+                    out.push(other);
+                    saw_token = true;
+                }
+            }
+        }
+    }
+
+    if in_single || in_double || !saw_token || out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+fn posix_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Whether the shim actually takes effect in a terminal.
@@ -3190,16 +3486,26 @@ pub fn ensure_shim_for(
     host_override: Option<&str>,
 ) -> Result<PathBuf> {
     let dest = shim_path().ok_or_else(|| anyhow::anyhow!("no home directory for the shim"))?;
-    if dest.exists() && !shim_installed() {
+    if fs::symlink_metadata(&dest).is_ok() && !shim_installed() {
         bail!(
             "{} already exists and is not our shim — refusing to overwrite it",
             dest.display()
         );
     }
     let res = resolve_cli(paths, mode, &[]).map_err(anyhow::Error::msg)?;
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("shim path has no parent"))?;
+    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let host_raw = host_override
+        .map(|h| h.to_string())
+        .unwrap_or_else(|| format!("unix://{}", paths.socket.display()));
+    let config_raw = paths
+        .current_dir
+        .join("docker-config")
+        .display()
+        .to_string();
+    let bin_raw = res.path.display().to_string();
     let script = format!(
         "#!/bin/sh\n\
          {SHIM_MARKER}\n\
@@ -3207,14 +3513,41 @@ pub fn ensure_shim_for(
          export DOCKER_HOST={host}\n\
          export DOCKER_CONFIG={config}\n\
          exec {bin} \"$@\"\n",
-        config = paths.current_dir.join("docker-config").display(),
-        bin = res.path.display(),
-        host = host_override
-            .map(|h| h.to_string())
-            .unwrap_or_else(|| format!("unix://{}", paths.socket.display())),
+        host = posix_single_quote(&host_raw),
+        config = posix_single_quote(&config_raw),
+        bin = posix_single_quote(&bin_raw),
     );
-    fs::write(&dest, script).with_context(|| format!("write {}", dest.display()))?;
-    set_executable(&dest)?;
+    let tmp = parent.join(format!(".docker.shim.{}.tmp", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o755)
+                .open(&tmp)
+                .with_context(|| format!("create {}", tmp.display()))?
+        };
+        #[cfg(not(unix))]
+        let mut f = File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        f.write_all(script.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+        }
+        fs::rename(&tmp, &dest)
+            .with_context(|| format!("rename {} to {}", tmp.display(), dest.display()))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res?;
     Ok(dest)
 }
 
@@ -3323,6 +3656,20 @@ pub fn compose_plugin_version(bin: &Path) -> Option<String> {
     Some(raw.trim_start_matches('v').to_string())
 }
 
+fn shared_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .user_agent(concat!("hsx2dock/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .build()
+        .context("build HTTP client")?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
 /// `GET` with a User-Agent.
 ///
 /// The GitHub API rejects requests that omit one with `403 Forbidden`
@@ -3332,12 +3679,7 @@ pub fn compose_plugin_version(bin: &Path) -> Option<String> {
 pub async fn http_get(url: &str) -> Result<reqwest::Response> {
     // No overall timeout (release assets can be large), but a dead network
     // must fail instead of hanging an install or "Check update" forever.
-    let resp = reqwest::Client::builder()
-        .user_agent(concat!("hsx2dock/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .read_timeout(std::time::Duration::from_secs(60))
-        .build()
-        .context("build HTTP client")?
+    let resp = shared_http_client()?
         .get(url)
         .send()
         .await
@@ -3397,9 +3739,14 @@ pub async fn fetch_github_latest_cached(repo: &str) -> Result<String> {
 }
 
 pub async fn check_compose_update(paths: &EnginePaths) -> Result<ComposeUpdateInfo> {
-    let plugin = ensure_compose_layout(paths)?
-        .unwrap_or_else(|| compose_plugin_dir(paths).join("docker-compose"));
-    let installed = compose_plugin_version(&plugin);
+    let paths_c = paths.clone();
+    let installed = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+        let plugin = ensure_compose_layout(&paths_c)?
+            .unwrap_or_else(|| compose_plugin_dir(&paths_c).join("docker-compose"));
+        Ok(compose_plugin_version(&plugin))
+    })
+    .await
+    .context("probe installed compose version")??;
     let latest = fetch_github_latest_cached("docker/compose").await?;
     let update = update_available(&latest, installed.as_deref());
     Ok(ComposeUpdateInfo {
@@ -3437,6 +3784,15 @@ impl Drop for StagingFile {
     }
 }
 
+/// Removes a staging directory on drop unless it was moved or already cleaned up.
+struct StagingDir(PathBuf);
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Download a newer compose plugin and drop it in front of Docker.
 ///
 /// No daemon stop: the plugin is a file we load per-invocation, so replacing
@@ -3469,8 +3825,15 @@ where
     // Stage under versions/ — creating the plugin dir up front would
     // materialize `current` before the engine ever installed it (see above).
     let staging = paths.versions_dir.join(format!(".compose-{version}.staging"));
-    if staging.exists() {
-        fs::remove_file(&staging).ok();
+    {
+        let staging_c = staging.clone();
+        tokio::task::spawn_blocking(move || {
+            if staging_c.exists() {
+                let _ = fs::remove_file(&staging_c);
+            }
+        })
+        .await
+        .context("prepare compose staging")?;
     }
     let _staged = StagingFile(staging.clone());
 
@@ -3517,11 +3880,19 @@ where
     let expected = parse_checksums(&sums, file_name).ok_or_else(|| {
         anyhow::anyhow!("no {file_name} entry in compose {version} checksums.txt")
     })?;
-    verify(&staging, &expected).context("verifying compose")?;
-    // The download is created 0644 and the self-check below executes it. It
-    // only becomes runnable once the checksum matched, so a file that failed
-    // verification is never an executable (and is removed by `_staged`).
-    set_executable(&staging).context("make staged compose executable")?;
+    {
+        let staging_c = staging.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            verify(&staging_c, &expected).context("verifying compose")?;
+            // The download is created 0644 and the self-check below executes it. It
+            // only becomes runnable once the checksum matched, so a file that failed
+            // verification is never an executable (and is removed by `_staged`).
+            set_executable(&staging_c).context("make staged compose executable")?;
+            Ok(())
+        })
+        .await
+        .context("verify compose task")??;
+    }
 
     on_progress(InstallProgress::stage(
         "compose",
@@ -3531,12 +3902,21 @@ where
         Some(0.7),
     ));
     // A compose that cannot report its own version is not fit to install.
-    let reported = probe_cli_version(&staging).ok_or_else(|| {
-        anyhow::anyhow!("staged compose {version} failed `--version` — refusing to install")
-    })?;
-    if normalize_version(&reported) != version {
-        bail!("staged compose reported {reported}, but {version} was expected");
-    }
+    let reported = {
+        let staging_c = staging.clone();
+        let ver_s = version.clone();
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            let reported = probe_cli_version(&staging_c).ok_or_else(|| {
+                anyhow::anyhow!("staged compose {ver_s} failed `--version` — refusing to install")
+            })?;
+            if normalize_version(&reported) != ver_s {
+                bail!("staged compose reported {reported}, but {ver_s} was expected");
+            }
+            Ok(reported)
+        })
+        .await
+        .context("probe staged compose")??
+    };
 
     on_progress(InstallProgress::note(
         "compose",
@@ -3556,9 +3936,20 @@ where
     ));
     // Only now — with a verified, self-checking binary in hand — may the
     // plugin dir come into existence.
-    fs::create_dir_all(&dir)?;
-    fs::rename(&staging, &dest)
-        .with_context(|| format!("install compose {version} to {}", dest.display()))?;
+    {
+        let dir_c = dir.clone();
+        let staging_c = staging.clone();
+        let dest_c = dest.clone();
+        let ver_s = version.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            fs::create_dir_all(&dir_c)?;
+            fs::rename(&staging_c, &dest_c)
+                .with_context(|| format!("install compose {ver_s} to {}", dest_c.display()))?;
+            Ok(())
+        })
+        .await
+        .context("install compose plugin")??;
+    }
 
     on_progress(InstallProgress::finished("compose", &version, &plan));
     Ok(())
@@ -3617,7 +4008,10 @@ pub struct BuildxUpdateInfo {
 }
 
 pub async fn check_buildx_update(paths: &EnginePaths) -> Result<BuildxUpdateInfo> {
-    let installed = buildx_plugin_version(&buildx_plugin(paths));
+    let bin = buildx_plugin(paths);
+    let installed = tokio::task::spawn_blocking(move || buildx_plugin_version(&bin))
+        .await
+        .context("probe buildx version")?;
     let latest = fetch_github_latest_cached("docker/buildx").await?;
     Ok(BuildxUpdateInfo {
         update_available: update_available(&latest, installed.as_deref()),
@@ -3646,8 +4040,15 @@ where
     let dir = compose_plugin_dir(paths);
     let dest = dir.join("docker-buildx");
     let staging = paths.versions_dir.join(format!(".buildx-{version}.staging"));
-    if staging.exists() {
-        fs::remove_file(&staging).ok();
+    {
+        let staging_c = staging.clone();
+        tokio::task::spawn_blocking(move || {
+            if staging_c.exists() {
+                let _ = fs::remove_file(&staging_c);
+            }
+        })
+        .await
+        .context("prepare buildx staging")?;
     }
     let _staged = StagingFile(staging.clone());
     let asset = buildx_asset(&version);
@@ -3682,23 +4083,51 @@ where
         .context("read buildx checksums.txt")?;
     let expected = parse_checksums(&sums, &asset)
         .ok_or_else(|| anyhow::anyhow!("no {asset} entry in buildx {version} checksums.txt"))?;
-    verify(&staging, &expected).context("verifying buildx")?;
-    // Runnable only after the checksum matched; `_staged` removes the file on
-    // any early exit.
-    set_executable(&staging).context("make staged buildx executable")?;
+    {
+        let staging_c = staging.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            verify(&staging_c, &expected).context("verifying buildx")?;
+            // Runnable only after the checksum matched; `_staged` removes the file on
+            // any early exit.
+            set_executable(&staging_c).context("make staged buildx executable")?;
+            Ok(())
+        })
+        .await
+        .context("verify buildx task")??;
+    }
 
     on_progress(InstallProgress::stage("buildx", &version, &plan, 2, Some(0.7)));
-    let reported = buildx_plugin_version(&staging).ok_or_else(|| {
-        anyhow::anyhow!("staged buildx {version} failed `version` — refusing to install")
-    })?;
-    if reported != version {
-        bail!("staged buildx reported {reported}, but {version} was expected");
+    {
+        let staging_c = staging.clone();
+        let ver_s = version.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let reported = buildx_plugin_version(&staging_c).ok_or_else(|| {
+                anyhow::anyhow!("staged buildx {ver_s} failed `version` — refusing to install")
+            })?;
+            if reported != ver_s {
+                bail!("staged buildx reported {reported}, but {ver_s} was expected");
+            }
+            Ok(())
+        })
+        .await
+        .context("probe staged buildx")??;
     }
 
     on_progress(InstallProgress::stage("buildx", &version, &plan, 3, Some(0.9)));
-    fs::create_dir_all(&dir)?;
-    fs::rename(&staging, &dest)
-        .with_context(|| format!("install buildx {version} to {}", dest.display()))?;
+    {
+        let dir_c = dir.clone();
+        let staging_c = staging.clone();
+        let dest_c = dest.clone();
+        let ver_s = version.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            fs::create_dir_all(&dir_c)?;
+            fs::rename(&staging_c, &dest_c)
+                .with_context(|| format!("install buildx {ver_s} to {}", dest_c.display()))?;
+            Ok(())
+        })
+        .await
+        .context("install buildx plugin")??;
+    }
     on_progress(InstallProgress::finished("buildx", &version, &plan));
     Ok(())
 }
@@ -3756,7 +4185,10 @@ fn parse_trivy_version(text: &str) -> Option<String> {
 }
 
 pub async fn check_trivy_update(paths: &EnginePaths) -> Result<BuildxUpdateInfo> {
-    let installed = trivy_version(&trivy_bin(paths));
+    let bin = trivy_bin(paths);
+    let installed = tokio::task::spawn_blocking(move || trivy_version(&bin))
+        .await
+        .context("probe trivy version")?;
     let latest = fetch_github_latest_cached("aquasecurity/trivy").await?;
     Ok(BuildxUpdateInfo {
         update_available: update_available(&latest, installed.as_deref()),
@@ -3776,81 +4208,111 @@ where
     check_release_version(&version)?;
     let dest = trivy_bin(paths);
     let tools = dest.parent().map(Path::to_path_buf).unwrap_or_default();
-    fs::create_dir_all(&tools)?;
     let staging = tools.join(format!(".trivy-{version}.staging"));
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging)?;
+    {
+        let (tools_c, staging_c) = (tools.clone(), staging.clone());
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            fs::create_dir_all(&tools_c)?;
+            let _ = fs::remove_dir_all(&staging_c);
+            fs::create_dir_all(&staging_c)?;
+            Ok(())
+        })
+        .await
+        .context("prepare Trivy staging")??;
+    }
+    let _staged_dir = StagingDir(staging.clone());
     let asset = format!("trivy_{version}_Linux-64bit.tar.gz");
     let tarball = staging.join(&asset);
     let plan = step_plan(TRIVY_UPDATE_STEPS);
-    let result = async {
-        on_progress(InstallProgress::stage("trivy", &version, &plan, 0, Some(0.05)));
-        let mut last = 0u64;
-        download(&format!("{TRIVY_BASE}/v{version}/{asset}"), &tarball, |done, total| {
-            if done.saturating_sub(last) < 512 * 1024 && Some(done) != total {
-                return;
-            }
-            last = done;
-            on_progress(InstallProgress::tick(
-                "trivy",
-                &version,
-                &plan,
-                0,
-                Some(0.05 + 0.45 * fraction_of(done, total)),
-                match total {
-                    Some(t) if t > 0 => format!("{} / {}", human_size(done), human_size(t)),
-                    _ => human_size(done),
-                },
-            ));
-        })
-        .await?;
-
-        on_progress(InstallProgress::stage("trivy", &version, &plan, 1, Some(0.55)));
-        let sums = http_get(&format!("{TRIVY_BASE}/v{version}/trivy_{version}_checksums.txt"))
-            .await?
-            .text()
-            .await
-            .context("read Trivy checksums")?;
-        let expected = parse_checksums(&sums, &asset)
-            .ok_or_else(|| anyhow::anyhow!("no {asset} entry in the Trivy {version} checksums"))?;
-        verify(&tarball, &expected).context("verifying Trivy")?;
-
-        on_progress(InstallProgress::stage("trivy", &version, &plan, 2, Some(0.65)));
-        let bin = staging.join("trivy");
-        {
-            let (tb, out) = (tarball.clone(), bin.clone());
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let f = fs::File::open(&tb)?;
-                let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(f));
-                for entry in ar.entries()? {
-                    let mut e = entry?;
-                    let is_bin = e.path()?.file_name().is_some_and(|n| n == "trivy") && e.header().entry_type().is_file();
-                    if is_bin {
-                        let mut w = fs::File::create(&out)?;
-                        std::io::copy(&mut e, &mut w)?;
-                        return Ok(());
-                    }
-                }
-                bail!("the Trivy archive has no trivy binary")
-            })
-            .await
-            .context("unpack Trivy")??;
+    on_progress(InstallProgress::stage("trivy", &version, &plan, 0, Some(0.05)));
+    let mut last = 0u64;
+    download(&format!("{TRIVY_BASE}/v{version}/{asset}"), &tarball, |done, total| {
+        if done.saturating_sub(last) < 512 * 1024 && Some(done) != total {
+            return;
         }
-        set_executable(&bin).context("make Trivy executable")?;
+        last = done;
+        on_progress(InstallProgress::tick(
+            "trivy",
+            &version,
+            &plan,
+            0,
+            Some(0.05 + 0.45 * fraction_of(done, total)),
+            match total {
+                Some(t) if t > 0 => format!("{} / {}", human_size(done), human_size(t)),
+                _ => human_size(done),
+            },
+        ));
+    })
+    .await?;
 
-        on_progress(InstallProgress::stage("trivy", &version, &plan, 3, Some(0.8)));
-        let reported = trivy_version(&bin).ok_or_else(|| anyhow::anyhow!("staged Trivy {version} does not run"))?;
-        if reported != version {
-            bail!("staged Trivy reported {reported}, but {version} was expected");
-        }
-
-        on_progress(InstallProgress::stage("trivy", &version, &plan, 4, Some(0.92)));
-        fs::rename(&bin, &dest).with_context(|| format!("install Trivy to {}", dest.display()))?;
-        Ok(())
+    on_progress(InstallProgress::stage("trivy", &version, &plan, 1, Some(0.55)));
+    let sums = http_get(&format!("{TRIVY_BASE}/v{version}/trivy_{version}_checksums.txt"))
+        .await?
+        .text()
+        .await
+        .context("read Trivy checksums")?;
+    let expected = parse_checksums(&sums, &asset)
+        .ok_or_else(|| anyhow::anyhow!("no {asset} entry in the Trivy {version} checksums"))?;
+    {
+        let tb = tarball.clone();
+        tokio::task::spawn_blocking(move || verify(&tb, &expected).context("verifying Trivy"))
+            .await
+            .context("verify Trivy task")??;
     }
-    .await;
-    let _ = fs::remove_dir_all(&staging);
-    result?;
+
+    on_progress(InstallProgress::stage("trivy", &version, &plan, 2, Some(0.65)));
+    let bin = staging.join("trivy");
+    {
+        let (tb, out) = (tarball.clone(), bin.clone());
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let f = fs::File::open(&tb)?;
+            let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(f));
+            for entry in ar.entries()? {
+                let mut e = entry?;
+                let is_bin = e.path()?.file_name().is_some_and(|n| n == "trivy")
+                    && e.header().entry_type().is_file();
+                if is_bin {
+                    let mut w = fs::File::create(&out)?;
+                    std::io::copy(&mut e, &mut w)?;
+                    w.flush()?;
+                    drop(w);
+                    set_executable(&out).context("make Trivy executable")?;
+                    return Ok(());
+                }
+            }
+            bail!("the Trivy archive has no trivy binary")
+        })
+        .await
+        .context("unpack Trivy")??;
+    }
+
+    on_progress(InstallProgress::stage("trivy", &version, &plan, 3, Some(0.8)));
+    {
+        let bin_c = bin.clone();
+        let ver_s = version.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let reported = trivy_version(&bin_c)
+                .ok_or_else(|| anyhow::anyhow!("staged Trivy {ver_s} does not run"))?;
+            if reported != ver_s {
+                bail!("staged Trivy reported {reported}, but {ver_s} was expected");
+            }
+            Ok(())
+        })
+        .await
+        .context("probe staged Trivy")??;
+    }
+
+    on_progress(InstallProgress::stage("trivy", &version, &plan, 4, Some(0.92)));
+    {
+        let bin_c = bin.clone();
+        let dest_c = dest.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            fs::rename(&bin_c, &dest_c)
+                .with_context(|| format!("install Trivy to {}", dest_c.display()))
+        })
+        .await
+        .context("install Trivy task")??;
+    }
     on_progress(InstallProgress::finished("trivy", &version, &plan));
     Ok(())
 }
@@ -3877,7 +4339,11 @@ pub fn bundled_cli_version(paths: &EnginePaths) -> Option<String> {
 }
 
 pub async fn check_cli_update(paths: &EnginePaths) -> Result<CliUpdateInfo> {
-    let installed_version = bundled_cli_version(paths);
+    let paths_c = paths.clone();
+    let installed_version =
+        tokio::task::spawn_blocking(move || bundled_cli_version(&paths_c))
+            .await
+            .context("probe bundled CLI version")?;
     let latest_version = fetch_latest_engine_version().await?;
     Ok(CliUpdateInfo {
         update_available: update_available(&latest_version, installed_version.as_deref()),
@@ -3912,8 +4378,17 @@ where
 
     let plan = step_plan(CLI_UPDATE_STEPS);
     let staging = paths.current_dir.join(format!(".cli-{version}.staging"));
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging)?;
+    {
+        let staging_c = staging.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _ = fs::remove_dir_all(&staging_c);
+            fs::create_dir_all(&staging_c)?;
+            Ok(())
+        })
+        .await
+        .context("prepare CLI staging")??;
+    }
+    let _staged_dir = StagingDir(staging.clone());
     let tarball = staging.join("docker.tgz");
 
     on_progress(InstallProgress::stage(
@@ -3955,19 +4430,31 @@ where
     // The tarball is the one the engine install fetches, so a digest recorded
     // by an engine install of this version is a real cross-check; without one
     // the download is only as trusted as TLS, and the note says so.
-    let pinned = (version == DEFAULT_RELEASE.version).then(|| DEFAULT_RELEASE.docker_sha256.to_string());
-    let recorded = pinned.or_else(|| recorded_docker_sha(&paths.versions_dir.join(&version)));
-    let (expected, note) = match recorded {
-        Some(sha) => {
-            verify(&tarball, &sha).context("verifying docker CLI tarball")?;
-            let note = format!("sha256 verified: {sha}");
-            (sha, note)
-        }
-        None => {
-            let sha = sha256_file(&tarball)?;
-            let note = format!("No published checksum for {version}; fetched over TLS, sha256 {sha}");
-            (sha, note)
-        }
+    let (expected, note) = {
+        let tarball_c = tarball.clone();
+        let ver_s = version.clone();
+        let ver_dir = paths.versions_dir.join(&version);
+        tokio::task::spawn_blocking(move || -> Result<(String, String)> {
+            let pinned = (ver_s == DEFAULT_RELEASE.version)
+                .then(|| DEFAULT_RELEASE.docker_sha256.to_string());
+            let recorded = pinned.or_else(|| recorded_docker_sha(&ver_dir));
+            match recorded {
+                Some(sha) => {
+                    verify(&tarball_c, &sha).context("verifying docker CLI tarball")?;
+                    let note = format!("sha256 verified: {sha}");
+                    Ok((sha, note))
+                }
+                None => {
+                    let sha = sha256_file(&tarball_c)?;
+                    let note = format!(
+                        "No published checksum for {ver_s}; fetched over TLS, sha256 {sha}"
+                    );
+                    Ok((sha, note))
+                }
+            }
+        })
+        .await
+        .context("verify docker CLI tarball")??
     };
     on_progress(InstallProgress::note(
         "cli",
@@ -3980,7 +4467,12 @@ where
 
     on_progress(InstallProgress::stage("cli", &version, &plan, 2, Some(0.7)));
     let staged = staging.join("docker");
-    extract_member(&tarball, "docker", &staged)?;
+    {
+        let (tb, st) = (tarball.clone(), staged.clone());
+        tokio::task::spawn_blocking(move || extract_member(&tb, "docker", &st))
+            .await
+            .context("extract docker CLI")??;
+    }
 
     on_progress(InstallProgress::stage(
         "cli",
@@ -3989,21 +4481,31 @@ where
         3,
         Some(0.85),
     ));
-    let reported = probe_cli_version(&staged).ok_or_else(|| {
-        anyhow::anyhow!("staged docker {version} failed `--version` — refusing to install")
-    })?;
-    if normalize_version(&reported) != version {
-        bail!("staged docker reported {reported}, but {version} was expected");
+    {
+        let staged_c = staged.clone();
+        let bin_dir_c = bin_dir.clone();
+        let current_dir_c = paths.current_dir.clone();
+        let ver_s = version.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let reported = probe_cli_version(&staged_c).ok_or_else(|| {
+                anyhow::anyhow!("staged docker {ver_s} failed `--version` — refusing to install")
+            })?;
+            if normalize_version(&reported) != ver_s {
+                bail!("staged docker reported {reported}, but {ver_s} was expected");
+            }
+            fs::rename(&staged_c, bin_dir_c.join("docker"))
+                .with_context(|| "replace bundled docker CLI".to_string())?;
+            if ver_s != DEFAULT_RELEASE.version {
+                let _ = fs::write(
+                    current_dir_c.join("CLI-CHECKSUM"),
+                    format!("{expected}  docker {ver_s}\n"),
+                );
+            }
+            Ok(())
+        })
+        .await
+        .context("verify and install docker CLI")??;
     }
-    fs::rename(&staged, bin_dir.join("docker"))
-        .with_context(|| "replace bundled docker CLI".to_string())?;
-    if version != DEFAULT_RELEASE.version {
-        let _ = fs::write(
-            paths.current_dir.join("CLI-CHECKSUM"),
-            format!("{expected}  docker {version}\n"),
-        );
-    }
-    let _ = fs::remove_dir_all(&staging);
 
     on_progress(InstallProgress::finished("cli", &version, &plan));
     Ok(())
@@ -5169,5 +5671,54 @@ mod tests {
         );
         // No exec line → nothing to report, so the caller cannot claim staleness.
         assert!(parse_shim_exec("#!/bin/sh\n# hsx2dock shim\n").is_none());
+    }
+
+    #[test]
+    fn parse_shim_exec_unquotes_posix_single_quotes() {
+        let target = "/home/user/My Apps/it's/docker";
+        let body = format!(
+            "#!/bin/sh\n{SHIM_MARKER}\nexec {} \"$@\"\n",
+            posix_single_quote(target)
+        );
+        assert_eq!(parse_shim_exec(&body), Some(PathBuf::from(target)));
+    }
+
+    #[test]
+    fn sanitize_containers_on_disk_preserves_on_failure_policy() {
+        let temp = std::env::temp_dir().join(format!("dm-test-sanitize-onfail-{}", std::process::id()));
+        let containers_dir = temp.join("containers");
+        let container_a = containers_dir.join("container_onfail_12345");
+        fs::create_dir_all(&container_a).unwrap();
+
+        let cfg_v2 = serde_json::json!({
+            "Name": "/onfail-container",
+            "Config": { "Labels": {} },
+            "State": { "Running": true, "Paused": false, "Restarting": false },
+            "HasBeenManuallyStopped": false
+        });
+        fs::write(
+            container_a.join("config.v2.json"),
+            serde_json::to_string(&cfg_v2).unwrap(),
+        )
+        .unwrap();
+
+        let host_cfg = serde_json::json!({
+            "RestartPolicy": { "Name": "on-failure", "MaximumRetryCount": 3 }
+        });
+        fs::write(
+            container_a.join("hostconfig.json"),
+            serde_json::to_string(&host_cfg).unwrap(),
+        )
+        .unwrap();
+
+        sanitize_containers_on_disk(&temp);
+
+        let read_host: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(container_a.join("hostconfig.json")).unwrap())
+                .unwrap();
+        assert_eq!(read_host["RestartPolicy"]["Name"], "on-failure");
+        assert_eq!(read_host["RestartPolicy"]["MaximumRetryCount"], 3);
+
+        let _ = fs::remove_dir_all(&temp);
     }
 }

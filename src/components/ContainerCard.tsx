@@ -1,5 +1,5 @@
 import React, { useCallback, useMemo } from "react";
-import { open as openExternal } from "@tauri-apps/plugin-shell";
+import { openExternalUrl } from "../lib/api";
 import {
   Activity,
   Bug,
@@ -25,8 +25,9 @@ import { Card } from "./ui/Card";
 import { Button } from "./ui/Button";
 import { useToast } from "./ui/Toast";
 import { formatBytes, sortNames, truncateId } from "../lib/utils";
-import { portChips, type PortChip } from "../lib/portExposure";
+import { portChipsDetailed, type DetailedPortChip } from "../lib/portExposure";
 import { useContainerOp, type PendingOp } from "../lib/containerOps";
+import { useContainerStats } from "../lib/containerStore";
 import type { ContainerItem, ContainerStats } from "../types";
 
 export type ContainerAction =
@@ -63,19 +64,30 @@ interface ContainerCardProps {
  * a small amber dot rather than a whole warning banner — it is worth knowing,
  * not worth shouting about.
  */
-const PortChipBadge: React.FC<{ chip: PortChip; containerName: string }> = ({
+const PortChipBadge: React.FC<{ chip: DetailedPortChip; containerName: string }> = ({
   chip,
   containerName,
 }) => {
   const toast = useToast();
   const base =
     "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[11px] leading-none";
-  const tone = chip.public
+  const tone = chip.public || chip.ephemeral
     ? "border-amber-500/30 bg-amber-500/10 text-amber-200"
-    : "border-zinc-700/60 bg-zinc-800/60 text-zinc-200";
-  const title = chip.public
-    ? `${chip.label}/${chip.protocol} — published on every interface, reachable from your network`
-    : `${chip.label}/${chip.protocol}${chip.hostPort === null ? " — exposed, not published" : " — loopback only"}`;
+    : chip.scope === "specific"
+      ? "border-sky-500/30 bg-sky-500/10 text-sky-200"
+      : "border-zinc-700/60 bg-zinc-800/60 text-zinc-200";
+  const scopeNote =
+    chip.hostPort === null
+      ? "exposed, not published"
+      : chip.scope === "wildcard"
+        ? "published on every interface, reachable from your network"
+        : chip.scope === "specific"
+          ? `bound to ${chip.hostIp} (LAN interface)`
+          : "loopback only (localhost)";
+  const ephemeralNote = chip.ephemeral
+    ? "; ephemeral port (32768-60999) — may not forward on rootless pasta"
+    : "";
+  const title = `${chip.label}/${chip.protocol} — ${scopeNote}${ephemeralNote}`;
 
   const inner = (
     <>
@@ -85,9 +97,24 @@ const PortChipBadge: React.FC<{ chip: PortChip; containerName: string }> = ({
           className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
         />
       )}
-      <span>{chip.label}</span>
+      {chip.hostPort !== null && chip.scope === "specific" && (
+        <span
+          aria-hidden="true"
+          className="w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0"
+        />
+      )}
+      <span>
+        {chip.hostPort !== null && chip.scope === "specific"
+          ? `${chip.hostIp}:${chip.label}`
+          : chip.label}
+      </span>
       {chip.protocol !== "tcp" && (
         <span className="text-zinc-400">/{chip.protocol}</span>
+      )}
+      {chip.ephemeral && (
+        <span className="rounded bg-amber-500/20 px-1 py-0.5 text-[9px] uppercase tracking-wider text-amber-300">
+          ephemeral
+        </span>
       )}
       {chip.url && <ExternalLink className="w-2.5 h-2.5 opacity-60" />}
     </>
@@ -104,7 +131,7 @@ const PortChipBadge: React.FC<{ chip: PortChip; containerName: string }> = ({
       e.preventDefault();
       e.stopPropagation();
       if (!chip.url) return;
-      openExternal(chip.url).catch((err) => {
+      openExternalUrl(chip.url).catch((err) => {
         // A failed open used to be invisible; say what happened and hand the
         // user the URL so the click is never a dead end.
         toast.error("Could not open the browser", `${chip.url} — ${err}`);
@@ -185,7 +212,7 @@ const PendingIndicator: React.FC<{ pending: PendingOp; name: string }> = ({
  */
 export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCard({
   container: c,
-  stats,
+  stats: statsProp,
   sizeBytes,
   busy: busyProp = false,
   dragHandle,
@@ -201,8 +228,11 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
   const isRunning = c.state === "running";
   const name = c.name.replace(/^\//, "");
   const toast = useToast();
-  // Subscribed per card, so a group pass only re-renders the cards it touches.
+  // Subscribed per card, so a group pass or 2s stats tick only re-renders the
+  // specific cards it touches.
   const pending = useContainerOp(c.id);
+  const liveStats = useContainerStats(c.id);
+  const stats = statsProp ?? liveStats;
   const busy = busyProp || !!pending;
 
   // Combine gatewayDomain (legacy single prop) and gatewayRoutes (list)
@@ -222,7 +252,7 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
       e.stopPropagation();
       if (!isRunning) return;
       const url = `https://${domain}${path || ""}`;
-      openExternal(url).catch((err) => {
+      openExternalUrl(url).catch((err) => {
         toast.error("Could not open browser", `${url} — ${err}`);
       });
     },
@@ -231,7 +261,7 @@ export const ContainerCard = React.memo<ContainerCardProps>(function ContainerCa
 
   // One chip per published port: the host→container mapping is readable at a
   // glance, and clicking a published port opens it in the browser.
-  const chips = portChips(c);
+  const chips = portChipsDetailed(c);
 
   return (
     <Card

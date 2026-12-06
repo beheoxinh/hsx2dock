@@ -99,6 +99,7 @@ fn asset_name(os: &str, arch: &str) -> Option<String> {
 
 /// Where the kind binary and its isolated kubeconfig live. Everything stays
 /// under the app's data dir — nothing is written to `~/.kube` or `PATH`.
+#[derive(Clone, Debug)]
 pub struct KindPaths {
     /// Root of every kind release: `<data>/versions/kind/`.
     root: PathBuf,
@@ -208,6 +209,29 @@ where
     install_kind_version(paths, KIND_VERSION, on_progress).await
 }
 
+/// A kind release tag the installer accepts: `[v]MAJOR.MINOR.PATCH` with an
+/// optional `-suffix` of `[A-Za-z0-9.]`. The version becomes a directory name
+/// and part of a download URL, so `..` or `/` must never reach it.
+pub(crate) fn valid_kind_version(v: &str) -> bool {
+    let v = v.trim();
+    let v = v.strip_prefix('v').unwrap_or(v);
+    let (core, suffix, has_dash) = match v.split_once('-') {
+        Some((c, s)) => (c, s, true),
+        None => (v, "", false),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|b| b.is_ascii_digit()))
+        && (!has_dash || !suffix.is_empty())
+        && suffix.len() <= 32
+        && !suffix.contains("..")
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+}
+
 /// Download + verify + install a specific kind release, then point `current`
 /// at it. The previous release stays on disk, so a failed update never leaves
 /// the app without a usable kind.
@@ -219,6 +243,9 @@ pub async fn install_kind_version<F>(
 where
     F: FnMut(InstallProgress) + Send,
 {
+    if !valid_kind_version(version) {
+        bail!("invalid kind version '{version}'");
+    }
     let version = normalize_version(version).to_string();
     if version.is_empty() {
         bail!("no kind version given");
@@ -281,17 +308,26 @@ where
     let expected = match expected_sha256(os, arch) {
         Some(sha) if version == KIND_VERSION => sha.to_string(),
         _ => {
-            let published = fetch_kind_checksum(&version, &asset).await?;
+            let published = match fetch_kind_checksum(&version, &asset).await {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&staging);
+                    return Err(e);
+                }
+            };
             // The `.sha256sum` file sits next to the binary, so on its own it
             // only proves the two came from the same place. GitHub records its
             // own digest of every uploaded asset; a disagreement means one of
             // them was swapped and the install stops. An API that cannot be
             // reached (rate limit, offline mirror) is not fatal.
             match github_asset_digest(&version, &asset).await {
-                Ok(Some(api)) if !api.eq_ignore_ascii_case(&published) => bail!(
-                    "kind v{version}: the published checksum ({published}) does not match \
-                     GitHub's digest of the asset ({api}); not installing"
-                ),
+                Ok(Some(api)) if !api.eq_ignore_ascii_case(&published) => {
+                    let _ = std::fs::remove_file(&staging);
+                    bail!(
+                        "kind v{version}: the published checksum ({published}) does not match \
+                         GitHub's digest of the asset ({api}); not installing"
+                    );
+                }
                 Ok(_) => {}
                 Err(e) => tracing::warn!("could not cross-check kind v{version} with GitHub: {e:#}"),
             }
@@ -311,6 +347,29 @@ where
         format!("sha256 {expected}"),
     ));
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(e).context("chmod staged kind binary");
+        }
+    }
+
+    // Verify the staged binary runs and reports the expected version BEFORE
+    // replacing any existing binary at `dest`.
+    let reported = match probe_kind_version(&staging) {
+        Some(r) => r,
+        None => {
+            let _ = std::fs::remove_file(&staging);
+            bail!("staged kind {version} failed `kind version`");
+        }
+    };
+    if reported != version {
+        let _ = std::fs::remove_file(&staging);
+        bail!("staged kind reported {reported}, but {version} was expected");
+    }
+
     on_progress(InstallProgress::stage(
         "kind",
         &version,
@@ -319,15 +378,9 @@ where
         Some(0.75),
     ));
     let dest = paths.binary_at(&version);
-    let _ = std::fs::remove_file(&dest);
-    std::fs::rename(&staging, &dest)
-        .with_context(|| format!("move kind into {}", dest.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))
-            .context("chmod kind binary")?;
+    if let Err(e) = std::fs::rename(&staging, &dest) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(e).with_context(|| format!("move kind into {}", dest.display()));
     }
 
     on_progress(InstallProgress::stage(
@@ -337,12 +390,6 @@ where
         3,
         Some(0.9),
     ));
-    // A binary that cannot report its own version never becomes current.
-    let reported = probe_kind_version(&dest)
-        .ok_or_else(|| anyhow::anyhow!("staged kind {version} failed `kind version`"))?;
-    if reported != version {
-        bail!("staged kind reported {reported}, but {version} was expected");
-    }
 
     let _ = std::fs::write(version_dir.join("VERSION"), format!("{version}\n"));
     paths.set_active(&version)?;

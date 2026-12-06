@@ -8,9 +8,9 @@
 //! - `runs/<id>.json` steps and log lines of one finished run
 //! - `tmp/<id>/`    per-run DOCKER_CONFIG holding registry logins (removed after)
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -276,6 +276,7 @@ struct Active {
     steps: Vec<BuildStepState>,
     logs: VecDeque<BuildLogLine>,
     cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
     pid: Option<u32>,
 }
 
@@ -449,10 +450,32 @@ fn validate_project(p: &BuildProject) -> Result<(), String> {
         if !dir.is_absolute() || !dir.is_dir() {
             return Err(format!("Bake directory '{}' does not exist", p.context_dir));
         }
+        let canon_dir = dir
+            .canonicalize()
+            .map_err(|e| format!("Bake directory '{}': {e}", p.context_dir))?;
         for f in &p.bake_files {
-            if f.contains("..") || f.starts_with('/') || f.trim().is_empty() {
+            let ft = f.trim();
+            let fp = Path::new(ft);
+            if ft.is_empty()
+                || fp.is_absolute()
+                || fp
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+            {
                 return Err(format!("Bake file '{f}' must be a path inside the directory"));
             }
+            let candidate = dir.join(fp);
+            if candidate.exists() || candidate.is_symlink() {
+                let canon_file = candidate
+                    .canonicalize()
+                    .map_err(|e| format!("Bake file '{f}': {e}"))?;
+                if !canon_file.starts_with(&canon_dir) {
+                    return Err(format!("Bake file '{f}' escapes the bake directory"));
+                }
+            }
+        }
+        for t in &p.bake_targets {
+            buildx::validate_bake_target(t)?;
         }
     } else {
         // Same context/Dockerfile rules as the classic build form.
@@ -464,68 +487,92 @@ fn validate_project(p: &BuildProject) -> Result<(), String> {
         }
         .validate()?;
     }
-    for (i, a) in p.build_args.iter().enumerate() {
-        let k = a.key.trim();
-        if k.is_empty() && !a.value.is_empty() {
-            return Err(format!("Build arg #{} has a value but no name", i + 1));
-        }
-        if !k.is_empty() && !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err(format!("Build arg name '{k}' may only use letters, digits and '_'"));
+    if !p.is_bake() {
+        let mut arg_keys = HashSet::new();
+        for (i, a) in p.build_args.iter().enumerate() {
+            let k = a.key.trim();
+            if k.is_empty() {
+                return Err(format!("Build arg #{} needs a name", i + 1));
+            }
+            if !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(format!("Build arg name '{k}' may only use letters, digits and '_'"));
+            }
+            if !arg_keys.insert(k.to_string()) {
+                return Err(format!("Duplicate build arg name '{k}'"));
+            }
         }
     }
     for pl in &p.platforms {
-        if !pl.chars().all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_') || pl.is_empty() {
-            return Err(format!("Invalid platform '{pl}'"));
-        }
+        buildx::validate_platform(pl)?;
     }
-    for s in &p.secrets {
-        if s.id.is_empty() || !s.id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
-            return Err(format!("Secret id '{}' may only use letters, digits, '_', '-' and '.'", s.id));
+    if !p.is_bake() {
+        let mut secret_ids = HashSet::new();
+        for s in &p.secrets {
+            if s.id.is_empty() || !s.id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+                return Err(format!("Secret id '{}' may only use letters, digits, '_', '-' and '.'", s.id));
+            }
+            if !secret_ids.insert(s.id.clone()) {
+                return Err(format!("Duplicate secret id '{}'", s.id));
+            }
+            match s.source.as_str() {
+                "file" if Path::new(&s.value).is_absolute() => {}
+                "file" => return Err(format!("Secret '{}' needs an absolute file path", s.id)),
+                "env" if !s.value.is_empty()
+                    && s.value.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && s.value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {}
+                "env" => return Err(format!("Secret '{}' needs an environment variable name", s.id)),
+                other => return Err(format!("Secret '{}' has an unknown source '{other}'", s.id)),
+            }
         }
-        match s.source.as_str() {
-            "file" if Path::new(&s.value).is_absolute() => {}
-            "file" => return Err(format!("Secret '{}' needs an absolute file path", s.id)),
-            "env" if !s.value.is_empty() && s.value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {}
-            "env" => return Err(format!("Secret '{}' needs an environment variable name", s.id)),
-            other => return Err(format!("Secret '{}' has an unknown source '{other}'", s.id)),
+        if !matches!(p.network.as_str(), "" | "default" | "host" | "none") {
+            return Err(format!("Network must be default, host or none (got '{}')", p.network));
         }
-    }
-    if !matches!(p.network.as_str(), "" | "default" | "host" | "none") {
-        return Err(format!("Network must be default, host or none (got '{}')", p.network));
-    }
-    for h in &p.add_hosts {
-        let ok = h.split_once(':').is_some_and(|(host, ip)| {
-            !host.is_empty() && !ip.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-                && (ip.parse::<std::net::IpAddr>().is_ok() || ip == "host-gateway")
-        });
-        if !ok {
-            return Err(format!("Extra host '{h}' must look like name:1.2.3.4 or name:host-gateway"));
+        for h in &p.add_hosts {
+            let ok = h.split_once(':').is_some_and(|(host, ip)| {
+                !host.is_empty() && !ip.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                    && (ip.parse::<std::net::IpAddr>().is_ok() || ip == "host-gateway")
+            });
+            if !ok {
+                return Err(format!("Extra host '{h}' must look like name:1.2.3.4 or name:host-gateway"));
+            }
         }
-    }
-    for l in &p.labels {
-        if l.key.trim().is_empty() || l.key.contains(char::is_whitespace) {
-            return Err(format!("Label '{}' needs a name without spaces", l.key));
+        let mut label_keys = HashSet::new();
+        for l in &p.labels {
+            let k = l.key.trim();
+            if k.is_empty() || k.chars().any(char::is_whitespace) || k.contains('=') {
+                return Err(format!("Label '{}' needs a name without spaces or '='", l.key));
+            }
+            if !label_keys.insert(k.to_string()) {
+                return Err(format!("Duplicate label key '{k}'"));
+            }
         }
-    }
-    let shm = p.shm_size.trim();
-    if !shm.is_empty() {
-        let digits = shm.trim_end_matches(|c: char| "bkmgBKMG".contains(c));
-        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) || shm.len() - digits.len() > 1 {
-            return Err(format!("shm-size '{shm}' must look like 64m or 1g"));
+        let shm = p.shm_size.trim();
+        if !shm.is_empty() {
+            let digits = shm.trim_end_matches(|c: char| "bkmgBKMG".contains(c));
+            if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) || shm.len() - digits.len() > 1 {
+                return Err(format!("shm-size '{shm}' must look like 64m or 1g"));
+            }
         }
-    }
-    for u in &p.ulimits {
-        let ok = u.split_once('=').is_some_and(|(name, lim)| {
-            !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase())
-                && lim.split(':').all(|n| n == "-1" || n.parse::<u64>().is_ok())
-        });
-        if !ok {
-            return Err(format!("ulimit '{u}' must look like nofile=1024:2048"));
+        for u in &p.ulimits {
+            let valid_num = |n: &str| n == "-1" || n.parse::<u64>().is_ok();
+            let ok = u.split_once('=').is_some_and(|(name, lim)| {
+                let mut parts = lim.split(':');
+                let first = parts.next();
+                let second = parts.next();
+                !name.is_empty()
+                    && name.chars().all(|c| c.is_ascii_lowercase())
+                    && parts.next().is_none()
+                    && first.is_some_and(valid_num)
+                    && second.is_none_or(valid_num)
+            });
+            if !ok {
+                return Err(format!("ulimit '{u}' must look like nofile=1024:2048"));
+            }
         }
-    }
-    for c in p.cache_from.iter().chain(&p.cache_to) {
-        if c.trim().is_empty() || c.contains(char::is_whitespace) {
-            return Err(format!("Cache spec '{c}' must not contain spaces"));
+        for c in p.cache_from.iter().chain(&p.cache_to) {
+            if c.trim().is_empty() || c.contains(char::is_whitespace) {
+                return Err(format!("Cache spec '{c}' must not contain spaces"));
+            }
         }
     }
     if !p.builder.is_empty() && !p.builder.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
@@ -544,11 +591,24 @@ fn validate_project(p: &BuildProject) -> Result<(), String> {
         }
         other => return Err(format!("Unknown output '{other}'")),
     }
-    if !p.kind_cluster.is_empty() && !p.kind_cluster.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')) {
-        return Err(format!("Invalid kind cluster name '{}'", p.kind_cluster));
+    let has_tags = p.tags.iter().any(|t| !t.trim().is_empty());
+    let loads = matches!(p.output.as_str(), "" | "load");
+    if p.push_after && (!loads || !has_tags) {
+        return Err("'Push after build' needs the load output and at least one tag".to_string());
+    }
+    if !p.kind_cluster.is_empty() {
+        if !p.kind_cluster.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')) {
+            return Err(format!("Invalid kind cluster name '{}'", p.kind_cluster));
+        }
+        if !loads || !has_tags {
+            return Err("Loading into kind needs the load output and a tag".to_string());
+        }
     }
     if p.compose_file.trim().is_empty() != p.compose_service.trim().is_empty() {
         return Err("Pick both a compose file and a service, or neither".to_string());
+    }
+    if !p.compose_file.trim().is_empty() && !has_tags {
+        return Err("Updating a compose service needs a tag".to_string());
     }
     Ok(())
 }
@@ -612,7 +672,10 @@ pub(crate) fn save_project_core(mut project: BuildProject) -> Result<BuildProjec
     clean(&mut project.bake_files);
     clean(&mut project.bake_targets);
     clean(&mut project.platforms);
-    project.labels.retain(|l| !l.key.trim().is_empty());
+    for l in project.labels.iter_mut() {
+        l.key = l.key.trim().to_string();
+    }
+    project.labels.retain(|l| !l.key.is_empty());
     project.network = project.network.trim().to_string();
     project.shm_size = project.shm_size.trim().to_string();
     project.builder = project.builder.trim().to_string();
@@ -794,11 +857,13 @@ pub async fn builder_set_max_parallel(
     value: u32,
 ) -> Result<u32, String> {
     let v = value.clamp(1, MAX_PARALLEL);
-    {
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
         let mut g = lock();
         g.max_parallel = v;
-        save_state(&g)?;
-    }
+        save_state(&g)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     pump(&Sink::new(Some(&app)), state.inner());
     Ok(v)
 }
@@ -820,7 +885,12 @@ pub async fn builder_start(
 
 /// Turn a saved project into a fixed run plan (expanded tags, checked
 /// secrets, resolved output).
-async fn prepare(project: &BuildProject, no_cache: Option<bool>, pull: Option<bool>) -> Result<Prepared, String> {
+async fn prepare(
+    project: &BuildProject,
+    no_cache: Option<bool>,
+    pull: Option<bool>,
+    remote_endpoint: bool,
+) -> Result<Prepared, String> {
     validate_project(project)?;
     let remote = project.is_remote();
     let (context, dockerfile) = if remote || project.is_bake() {
@@ -842,20 +912,28 @@ async fn prepare(project: &BuildProject, no_cache: Option<bool>, pull: Option<bo
         expand_all(git_dir, &project.name, &project.tags).await?
     };
     let mut secrets = Vec::new();
-    for sec in &project.secrets {
-        match sec.source.as_str() {
-            "env" if std::env::var_os(&sec.value).is_none() => {
-                return Err(format!(
-                    "Secret '{}': environment variable {} is not set for the app",
-                    sec.id, sec.value
-                ));
+    if !project.is_bake() {
+        for sec in &project.secrets {
+            match sec.source.as_str() {
+                "env" if std::env::var_os(&sec.value).is_none() => {
+                    return Err(format!(
+                        "Secret '{}': environment variable {} is not set for the app",
+                        sec.id, sec.value
+                    ));
+                }
+                "file" if remote_endpoint => {
+                    return Err(format!(
+                        "Secret '{}': local file secrets are not supported when using a remote Docker endpoint",
+                        sec.id
+                    ));
+                }
+                "file" if !Path::new(&sec.value).is_file() => {
+                    return Err(format!("Secret '{}': file {} does not exist", sec.id, sec.value));
+                }
+                _ => {}
             }
-            "file" if !Path::new(&sec.value).is_file() => {
-                return Err(format!("Secret '{}': file {} does not exist", sec.id, sec.value));
-            }
-            _ => {}
+            secrets.push(buildx::secret_spec(&sec.id, &sec.source, &sec.value));
         }
-        secrets.push(buildx::secret_spec(&sec.id, &sec.source, &sec.value));
     }
     let output = match project.output.as_str() {
         "push" => buildx::OutputMode::Push,
@@ -876,6 +954,9 @@ async fn prepare(project: &BuildProject, no_cache: Option<bool>, pull: Option<bo
     if project.push_after && !loads {
         return Err("'Push after build' needs the load output".to_string());
     }
+    if project.push_after && tags.is_empty() {
+        return Err("'Push after build' needs at least one tag".to_string());
+    }
     let some = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
     let first_tag_needed = !project.kind_cluster.is_empty() || !project.compose_file.is_empty();
     if first_tag_needed && tags.is_empty() {
@@ -884,16 +965,23 @@ async fn prepare(project: &BuildProject, no_cache: Option<bool>, pull: Option<bo
     if !project.kind_cluster.is_empty() && !loads {
         return Err("Loading into kind needs the load output".to_string());
     }
+    if remote_endpoint && !project.kind_cluster.is_empty() {
+        return Err("Loading into a local kind cluster is not supported when using a remote Docker endpoint".to_string());
+    }
     Ok(Prepared {
         context,
         dockerfile,
         tags,
-        build_args: project
-            .build_args
-            .iter()
-            .filter(|a| !a.key.trim().is_empty())
-            .map(|a| (a.key.trim().to_string(), a.value.clone()))
-            .collect(),
+        build_args: if project.is_bake() {
+            Vec::new()
+        } else {
+            project
+                .build_args
+                .iter()
+                .filter(|a| !a.key.trim().is_empty())
+                .map(|a| (a.key.trim().to_string(), a.value.clone()))
+                .collect()
+        },
         target: some(&project.target),
         platforms: project.platforms.clone(),
         no_cache: no_cache.unwrap_or(project.no_cache),
@@ -901,14 +989,18 @@ async fn prepare(project: &BuildProject, no_cache: Option<bool>, pull: Option<bo
         remote,
         builder: some(&project.builder),
         secrets,
-        ssh: project.ssh,
-        network: some(&project.network).filter(|n| n != "default"),
-        add_hosts: project.add_hosts.clone(),
-        labels: project.labels.iter().map(|l| (l.key.trim().to_string(), l.value.clone())).collect(),
-        shm_size: some(&project.shm_size),
-        ulimits: project.ulimits.clone(),
-        cache_from: project.cache_from.clone(),
-        cache_to: project.cache_to.clone(),
+        ssh: !project.is_bake() && project.ssh,
+        network: if project.is_bake() { None } else { some(&project.network).filter(|n| n != "default") },
+        add_hosts: if project.is_bake() { Vec::new() } else { project.add_hosts.clone() },
+        labels: if project.is_bake() {
+            Vec::new()
+        } else {
+            project.labels.iter().map(|l| (l.key.trim().to_string(), l.value.clone())).collect()
+        },
+        shm_size: if project.is_bake() { None } else { some(&project.shm_size) },
+        ulimits: if project.is_bake() { Vec::new() } else { project.ulimits.clone() },
+        cache_from: if project.is_bake() { Vec::new() } else { project.cache_from.clone() },
+        cache_to: if project.is_bake() { Vec::new() } else { project.cache_to.clone() },
         output,
         bake: project.is_bake().then(|| (project.bake_files.clone(), project.bake_targets.clone())),
         push_after: project.push_after,
@@ -932,7 +1024,8 @@ pub(crate) async fn start_core(
         .find(|p| p.id == project_id)
         .cloned()
         .ok_or_else(|| "Project not found".to_string())?;
-    let prepared = prepare(&project, no_cache, pull).await?;
+    let remote_endpoint = state.remote_endpoint_active().await;
+    let prepared = prepare(&project, no_cache, pull, remote_endpoint).await?;
     let preview = match &prepared.bake {
         Some(_) => buildx::bake_preview(&bake_request_for(&prepared, String::new())),
         None => buildx::command_preview(&request_for(&prepared, String::new(), String::new())),
@@ -981,6 +1074,7 @@ pub(crate) async fn start_core(
                 steps: Vec::new(),
                 logs: VecDeque::new(),
                 cancel: Arc::new(AtomicBool::new(false)),
+                cancel_notify: Arc::new(tokio::sync::Notify::new()),
                 pid: None,
             },
         );
@@ -1053,16 +1147,16 @@ fn pump(sink: &Sink, state: &Arc<AppState>) {
             }
             a.run.status = RunStatus::Running;
             a.run.started_at = Some(now_ms());
-            started.push((a.run.clone(), a.prepared.clone(), a.cancel.clone()));
+            started.push((a.run.clone(), a.prepared.clone(), a.cancel.clone(), a.cancel_notify.clone()));
             room -= 1;
         }
     }
-    for (run, prepared, cancel) in started {
+    for (run, prepared, cancel, cancel_notify) in started {
         sink.emit("builder-run", &run);
         let sink = sink.clone();
         let state = state.clone();
         tokio::spawn(async move {
-            execute(sink, state, run, prepared, cancel).await;
+            execute(sink, state, run, prepared, cancel, cancel_notify).await;
         });
     }
 }
@@ -1084,6 +1178,7 @@ pub(crate) async fn cancel_core(app: Option<&AppHandle>, state: &Arc<AppState>, 
             return Err("That build is not running".to_string());
         };
         a.cancel.store(true, Ordering::Relaxed);
+        a.cancel_notify.notify_waiters();
         if a.run.status == RunStatus::Queued {
             g.queue.retain(|id| id != &run_id);
             g.active.remove(&run_id).map(|a| a.run)
@@ -1106,6 +1201,7 @@ pub fn cancel_all() {
     let g = INNER.lock().unwrap_or_else(|e| e.into_inner());
     for a in g.active.values() {
         a.cancel.store(true, Ordering::Relaxed);
+        a.cancel_notify.notify_waiters();
         if let Some(pid) = a.pid {
             // SAFETY: signalling a child process we spawned; a stale pid is
             // impossible while its Active entry exists (removed after reaping).
@@ -1143,7 +1239,14 @@ fn publish(sink: &Sink, run_id: &str, steps: Vec<BuildStepState>, logs: Vec<Buil
     sink.emit("builder-progress", ProgressEvent { run_id: run_id.to_string(), steps, logs });
 }
 
-async fn execute(sink: Sink, state: Arc<AppState>, mut run: BuildRun, prepared: Prepared, cancel: Arc<AtomicBool>) {
+async fn execute(
+    sink: Sink,
+    state: Arc<AppState>,
+    mut run: BuildRun,
+    prepared: Prepared,
+    cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
+) {
     let use_buildkit = {
         let st = state.clone();
         tokio::task::spawn_blocking(move || buildx_version(&st)).await.ok().flatten().is_some()
@@ -1151,7 +1254,7 @@ async fn execute(sink: Sink, state: Arc<AppState>, mut run: BuildRun, prepared: 
     let result = if use_buildkit {
         run.engine = "buildkit".into();
         set_engine(&run.id, "buildkit");
-        match run_buildkit(&sink, &state, &run.id, &prepared, &cancel).await {
+        match run_buildkit(&sink, &state, &run.id, &prepared, &cancel, &cancel_notify).await {
             Err(BuildFailure::Spawn(e)) if prepared.buildkit_only().is_none() => {
                 tracing::warn!("builder: buildx could not start ({e}); using the classic builder");
                 run.engine = "classic".into();
@@ -1280,13 +1383,14 @@ async fn run_buildkit(
     run_id: &str,
     prepared: &Prepared,
     cancel: &Arc<AtomicBool>,
+    cancel_notify: &Arc<tokio::sync::Notify>,
 ) -> Result<Option<String>, BuildFailure> {
+    let host = state.active_docker_host().await.map_err(BuildFailure::Build)?;
     let paths = state.engine.paths();
     let bin = crate::docker::engine::buildx_plugin(&paths);
     let cfg_dir = prepare_config_dir(state, run_id).await.map_err(BuildFailure::Spawn)?;
     let iidfile = cfg_dir.join("iid");
     let metafile = cfg_dir.join("metadata.json");
-    let host = format!("unix://{}", state.engine.socket().display());
 
     let mut cmd = tokio::process::Command::new(&bin);
     match &prepared.bake {
@@ -1314,16 +1418,29 @@ async fn run_buildkit(
             return Err(BuildFailure::Spawn(format!("{}: {e}", bin.display())));
         }
     };
-    set_pid(run_id, child.id());
+    let pid = child.id();
+    set_pid(run_id, pid);
     let stderr = child.stderr.take().expect("stderr piped");
     let mut lines = tokio::io::BufReader::new(stderr).lines();
     let mut tracker = StepTracker::default();
     let mut tick = tokio::time::interval(FLUSH_EVERY);
     let mut tail: VecDeque<String> = VecDeque::new();
+    let mut cancel_started = cancel.load(Ordering::Relaxed);
     let mut killed = false;
+    let mut kill_deadline: Option<tokio::time::Instant> = if cancel_started {
+        if let Some(p) = pid {
+            // SAFETY: `p` belongs to the live child we just spawned.
+            unsafe { libc::kill(p as i32, libc::SIGINT); }
+        }
+        Some(tokio::time::Instant::now() + Duration::from_secs(3))
+    } else {
+        None
+    };
+    let mut child_status: Option<std::io::Result<std::process::ExitStatus>> = None;
+    let mut stderr_eof = false;
     loop {
         tokio::select! {
-            line = lines.next_line() => match line {
+            line = lines.next_line(), if !stderr_eof => match line {
                 Ok(Some(l)) => {
                     if !l.starts_with('{') {
                         tail.push_back(l.clone());
@@ -1331,19 +1448,56 @@ async fn run_buildkit(
                     }
                     tracker.feed_line(&l);
                 }
-                _ => break,
+                _ => {
+                    stderr_eof = true;
+                    if child_status.is_some() {
+                        break;
+                    }
+                }
+            },
+            st = child.wait(), if child_status.is_none() => {
+                child_status = Some(st);
+                if !stderr_eof {
+                    let drain_until = tokio::time::Instant::now() + Duration::from_millis(100);
+                    while let Ok(Ok(Some(l))) = tokio::time::timeout_at(drain_until, lines.next_line()).await {
+                        if !l.starts_with('{') {
+                            tail.push_back(l.clone());
+                            if tail.len() > 20 { tail.pop_front(); }
+                        }
+                        tracker.feed_line(&l);
+                    }
+                }
+                break;
+            },
+            _ = cancel_notify.notified(), if !cancel_started => {
+                cancel_started = true;
+                if let Some(p) = pid {
+                    // SAFETY: `p` belongs to the live child we spawned and have not waited on yet.
+                    unsafe { libc::kill(p as i32, libc::SIGINT); }
+                }
+                kill_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+            },
+            _ = async {
+                if let Some(d) = kill_deadline {
+                    tokio::time::sleep_until(d).await;
+                }
+            }, if kill_deadline.is_some() && !killed => {
+                killed = true;
+                if let Some(p) = pid {
+                    // SAFETY: `p` belongs to the live child we spawned and have not waited on yet.
+                    unsafe { libc::kill(p as i32, libc::SIGKILL); }
+                }
             },
             _ = tick.tick() => {
-                if cancel.load(Ordering::Relaxed) && !killed {
-                    killed = true;
-                    let _ = child.start_kill();
-                }
                 let (s, l) = tracker.take_changes();
                 publish(sink, run_id, s, l);
             }
         }
     }
-    let status = child.wait().await;
+    let status = match child_status {
+        Some(st) => st,
+        None => child.wait().await,
+    };
     set_pid(run_id, None);
     tracker.flush_partial();
     let (s, l) = tracker.take_changes();
@@ -1501,9 +1655,18 @@ async fn post_actions(
         if cancel.load(Ordering::Relaxed) {
             return out;
         }
-        post_log(sink, &run.id, format!("[post] loading {first} into kind cluster {cluster}…"));
-        let r = crate::commands::kind::load_image_to_cluster_core(state, app, cluster.clone(), first.clone()).await;
-        record("kind", cluster, r, &mut out);
+        if state.remote_endpoint_active().await {
+            record(
+                "kind",
+                cluster,
+                Err("Loading into a local kind cluster is not supported when using a remote Docker endpoint".into()),
+                &mut out,
+            );
+        } else {
+            post_log(sink, &run.id, format!("[post] loading {first} into kind cluster {cluster}…"));
+            let r = crate::commands::kind::load_image_to_cluster_core(state, app, cluster.clone(), first.clone()).await;
+            record("kind", cluster, r, &mut out);
+        }
     }
     if let Some((file, service)) = &p.compose {
         let r = compose_attach_core(file, service, &first).await;
@@ -1786,6 +1949,8 @@ pub async fn builder_read_file(context_dir: String, path: String) -> Result<Cont
     }
 }
 
+static WRITE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Write a text file in the context. With `original`, refuse when the file
 /// changed on disk since it was read (or appeared, when `original` is "").
 #[tauri::command]
@@ -1805,12 +1970,21 @@ pub async fn builder_write_file(
             return Err(format!("{path} changed on disk since it was opened — reload it first"));
         }
     }
-    let tmp = full.with_extension("hsx2dock-tmp");
-    tokio::fs::write(&tmp, content.as_bytes()).await.map_err(|e| e.to_string())?;
+    let seq = WRITE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = full.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = full.with_file_name(format!(".{base}.{}.{seq}.hsx2dock-tmp", std::process::id()));
+    if let Err(e) = tokio::fs::write(&tmp, content.as_bytes()).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e.to_string());
+    }
     if let Ok(m) = tokio::fs::metadata(&full).await {
         let _ = tokio::fs::set_permissions(&tmp, m.permissions()).await;
     }
-    tokio::fs::rename(&tmp, &full).await.map_err(|e| e.to_string())
+    if let Err(e) = tokio::fs::rename(&tmp, &full).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1939,10 +2113,20 @@ fn watch_infos() -> Vec<WatchInfo> {
     v
 }
 
-/// Directories of a context to watch, skipping ignored ones and `.git`.
-fn watch_dirs(ctx: &Path, ignore: &crate::docker::client::DockerIgnore) -> (Vec<PathBuf>, bool) {
-    let mut out = vec![ctx.to_path_buf()];
-    let mut stack = vec![ctx.to_path_buf()];
+/// Directories of a subtree to watch, skipping ignored ones and `.git`, while
+/// always preserving parent directories of `dockerfile_rel`.
+fn collect_watch_dirs(
+    root: &Path,
+    ctx: &Path,
+    dockerfile_rel: &str,
+    ignore: &crate::docker::client::DockerIgnore,
+    limit: usize,
+) -> (Vec<PathBuf>, bool) {
+    if limit == 0 {
+        return (Vec::new(), true);
+    }
+    let mut out = vec![root.to_path_buf()];
+    let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&d) else { continue };
         for e in entries.flatten() {
@@ -1951,10 +2135,14 @@ fn watch_dirs(ctx: &Path, ignore: &crate::docker::client::DockerIgnore) -> (Vec<
             }
             let p = e.path();
             let rel = p.strip_prefix(ctx).unwrap_or(&p).to_string_lossy().replace('\\', "/");
-            if rel == ".git" || (ignore.excludes(&rel) && !ignore.may_reinclude_under(&rel)) {
+            let is_df_parent = !dockerfile_rel.is_empty() && dockerfile_rel.starts_with(&format!("{rel}/"));
+            if rel == ".git"
+                || rel.starts_with(".git/")
+                || (!is_df_parent && ignore.excludes(&rel) && !ignore.may_reinclude_under(&rel))
+            {
                 continue;
             }
-            if out.len() >= WATCH_DIR_LIMIT {
+            if out.len() >= limit {
                 return (out, true);
             }
             out.push(p.clone());
@@ -1962,6 +2150,13 @@ fn watch_dirs(ctx: &Path, ignore: &crate::docker::client::DockerIgnore) -> (Vec<
         }
     }
     (out, false)
+}
+
+/// Directories of a context to watch, skipping ignored ones and `.git`, while
+/// keeping parent directories of the project's Dockerfile.
+fn watch_dirs(ctx: &Path, dockerfile: &str, ignore: &crate::docker::client::DockerIgnore) -> (Vec<PathBuf>, bool) {
+    let df_rel = dockerfile.trim().trim_start_matches("./").replace('\\', "/");
+    collect_watch_dirs(ctx, ctx, &df_rel, ignore, WATCH_DIR_LIMIT)
 }
 
 /// Start, restart or stop context watchers to match the saved projects.
@@ -2005,12 +2200,13 @@ async fn watch_task(
 ) {
     use notify::{EventKind, RecursiveMode, Watcher};
     let ctx = PathBuf::from(&project.context_dir);
+    let df_rel = project.dockerfile.trim().trim_start_matches("./").replace('\\', "/");
     let set_err = |e: String| {
         tracing::warn!("builder watch {}: {e}", project.name);
         info.lock().unwrap_or_else(|e| e.into_inner()).error = Some(e);
     };
     let ignore_text = tokio::fs::read_to_string(ctx.join(".dockerignore")).await.ok();
-    let ignore = Arc::new(ignore_text.as_deref().map(crate::docker::client::DockerIgnore::parse).unwrap_or_default());
+    let mut ignore = Arc::new(ignore_text.as_deref().map(crate::docker::client::DockerIgnore::parse).unwrap_or_default());
     let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<notify::Event>();
     let mut watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(ev) = res {
@@ -2020,27 +2216,27 @@ async fn watch_task(
         Ok(w) => w,
         Err(e) => return set_err(format!("could not start a watcher: {e}")),
     };
-    let (dirs, partial) = {
-        let (c, i) = (ctx.clone(), ignore.clone());
-        tokio::task::spawn_blocking(move || watch_dirs(&c, &i)).await.unwrap_or_default()
+    let (dirs, mut partial) = {
+        let (c, d, i) = (ctx.clone(), df_rel.clone(), ignore.clone());
+        tokio::task::spawn_blocking(move || watch_dirs(&c, &d, &i)).await.unwrap_or_default()
     };
-    let mut watched = 0usize;
-    for d in &dirs {
-        if watcher.watch(d, RecursiveMode::NonRecursive).is_ok() {
-            watched += 1;
+    let mut watched: HashSet<PathBuf> = HashSet::new();
+    for d in dirs {
+        if watcher.watch(&d, RecursiveMode::NonRecursive).is_ok() {
+            watched.insert(d);
         }
     }
-    if watched == 0 {
+    if watched.is_empty() {
         return set_err(format!("cannot watch {}", ctx.display()));
     }
     {
         let mut i = info.lock().unwrap_or_else(|e| e.into_inner());
-        i.dirs = watched;
+        i.dirs = watched.len();
         i.partial = partial;
     }
     let debounce = Duration::from_millis(project.watch_debounce_ms.clamp(300, 60_000));
     let output_dest = PathBuf::from(&project.output_dest);
-    let keep = [project.dockerfile.trim_start_matches("./").to_string(), ".dockerignore".to_string()];
+    let keep = [df_rel.clone(), ".dockerignore".to_string()];
     let mut due: Option<tokio::time::Instant> = None;
     loop {
         let sleep_until = due.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600));
@@ -2051,10 +2247,54 @@ async fn watch_task(
                 if matches!(ev.kind, EventKind::Access(_) | EventKind::Modify(notify::event::ModifyKind::Metadata(_))) {
                     continue;
                 }
+                let dockerignore_touched = ev.paths.iter().any(|path| {
+                    path.strip_prefix(&ctx)
+                        .ok()
+                        .is_some_and(|r| r.to_string_lossy().replace('\\', "/") == ".dockerignore")
+                });
+                if dockerignore_touched {
+                    let next_text = tokio::fs::read_to_string(ctx.join(".dockerignore")).await.ok();
+                    ignore = Arc::new(next_text.as_deref().map(crate::docker::client::DockerIgnore::parse).unwrap_or_default());
+                    let (desired_vec, next_partial) = {
+                        let (c, d, i) = (ctx.clone(), df_rel.clone(), ignore.clone());
+                        tokio::task::spawn_blocking(move || watch_dirs(&c, &d, &i)).await.unwrap_or_default()
+                    };
+                    partial = next_partial;
+                    let desired: HashSet<PathBuf> = desired_vec.into_iter().collect();
+                    let stale: Vec<PathBuf> = watched.iter().filter(|w| !desired.contains(*w)).cloned().collect();
+                    for d in stale {
+                        let _ = watcher.unwatch(&d);
+                        watched.remove(&d);
+                    }
+                    for d in desired {
+                        if watched.len() >= WATCH_DIR_LIMIT {
+                            break;
+                        }
+                        if !watched.contains(&d) && watcher.watch(&d, RecursiveMode::NonRecursive).is_ok() {
+                            watched.insert(d);
+                        }
+                    }
+                    let mut i = info.lock().unwrap_or_else(|e| e.into_inner());
+                    i.dirs = watched.len();
+                    i.partial = partial;
+                }
+
                 let mut relevant = false;
                 for path in &ev.paths {
                     if *path == output_dest {
                         continue;
+                    }
+                    if matches!(ev.kind, EventKind::Remove(_)) || (watched.contains(path) && !path.is_dir()) {
+                        let gone: Vec<PathBuf> = watched
+                            .iter()
+                            .filter(|w| *w == path || (w.starts_with(path) && !w.is_dir()))
+                            .cloned()
+                            .collect();
+                        for g in gone {
+                            let _ = watcher.unwatch(&g);
+                            watched.remove(&g);
+                        }
+                        info.lock().unwrap_or_else(|e| e.into_inner()).dirs = watched.len();
                     }
                     let rel = path.strip_prefix(&ctx).unwrap_or(path).to_string_lossy().replace('\\', "/");
                     if rel == ".git" || rel.starts_with(".git/") || rel.ends_with(".hsx2dock-tmp") {
@@ -2064,10 +2304,34 @@ async fn watch_task(
                         continue;
                     }
                     relevant = true;
-                    if matches!(ev.kind, EventKind::Create(_)) && path.is_dir() && watched < WATCH_DIR_LIMIT
-                        && watcher.watch(path, RecursiveMode::NonRecursive).is_ok() {
-                        watched += 1;
-                        info.lock().unwrap_or_else(|e| e.into_inner()).dirs = watched;
+                    if matches!(
+                        ev.kind,
+                        EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+                    ) && path.is_dir()
+                        && watched.len() < WATCH_DIR_LIMIT
+                    {
+                        let (sub_dirs, hit_limit) = {
+                            let (p, c, d, i) = (path.clone(), ctx.clone(), df_rel.clone(), ignore.clone());
+                            let rem = WATCH_DIR_LIMIT.saturating_sub(watched.len());
+                            tokio::task::spawn_blocking(move || collect_watch_dirs(&p, &c, &d, &i, rem))
+                                .await
+                                .unwrap_or_default()
+                        };
+                        if hit_limit {
+                            partial = true;
+                        }
+                        for sd in sub_dirs {
+                            if watched.len() >= WATCH_DIR_LIMIT {
+                                partial = true;
+                                break;
+                            }
+                            if !watched.contains(&sd) && watcher.watch(&sd, RecursiveMode::NonRecursive).is_ok() {
+                                watched.insert(sd);
+                            }
+                        }
+                        let mut i = info.lock().unwrap_or_else(|e| e.into_inner());
+                        i.dirs = watched.len();
+                        i.partial = partial;
                     }
                 }
                 if relevant {

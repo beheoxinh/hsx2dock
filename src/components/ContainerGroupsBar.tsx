@@ -34,7 +34,7 @@ import {
   useReorderTarget,
 } from "./ContainerDragLayer";
 import { api } from "../lib/api";
-import { getContainerStore } from "../lib/containerStore";
+import { getContainerStore, useGroupAggregateStats } from "../lib/containerStore";
 import {
   clearGroup,
   isContainerBusy,
@@ -151,6 +151,16 @@ const persistedComposeGroup = (
 
 /** True for a saved entry that only carries a compose project's card order. */
 const isComposeOrderEntry = (g: ContainerGroup) => g.id.startsWith("compose:");
+
+/** Replaces a group entry in-place if present, or appends it when new. */
+function upsertGroupInPlace(
+  list: ContainerGroup[],
+  nextGroup: ContainerGroup
+): ContainerGroup[] {
+  const idx = list.findIndex((x) => x.id === nextGroup.id);
+  if (idx === -1) return [...list, nextGroup];
+  return list.map((x, i) => (i === idx ? nextGroup : x));
+}
 
 /**
  * A card inside a group: identical to a list card, but compact and draggable.
@@ -502,6 +512,7 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
       .filter(
         (g) =>
           !isComposeOrderEntry(g) ||
+          containers.length === 0 ||
           liveProjects.has(g.id.slice("compose:".length))
       )
       .map((g) =>
@@ -540,12 +551,11 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
     const project = g.id.slice("compose:".length);
     const existing = latest.find((x) => x.id === g.id);
     const nextAutoStart = !g.auto_start;
-    const others = latest.filter((x) => x.id !== g.id);
     try {
       const nextGroup = existing
         ? { ...existing, auto_start: nextAutoStart }
         : persistedComposeGroup(project, g.container_ids, nextAutoStart);
-      await saveAll([...others, nextGroup]);
+      await saveAll(upsertGroupInPlace(latest, nextGroup));
     } catch (e) {
       toast.error("Could not update auto-start", String(e));
     }
@@ -560,7 +570,6 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
     const latest = getContainerStore().groups;
     const nextAutoStart = !isolatedAutoStart;
     const existing = latest.find((x) => x.id === "__isolated__");
-    const others = latest.filter((x) => x.id !== "__isolated__");
     try {
       const nextGroup: ContainerGroup = existing
         ? { ...existing, auto_start: nextAutoStart }
@@ -570,7 +579,7 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
             container_ids: [],
             auto_start: nextAutoStart,
           };
-      await saveAll([...others, nextGroup]);
+      await saveAll(upsertGroupInPlace(latest, nextGroup));
     } catch (e) {
       toast.error("Could not update auto-start", String(e));
     }
@@ -740,10 +749,15 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
 
   /** Creates an empty group immediately — members are added by dragging. */
   const createGroup = async () => {
+    const latest = getContainerStore().groups;
     const base = "New group";
     let name = base;
     let n = 2;
-    const taken = new Set(userGroups.map((g) => g.name.trim().toLowerCase()));
+    const taken = new Set(
+      latest
+        .filter((g) => !isComposeOrderEntry(g) && g.id !== ISOLATED_GROUP_ID)
+        .map((g) => g.name.trim().toLowerCase())
+    );
     while (taken.has(name.toLowerCase())) name = `${base} ${n++}`;
     const next: ContainerGroup = {
       id: newId(),
@@ -753,7 +767,7 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
     };
     setSaving(true);
     try {
-      await saveAll([...groups, next]);
+      await saveAll([...latest, next]);
       setEditing({ id: next.id, name });
     } catch (e) {
       toast.error("Could not create group", String(e));
@@ -766,12 +780,13 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
   const commitRename = async () => {
     if (!editing) return;
     const name = editing.name.trim();
-    const current = groups.find((g) => g.id === editing.id);
+    const latest = getContainerStore().groups;
+    const current = latest.find((g) => g.id === editing.id);
     setEditing(null);
     if (!current || !name || name === current.name) return;
     try {
       await saveAll(
-        groups.map((x) => (x.id === current.id ? { ...x, name } : x))
+        latest.map((x) => (x.id === current.id ? { ...x, name } : x))
       );
     } catch (e) {
       toast.error("Could not rename group", String(e));
@@ -972,6 +987,8 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
     const startY = e.clientY;
     let active = false;
     let index: number | null = null;
+    let frame = 0;
+    let latestY = startY;
     const rects = () =>
       ids.map(
         (gid) =>
@@ -980,23 +997,38 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
             height: 0,
           }
       );
+    const updateHover = () => {
+      frame = 0;
+      if (!active) return;
+      const next = cardDropIndex(ids, rects(), latestY, id);
+      index = next;
+      setGroupDrag((cur) => (cur && cur.id === id && cur.index === next ? cur : { id, section, index: next }));
+    };
     const onMove = (ev: PointerEvent) => {
+      latestY = ev.clientY;
       if (!active) {
         if (Math.abs(ev.clientY - startY) < 5) return;
         active = true;
         document.body.style.cursor = "grabbing";
+        document.body.style.userSelect = "none";
       }
-      const next = cardDropIndex(ids, rects(), ev.clientY, id);
-      index = next;
-      setGroupDrag((cur) => (cur && cur.id === id && cur.index === next ? cur : { id, section, index: next }));
+      if (!frame) frame = requestAnimationFrame(updateHover);
     };
     const end = (commit: boolean) => {
+      if (frame) {
+        cancelAnimationFrame(frame);
+        frame = 0;
+      }
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
       window.removeEventListener("blur", onCancel);
       window.removeEventListener("keydown", onKey);
       document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      if (commit && active) {
+        index = cardDropIndex(ids, rects(), latestY, id);
+      }
       setGroupDrag(null);
       if (!commit || !active || index === null) return;
       const next = moveIdTo(ids, id, index);
@@ -1077,11 +1109,14 @@ export const ContainerGroupsBar: React.FC<ContainerGroupsBarProps> = ({
         try {
           // The synthetic compose group is persisted alongside real ones; it is
           // not shown as an editable card, it only carries the member order.
-          const others = latest.filter((g) => g.id !== ownId);
-          await saveAll([
-            ...others,
-            persistedComposeGroup(target.compose_project, nextIds),
-          ]);
+          const existing = latest.find((g) => g.id === ownId);
+          const autoStart = existing?.auto_start ?? current?.auto_start ?? false;
+          await saveAll(
+            upsertGroupInPlace(
+              latest,
+              persistedComposeGroup(target.compose_project, nextIds, autoStart)
+            )
+          );
         } catch (err) {
           toast.error("Could not reorder project", String(err));
         }
@@ -1374,6 +1409,53 @@ interface GroupCardProps {
 /** Where a dragged group card would land. */
 const GroupDropLine = () => <div className="h-0.5 bg-emerald-400/80 shadow-[0_0_8px] shadow-emerald-400/50" />;
 
+/**
+ * Live CPU/Mem/Disk pills for a GroupCard. Isolated in its own memoized child
+ * so 2s stats ticks only update these numbers rather than re-rendering the
+ * whole GroupCard and all its expanded MemberCards.
+ */
+const GroupStatsPills = React.memo<{
+  memberIds: readonly string[];
+  disk: number;
+  propAggregate?: { mem: number; cpu: number; disk: number };
+  statsMap?: Record<string, ContainerStats>;
+}>(function GroupStatsPills({ memberIds, disk, propAggregate, statsMap }) {
+  const liveAgg = useGroupAggregateStats(memberIds);
+  const agg = React.useMemo(() => {
+    if (propAggregate) return propAggregate;
+    if (statsMap) {
+      let mem = 0;
+      let cpu = 0;
+      for (const id of memberIds) {
+        const s = statsMap[id];
+        if (s) {
+          mem += s.mem_usage ?? 0;
+          cpu += s.cpu_percent ?? 0;
+        }
+      }
+      return { mem, cpu, disk };
+    }
+    return { mem: liveAgg.mem, cpu: liveAgg.cpu, disk };
+  }, [propAggregate, statsMap, memberIds, liveAgg.mem, liveAgg.cpu, disk]);
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 px-4 pb-2">
+      <span className="inline-flex items-center gap-1 rounded-lg border border-zinc-700/50 bg-zinc-800/60 px-2 py-0.5 font-mono text-[11px] text-emerald-300">
+        <Activity className="w-3 h-3 text-emerald-400" />
+        {formatBytes(agg.mem)}
+      </span>
+      <span className="inline-flex items-center gap-1 rounded-lg border border-zinc-700/50 bg-zinc-800/60 px-2 py-0.5 font-mono text-[11px] text-blue-300">
+        <Cpu className="w-3 h-3 text-blue-400" />
+        {agg.cpu.toFixed(1)}%
+      </span>
+      <span className="inline-flex items-center gap-1 rounded-lg border border-zinc-700/50 bg-zinc-800/60 px-2 py-0.5 font-mono text-[11px] text-amber-300">
+        <HardDrive className="w-3 h-3 text-amber-400" />
+        {formatBytes(agg.disk)}
+      </span>
+    </div>
+  );
+});
+
 const GroupCard = React.memo<GroupCardProps>(function GroupCard({
   group: g,
   members,
@@ -1411,21 +1493,15 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
   // Live progress of a start/stop pass on this group (backend events).
   const groupOp = useGroupOp(g.id);
   const busy = !!groupOp;
-  const aggregate = React.useMemo(() => {
-    if (propAggregate) return propAggregate;
-    let mem = 0;
-    let cpu = 0;
+  const orderedIds = React.useMemo(() => members.map((c) => c.id), [members]);
+  const aggregateDisk = React.useMemo(() => {
+    if (propAggregate) return propAggregate.disk;
     let disk = 0;
     for (const c of members) {
-      const s = statsMap?.[c.id];
-      if (s) {
-        mem += s.mem_usage ?? 0;
-        cpu += s.cpu_percent ?? 0;
-      }
       disk += sizesMap?.[c.id] ?? 0;
     }
-    return { mem, cpu, disk };
-  }, [propAggregate, members, statsMap, sizesMap]);
+    return disk;
+  }, [propAggregate, members, sizesMap]);
   const drop = useDropTarget(g.id);
   const hasMembers = members.length > 0;
   const running = members.filter((c) => c.state === "running").length;
@@ -1443,7 +1519,6 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
   // Members are read for reorder hit-testing, which the drag layer calls on
   // every pointermove — keep the accessors stable so they do not re-register.
   const stackRef = React.useRef<HTMLDivElement | null>(null);
-  const orderedIds = React.useMemo(() => members.map((c) => c.id), [members]);
   // A group of 100+ members mounted every card (with live stats) on open.
   // Render pages as the user scrolls; reorder hit-testing still sees the full
   // order, and a drop below the last mounted card lands before the next one.
@@ -1496,7 +1571,7 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
             <GripVertical className="w-4 h-4" />
           </button>
         )}
-        {hasMembers ? (
+        {hasMembers && editing === null ? (
           <button
             type="button"
             onClick={onToggle}
@@ -1520,13 +1595,16 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
             />
           </button>
         ) : (
-          /* Empty group: no chevron, no actions — just the name and the drop
-             zone below, which is the only thing it can do yet. */
+          /* Empty group or active inline rename: keep <input> outside any <button>. */
           <div className="flex min-w-0 flex-1 items-center gap-2">
-            <FolderTree className="w-4 h-4 shrink-0 text-indigo-400/70" />
+            {hasMembers ? (
+              <FolderOpen className="w-4 h-4 shrink-0 text-indigo-400" />
+            ) : (
+              <FolderTree className="w-4 h-4 shrink-0 text-indigo-400/70" />
+            )}
             <GroupName
               name={g.name}
-              countLabel="empty"
+              countLabel={hasMembers ? `${running}/${members.length} running` : "empty"}
               editing={editing}
               onChange={onRenameChange}
               onCommit={onRenameCommit}
@@ -1610,20 +1688,12 @@ const GroupCard = React.memo<GroupCardProps>(function GroupCard({
       </div>
 
       {hasMembers && (
-        <div className="flex flex-wrap items-center gap-1.5 px-4 pb-2">
-          <span className="inline-flex items-center gap-1 rounded-lg border border-zinc-700/50 bg-zinc-800/60 px-2 py-0.5 font-mono text-[11px] text-emerald-300">
-            <Activity className="w-3 h-3 text-emerald-400" />
-            {formatBytes(aggregate.mem)}
-          </span>
-          <span className="inline-flex items-center gap-1 rounded-lg border border-zinc-700/50 bg-zinc-800/60 px-2 py-0.5 font-mono text-[11px] text-blue-300">
-            <Cpu className="w-3 h-3 text-blue-400" />
-            {aggregate.cpu.toFixed(1)}%
-          </span>
-          <span className="inline-flex items-center gap-1 rounded-lg border border-zinc-700/50 bg-zinc-800/60 px-2 py-0.5 font-mono text-[11px] text-amber-300">
-            <HardDrive className="w-3 h-3 text-amber-400" />
-            {formatBytes(aggregate.disk)}
-          </span>
-        </div>
+        <GroupStatsPills
+          memberIds={orderedIds}
+          disk={aggregateDisk}
+          propAggregate={propAggregate}
+          statsMap={statsMap}
+        />
       )}
 
       <div className="px-4 pb-3">
@@ -1729,13 +1799,14 @@ const IsolatedCard: React.FC<IsolatedCardProps> = ({
   const groupOp = useGroupOp(ISOLATED_GROUP_ID);
   const hasMembers = isolated.length > 0;
   const running = isolated.filter((c) => c.state === "running").length;
+  const acceptsDrop = drop.isOver && drop.payload?.composeOwned !== true;
 
   return (
     <div
       ref={drop.ref}
       data-group-card="__isolated__"
       className={`rounded-2xl border bg-zinc-900/60 shadow-lg transition-colors duration-150 ${
-        drop.isOver && drop.payload?.composeOwned !== true
+        acceptsDrop
           ? "border-emerald-500/70 bg-emerald-500/5 ring-1 ring-emerald-500/40"
           : "border-zinc-800/80"
       }`}
@@ -1808,7 +1879,7 @@ const IsolatedCard: React.FC<IsolatedCardProps> = ({
             )}
           </div>
         ) : (
-          <DropZone isOver={drop.isOver}>
+          <DropZone isOver={acceptsDrop}>
             <p className="text-xs text-zinc-500">
               {hasMembers
                 ? "Expand to see the containers that are not in any group"

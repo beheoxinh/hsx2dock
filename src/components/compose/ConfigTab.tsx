@@ -3,6 +3,7 @@ import { AlertTriangle, CheckCircle2, FileDiff, Loader2, Play, RefreshCw, Rotate
 import { Button } from "../ui/Button";
 import { useToast } from "../ui/Toast";
 import { api } from "../../lib/api";
+import { clearEditorDraft, saveEditorDraft, takeEditorDraft } from "../../lib/composeStore";
 import { diffCounts, diffLines, withContext } from "../../lib/textDiff";
 import { locateComposeError } from "../../lib/yamlLocate";
 import { cn } from "../../lib/utils";
@@ -46,6 +47,10 @@ export const ConfigTab: React.FC<{
   const originalRef = useRef<string | null>(null);
   const diskRef = useRef<string | null>(null);
 
+  const draftKey = `config:${filePath}`;
+  const draftKeyRef = useRef(draftKey);
+  draftKeyRef.current = draftKey;
+
   const applyLoaded = useCallback((text: string) => {
     draftRef.current = text;
     originalRef.current = text;
@@ -54,16 +59,29 @@ export const ConfigTab: React.FC<{
     setDraft(text);
     setValidation(null);
     setDiskConflict(null);
+    clearEditorDraft(draftKeyRef.current);
   }, []);
 
   const load = useCallback(async () => {
     try {
-      applyLoaded(await api.composeReadFile(filePath));
+      const disk = await api.composeReadFile(filePath);
+      const saved = takeEditorDraft(draftKey);
+      if (saved && saved.draft !== saved.original) {
+        draftRef.current = saved.draft;
+        originalRef.current = saved.original ?? disk;
+        diskRef.current = disk;
+        setOriginal(saved.original ?? disk);
+        setDraft(saved.draft);
+        setValidation(null);
+        setDiskConflict(saved.original !== null && disk !== saved.original ? disk : null);
+      } else {
+        applyLoaded(disk);
+      }
       setLoadError(null);
     } catch (e) {
       setLoadError(String(e));
     }
-  }, [filePath, applyLoaded]);
+  }, [filePath, draftKey, applyLoaded]);
 
   useEffect(() => {
     void load();
@@ -134,8 +152,32 @@ export const ConfigTab: React.FC<{
   const dirty = original !== null && draft !== original;
   useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
 
-  const diff = useMemo(() => (dirty && original !== null ? diffLines(original, draft) : []), [dirty, original, draft]);
-  const counts = diffCounts(diff);
+  // Dirty-state unmount guard: warn on page unload, preserve unsaved draft
+  // across accidental component unmounts, and clear parent dirty state.
+  useEffect(() => {
+    if (!dirty) return;
+    const onUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onUnload);
+    return () => window.removeEventListener("beforeunload", onUnload);
+  }, [dirty]);
+
+  useEffect(() => {
+    return () => {
+      if (originalRef.current !== null && draftRef.current !== originalRef.current) {
+        saveEditorDraft(draftKeyRef.current, draftRef.current, originalRef.current);
+      }
+      onDirtyChange(false);
+    };
+  }, [onDirtyChange]);
+
+  const diff = useMemo(
+    () => (showDiff && dirty && original !== null ? diffLines(original, draft) : []),
+    [showDiff, dirty, original, draft]
+  );
+  const counts = useMemo(() => (showDiff && dirty ? diffCounts(diff) : null), [showDiff, dirty, diff]);
   const stale = validation !== null && validation.text !== draft;
 
   const validate = async (): Promise<ComposeValidation | null> => {
@@ -210,11 +252,12 @@ export const ConfigTab: React.FC<{
   return (
     <div className="flex h-full min-h-0 flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
-        <Button size="sm" variant="outline" onClick={() => void validate()} disabled={checking}>
+        <Button className="rounded-none" size="sm" variant="outline" onClick={() => void validate()} disabled={checking}>
           {checking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
           Validate
         </Button>
         <Button
+          className="rounded-none"
           size="sm"
           variant={showDiff ? "secondary" : "outline"}
           onClick={() => setShowDiff((v) => !v)}
@@ -223,30 +266,34 @@ export const ConfigTab: React.FC<{
         >
           <FileDiff className="h-3.5 w-3.5" />
           Diff
-          {dirty && (
+          {counts && (
             <span className="font-mono text-[10px]">
               <span className="text-emerald-400">+{counts.added}</span> <span className="text-rose-400">−{counts.removed}</span>
             </span>
           )}
         </Button>
         <Button
+          className="rounded-none"
           size="sm"
           variant="ghost"
-          onClick={() => onEdit(original)}
+          onClick={() => {
+            clearEditorDraft(draftKey);
+            onEdit(original);
+          }}
           disabled={!dirty}
           title="Discard unsaved changes"
         >
           <RotateCcw className="h-3.5 w-3.5" /> Revert
         </Button>
-        <Button size="sm" variant="ghost" onClick={() => void load()} disabled={dirty} title={dirty ? "Revert first" : "Reload from disk"}>
+        <Button className="rounded-none" size="sm" variant="ghost" onClick={() => void load()} disabled={dirty} title={dirty ? "Revert first" : "Reload from disk"}>
           <RefreshCw className="h-3.5 w-3.5" /> Reload
         </Button>
         <div className="ml-auto flex gap-2">
-          <Button size="sm" onClick={() => void save(false)} disabled={!dirty || saving}>
+          <Button className="rounded-none" size="sm" onClick={() => void save(false)} disabled={!dirty || saving}>
             {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
             Save
           </Button>
-          <Button size="sm" variant="primary" onClick={() => void save(true)} disabled={!dirty || saving || busy} title="Save, then docker compose up -d">
+          <Button className="rounded-none" size="sm" variant="primary" onClick={() => void save(true)} disabled={!dirty || saving || busy} title="Save, then docker compose up -d">
             <Play className="h-3.5 w-3.5" />
             Save &amp; apply
           </Button>
@@ -258,6 +305,7 @@ export const ConfigTab: React.FC<{
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
           <span className="mr-auto">File changed on disk. Your unsaved edits are kept until you choose.</span>
           <Button
+            className="rounded-none"
             size="sm"
             variant="outline"
             title="Replace your unsaved edits with the text now on disk"
@@ -269,6 +317,7 @@ export const ConfigTab: React.FC<{
             Reload (discard mine)
           </Button>
           <Button
+            className="rounded-none"
             size="sm"
             variant="outline"
             title="Keep your edits. The disk text becomes the save baseline, so the next Save overwrites it"

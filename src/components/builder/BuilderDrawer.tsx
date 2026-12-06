@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FileCog, FolderOpen, History, ListTree, Hammer, Square, X, RotateCw } from "lucide-react";
 import { Button } from "../ui/Button";
+import { useModal } from "../ui/ModalContext";
 import { IconAction, InfoCell } from "../compose/composeUi";
 import { useToast } from "../ui/Toast";
 import { api } from "../../lib/api";
@@ -44,12 +45,56 @@ export const BuilderDrawer: React.FC<BuilderDrawerProps> = ({
   onCancel,
 }) => {
   const toast = useToast();
+  const modal = useModal();
   const [tab, setTab] = useState<BuilderDrawerTab>(initialTab);
   const [pickedRunId, setPickedRunId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [filesDirty, setFilesDirty] = useState(false);
+  const confirmingRef = useRef(false);
   const runs = useBuilderSelector((s) => s.runs);
   const remote = isRemoteContext(p.context_dir);
   const visibleTabs = TABS.filter((t) => !(t.localOnly && remote));
+
+  const confirmLeaveFiles = useCallback(async (): Promise<boolean> => {
+    if (tab !== "files" || !filesDirty) return true;
+    if (confirmingRef.current) return false;
+    confirmingRef.current = true;
+    try {
+      return await modal.showConfirm(
+        "You have unsaved changes in Files. Discard them?",
+        "Unsaved changes",
+        "warning"
+      );
+    } finally {
+      confirmingRef.current = false;
+    }
+  }, [tab, filesDirty, modal]);
+
+  const requestClose = useCallback(async () => {
+    if (!(await confirmLeaveFiles())) return;
+    onClose();
+  }, [confirmLeaveFiles, onClose]);
+
+  const requestTab = useCallback(
+    async (next: BuilderDrawerTab) => {
+      if (next === tab) return;
+      if (!(await confirmLeaveFiles())) return;
+      if (tab === "files") setFilesDirty(false);
+      setTab(next);
+    },
+    [tab, confirmLeaveFiles]
+  );
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        void requestClose();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [requestClose]);
 
   // This project's runs, newest first.
   const projectRuns = useMemo(
@@ -78,12 +123,13 @@ export const BuilderDrawer: React.FC<BuilderDrawerProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={() => void requestClose()}>
       <aside
         role="dialog"
+        aria-modal="true"
         aria-label={`Build project ${p.name}`}
         onClick={(e) => e.stopPropagation()}
-        className="flex h-full w-[min(1120px,94vw)] flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl"
+        className="flex h-full w-[min(1120px,94vw)] flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl rounded-none"
       >
         {/* Header */}
         <div className="border-b border-zinc-800 px-5 py-3">
@@ -102,7 +148,7 @@ export const BuilderDrawer: React.FC<BuilderDrawerProps> = ({
               </p>
             </div>
             <div className="flex shrink-0 items-center gap-1">
-              <IconAction title="Close (Esc)" onClick={onClose}>
+              <IconAction title="Close (Esc)" onClick={() => void requestClose()}>
                 <X className="h-4 w-4" />
               </IconAction>
             </div>
@@ -130,7 +176,7 @@ export const BuilderDrawer: React.FC<BuilderDrawerProps> = ({
               type="button"
               role="tab"
               aria-selected={tab === t.key}
-              onClick={() => setTab(t.key)}
+              onClick={() => void requestTab(t.key)}
               className={cn(
                 "flex items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-xs",
                 tab === t.key ? "border-indigo-500 text-white" : "border-transparent text-zinc-400 hover:text-zinc-200"
@@ -182,7 +228,7 @@ export const BuilderDrawer: React.FC<BuilderDrawerProps> = ({
               }}
             />
           )}
-          {tab === "files" && !remote && <FilesTab key={p.id} project={p} />}
+          {tab === "files" && !remote && <FilesTab key={p.id} project={p} onDirtyChange={setFilesDirty} />}
           {tab === "config" && (
             <ProjectForm
               key={p.updated_at}

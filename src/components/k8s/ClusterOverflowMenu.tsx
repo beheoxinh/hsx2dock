@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { cn } from "../../lib/utils";
 
 export interface OverflowItem {
@@ -36,18 +36,30 @@ export const ClusterOverflowMenu: React.FC<ClusterOverflowMenuProps> = ({
   icon,
 }) => {
   const [open, setOpen] = useState(false);
+  const [flipUp, setFlipUp] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuId = useId();
 
   const setOpenState = (next: boolean) => {
+    if (!next) setFlipUp(false);
     setOpen(next);
     onOpenChange?.(next);
   };
 
   const enabledItems = (): HTMLButtonElement[] =>
     Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []);
+
+  // Flip upward if opening downward overflows the viewport and there is room above.
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current || !menuRef.current) return;
+    const triggerRect = triggerRef.current.getBoundingClientRect();
+    const menuHeight = menuRef.current.offsetHeight;
+    const spaceBelow = window.innerHeight - triggerRect.bottom;
+    const spaceAbove = triggerRect.top;
+    setFlipUp(spaceBelow < menuHeight + 8 && spaceAbove > spaceBelow);
+  }, [open]);
 
   // Focus the first item on open.
   useEffect(() => {
@@ -116,7 +128,7 @@ export const ClusterOverflowMenu: React.FC<ClusterOverflowMenuProps> = ({
         disabled={disabled}
         onClick={() => setOpenState(!open)}
         onKeyDown={onTriggerKeyDown}
-        className="inline-flex items-center justify-center h-8 w-8 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800/60 outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 disabled:pointer-events-none"
+        className="inline-flex items-center justify-center h-8 w-8 rounded-none text-zinc-400 hover:text-white hover:bg-zinc-800/60 outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 disabled:pointer-events-none"
       >
         {icon}
       </button>
@@ -127,7 +139,10 @@ export const ClusterOverflowMenu: React.FC<ClusterOverflowMenuProps> = ({
           role="menu"
           aria-label={label}
           onKeyDown={onMenuKeyDown}
-          className="absolute right-0 top-full mt-1 z-40 w-60 rounded-xl border border-zinc-800 bg-zinc-900 shadow-2xl py-1"
+          className={cn(
+            "absolute right-0 z-50 w-60 rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl py-1",
+            flipUp ? "bottom-full mb-1" : "top-full mt-1"
+          )}
         >
           {items.map((item) => (
             <React.Fragment key={item.key}>

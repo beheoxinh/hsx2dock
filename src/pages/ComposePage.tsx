@@ -5,7 +5,7 @@ import { useToast } from "../components/ui/Toast";
 import { EngineGate } from "../components/ui/EngineGate";
 import { ComposeProjectCard } from "../components/compose/ComposeProjectCard";
 import { ComposeDrawer } from "../components/compose/ComposeDrawer";
-import { ComposeProgressPanel, type ComposeOp } from "../components/compose/ComposeProgressPanel";
+import { ComposeProgressPanel } from "../components/compose/ComposeProgressPanel";
 import {
   AddProjectDialog,
   AlertsDialog,
@@ -18,16 +18,24 @@ import {
 } from "../components/compose/ComposeDialogs";
 import { NewProjectDialog } from "../components/compose/NewProjectDialog";
 import { inputClass } from "../components/compose/composeUi";
-import { useOpLineBatcher } from "../hooks/useOpLineBatcher";
 import { useStableCallback } from "../hooks/useStableCallback";
 import { api, disposeListener, events } from "../lib/api";
 import { useContainerStore } from "../lib/containerStore";
+import {
+  beginWatchOp,
+  clearFinishedComposeOps,
+  dismissComposeOp,
+  failComposeOp,
+  isProjectBusy,
+  runComposeOp,
+  subscribeComposeWatchEnded,
+  useComposeStore,
+} from "../lib/composeStore";
 import { alertsFor, clearAlerts, mergeAlerts, ALERT_KIND_LABEL } from "../lib/composeAlerts";
 import { historyOf, pruneHistory, recordSample } from "../lib/composeHistory";
 import { pickStats, projectUsage, type ProjectUsage } from "../lib/composeStats";
 import {
   filterProjects,
-  newOpId,
   projectStatus,
   sortProjects,
   type ComposeServiceRow,
@@ -57,10 +65,10 @@ interface ComposePageProps {
 const POLL_MS = 30000;
 /** Docker events arrive in bursts (one per container); one reload covers a burst. */
 const EVENT_DEBOUNCE_MS = 600;
+/** Upper bound so continuous container events never starve project list refreshes. */
+const EVENT_MAX_WAIT_MS = 2000;
 /** Image checks are spaced out so a page visit does not fire one registry request per project at once. */
 const UPDATE_STAGGER_MS = 800;
-/** Operations kept in the progress panel; running ones are never dropped. */
-const MAX_OPS = 20;
 
 const STATUS_FILTERS: { key: ComposeStatusFilter; label: string }[] = [
   { key: "all", label: "All" },
@@ -73,15 +81,8 @@ const STATUS_FILTERS: { key: ComposeStatusFilter; label: string }[] = [
 /** Shared empty list so cards without updates keep the same prop identity. */
 const NO_UPDATES: ComposeImageUpdate[] = [];
 
-/** Stable identity of a project row; also the key of its sparkline history. */
-const projectKey = (p: ComposeProjectInfo) => `${p.name}|${p.path}`;
-
-/** Appends an op, dropping the oldest finished ones first when over the cap. */
-function pushOp(prev: ComposeOp[], op: ComposeOp): ComposeOp[] {
-  const extra = prev.length + 1 - MAX_OPS;
-  const kept = extra > 0 ? prev.filter((o, i) => i >= extra || o.status === "running") : prev;
-  return [...kept, op];
-}
+/** Stable identity of a project row; keyed by canonical path when available. */
+const projectKey = (p: ComposeProjectInfo) => (p.path ? p.path.replace(/\/+$/, "") : `name:${p.name}`);
 
 /** Project name of a compose file: its folder, which is also the compose project name. */
 function folderName(filePath: string): string {
@@ -102,8 +103,8 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<ComposeStatusFilter>("all");
   const [sortKey, setSortKey] = useState<ComposeSortKey>("status");
-  const [busy, setBusy] = useState<Set<string>>(new Set());
-  const [ops, setOps] = useState<ComposeOp[]>([]);
+  const ops = useComposeStore((s) => s.ops);
+  const busyCounts = useComposeStore((s) => s.busyCounts);
   const [selected, setSelected] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -116,12 +117,11 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
   const [alerts, setAlerts] = useState<ComposeAlert[]>([]);
   /** Registry check results per compose file path. */
   const [updates, setUpdates] = useState<Record<string, ComposeImageUpdate[]>>({});
-  // Progress lines are applied once per frame (see the hook).
-  const pushOpLine = useOpLineBatcher(setOps);
   const engineUp = daemonState === "Running";
   const loadSeq = useRef(0);
   const projectsRef = useRef<ComposeProjectInfo[]>([]);
   const refreshTimer = useRef<number | null>(null);
+  const refreshDeadline = useRef<number | null>(null);
   // Paths already image-checked during this page visit (one check per project per visit).
   const checkedUpdates = useRef(new Set<string>());
   const updateTimers = useRef<number[]>([]);
@@ -171,13 +171,19 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
     return () => window.clearInterval(t);
   }, [engineUp, load]);
 
-  // Container events drive the refresh; the debounce folds a burst into one reload.
+  // Container events drive the refresh; debounce with maxWait folds bursts without starving.
   const scheduleRefresh = useCallback(() => {
+    const now = Date.now();
+    if (refreshDeadline.current === null) {
+      refreshDeadline.current = now + EVENT_MAX_WAIT_MS;
+    }
+    const delay = Math.min(EVENT_DEBOUNCE_MS, Math.max(0, refreshDeadline.current - now));
     if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
     refreshTimer.current = window.setTimeout(() => {
       refreshTimer.current = null;
+      refreshDeadline.current = null;
       if (alive.current) void load();
-    }, EVENT_DEBOUNCE_MS);
+    }, delay);
   }, [load]);
 
   useEffect(() => {
@@ -196,7 +202,6 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
         setStats(all);
       })
     );
-    const offProgress = disposeListener(events.onComposeProgress(({ op_id, line }) => pushOpLine(op_id, line)));
     const offEvent = disposeListener(events.onComposeEvent(() => scheduleRefresh()));
     const offAlert = disposeListener(
       events.onComposeAlert((a) => {
@@ -204,36 +209,32 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
         toast.error(`${a.project}/${a.service}: ${ALERT_KIND_LABEL[a.kind] ?? a.kind}`, a.message);
       })
     );
-    const offWatch = disposeListener(
-      events.onComposeWatchEnded((e) => {
-        // A watch ends with its own op id; a non-zero exit is a failure, a stop from the menu is not.
-        const failed = e.code !== null && e.code !== 0;
-        setOps((prev) =>
-          prev.map((o) =>
-            o.id === e.op_id
-              ? {
-                  ...o,
-                  status: failed ? "error" : "ok",
-                  error: failed ? `Watch exited with code ${e.code}` : undefined,
-                  finished: Date.now(),
-                }
-              : o
-          )
-        );
-        if (failed) toast.error("Watch stopped with an error", `exit code ${e.code}`);
-        else toast.info("Watch stopped");
-        void load();
+    const offWatch = subscribeComposeWatchEnded((e) => {
+      const failed = e.code !== null && e.code !== 0;
+      if (failed) toast.error("Watch stopped with an error", `exit code ${e.code}`);
+      else toast.info("Watch stopped");
+      void load();
+    });
+    const offEndpoint = disposeListener(
+      events.onEndpointChanged(() => {
+        checkedUpdates.current.clear();
+        setUpdates({});
+        setAlerts([]);
+        setSelected(null);
+        void load(true);
       })
     );
     return () => {
       offStats();
-      offProgress();
       offEvent();
       offAlert();
       offWatch();
+      offEndpoint();
       if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
+      refreshTimer.current = null;
+      refreshDeadline.current = null;
     };
-  }, [load, scheduleRefresh, toast, pushOpLine]);
+  }, [load, scheduleRefresh, toast]);
 
   // Alerts raised before the page opened: seeded once, merged with live ones.
   useEffect(() => {
@@ -288,32 +289,26 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
    */
   const runOp = useCallback(
     async (project: string, title: string, fn: (opId: string) => Promise<unknown>) => {
-      const id = newOpId();
-      setOps((prev) => pushOp(prev, { id, project, title, status: "running", lines: [], started: Date.now() }));
-      setBusy((prev) => new Set(prev).add(project));
-      try {
-        await fn(id);
-        setOps((prev) => prev.map((o) => (o.id === id ? { ...o, status: "ok", finished: Date.now() } : o)));
-      } catch (e) {
-        const error = String(e);
-        setOps((prev) =>
-          prev.map((o) => (o.id === id ? { ...o, status: "error", error, finished: Date.now() } : o))
-        );
-        toast.error(`${title} failed`, error.length > 300 ? `${error.slice(0, 300)}…` : error);
-      } finally {
-        setBusy((prev) => {
-          const next = new Set(prev);
-          next.delete(project);
-          return next;
-        });
-        void load();
+      const res = await runComposeOp(project, title, fn);
+      if (!res.ok) {
+        toast.error(`${title} failed`, res.error.length > 300 ? `${res.error.slice(0, 300)}…` : res.error);
       }
+      void load();
     },
     [load, toast]
   );
 
-  const up = (p: ComposeProjectInfo, options?: ComposeUpOptions) =>
-    runOp(p.name, options ? `Up ${p.name} (options)` : `Up ${p.name}`, (opId) => api.composeUp(p.path, options, opId));
+  const projectAction = (p: ComposeProjectInfo, action: "start" | "stop" | "restart") =>
+    runOp(p.name, `${action[0].toUpperCase()}${action.slice(1)} ${p.name}`, (opId) => api.composeProjectAction(p.name, action, opId));
+
+  const up = (p: ComposeProjectInfo, options?: ComposeUpOptions) => {
+    if (!options && (!p.path || p.config_error)) {
+      return projectAction(p, "start");
+    }
+    return runOp(p.name, options ? `Up ${p.name} (options)` : `Up ${p.name}`, (opId) =>
+      api.composeUp(p.path, options, opId)
+    );
+  };
 
   /** Pulls images; after a successful pull the update badge is re-checked without the registry cache. */
   const pull = (p: ComposeProjectInfo, options: ComposePullOptions, title: string) =>
@@ -321,9 +316,6 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
       await api.composePull(p.path, options, opId);
       void refreshUpdates(p.path, true);
     });
-
-  const projectAction = (p: ComposeProjectInfo, action: "start" | "stop" | "restart") =>
-    runOp(p.name, `${action[0].toUpperCase()}${action.slice(1)} ${p.name}`, (opId) => api.composeProjectAction(p.name, action, opId));
 
   const down = (p: ComposeProjectInfo, options: ComposeDownOptions) =>
     runOp(p.name, `Down ${p.name}`, (opId) =>
@@ -342,16 +334,13 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
    * panel as a running op; the `compose-watch-ended` event closes it.
    */
   const startWatch = async (p: ComposeProjectInfo) => {
-    const id = newOpId();
-    setOps((prev) => pushOp(prev, { id, project: p.name, title: `Watch ${p.name}`, status: "running", lines: [], started: Date.now() }));
+    const id = beginWatchOp(p.name, `Watch ${p.name}`);
     try {
       await api.composeWatchStart(p.path, id);
       toast.success("Watch started", p.name);
       void load();
     } catch (e) {
-      setOps((prev) =>
-        prev.map((o) => (o.id === id ? { ...o, status: "error", error: String(e), finished: Date.now() } : o))
-      );
+      failComposeOp(id, String(e));
       toast.error("Watch did not start", String(e));
     }
   };
@@ -507,7 +496,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
                 disabled={f.key !== "all" && counts[f.key] === 0 && statusFilter !== f.key}
                 aria-pressed={statusFilter === f.key}
                 className={cn(
-                  "flex items-center gap-1.5 px-2.5 py-1.5 text-xs disabled:opacity-40",
+                  "flex items-center gap-1.5 rounded-none px-2.5 py-1.5 text-xs disabled:opacity-40",
                   i > 0 && "border-l border-zinc-700",
                   statusFilter === f.key ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
                 )}
@@ -582,7 +571,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
               <ComposeProjectCard
                 key={key}
                 project={p}
-                busy={busy.has(p.name)}
+                busy={isProjectBusy(busyCounts, p.name)}
                 cpu={u?.cpu ?? 0}
                 mem={u?.mem ?? 0}
                 sampled={u?.sampled ?? 0}
@@ -622,7 +611,7 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
           project={selectedProject}
           stats={drawerStats}
           routes={gatewayRoutes}
-          busy={busy.has(selectedProject.name)}
+          busy={isProjectBusy(busyCounts, selectedProject.name)}
           onClose={() => setSelected(null)}
           onUp={() => void up(selectedProject)}
           onUpOptions={() => setUpFor(selectedProject)}
@@ -715,8 +704,8 @@ export const ComposePage: React.FC<ComposePageProps> = ({ daemonState = "Running
 
       <ComposeProgressPanel
         ops={ops}
-        onDismiss={(id) => setOps((prev) => prev.filter((o) => o.id !== id))}
-        onClear={() => setOps((prev) => prev.filter((o) => o.status === "running"))}
+        onDismiss={dismissComposeOp}
+        onClear={clearFinishedComposeOps}
       />
     </div>
   );

@@ -1,7 +1,7 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import { primeContainerStore, setGatewayRoutes } from "../lib/containerStore";
 import { joinArgs, splitArgs } from "../lib/shellArgs";
-import { motion, AnimatePresence } from "framer-motion";
+import { portSpecHasEphemeral } from "../lib/portExposure";
 import {
   X,
   Plus,
@@ -13,8 +13,11 @@ import {
   ChevronUp,
   Globe,
   ShieldCheck,
+  AlertTriangle,
 } from "lucide-react";
 import { Button } from "../components/ui/Button";
+import { ModalShell } from "../components/ui/ModalShell";
+import { useModal } from "../components/ui/ModalContext";
 import { useToast } from "../components/ui/Toast";
 import { api } from "../lib/api";
 import type {
@@ -23,6 +26,7 @@ import type {
   EnvVar,
   VolumeMount,
   ContainerDetails,
+  GatewayRoute,
 } from "../types";
 
 export interface EditContainerTarget {
@@ -47,6 +51,26 @@ function containerNameFor(image: string): string {
   return last.split(":")[0].toLowerCase().replace(/[^a-z0-9_.-]/g, "-");
 }
 
+/** Returns the first valid published TCP host port (`1..65535`), or null. */
+function firstValidTcpHostPort(ports: PortMapping[]): string | null {
+  for (const p of ports) {
+    if ((p.container_port ?? "").trim() === "") continue;
+    const proto = (p.protocol ?? "tcp").trim().toLowerCase() || "tcp";
+    if (proto !== "tcp") continue;
+    const hp = (p.host_port ?? "").trim();
+    if (!/^\d+$/.test(hp)) continue;
+    const n = Number.parseInt(hp, 10);
+    if (n >= 1 && n <= 65535) return String(n);
+  }
+  return null;
+}
+
+function normalizeGatewayPath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+}
+
 export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
   isOpen,
   editTarget = null,
@@ -55,6 +79,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
   onSuccess,
 }) => {
   const toast = useToast();
+  const modal = useModal();
   const isEdit = !!editTarget;
 
   // Hot fields (always visible)
@@ -95,6 +120,9 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
   // UI state
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [confirmingRecreate, setConfirmingRecreate] = useState(false);
+  const [isLocalEngine, setIsLocalEngine] = useState(true);
+  const initialGatewayRouteRef = useRef<GatewayRoute | null>(null);
 
   // Determine if advanced/recreate-required parameters have changed compared to original inspect details
   const hasAdvancedChanged = useMemo(() => {
@@ -159,6 +187,16 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
   useEffect(() => {
     if (!isOpen) return;
 
+    let alive = true;
+    api
+      .getActiveEndpoint()
+      .then((ep) => {
+        if (alive) setIsLocalEngine(!ep || ep.kind === "local" || ep.id === "local");
+      })
+      .catch(() => {
+        if (alive) setIsLocalEngine(true);
+      });
+
     if (editTarget) {
       const d = editTarget.details;
       setImage(d.image || "");
@@ -222,9 +260,12 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
       setNetwork(d.network || "");
 
       // Load existing gateway route if container has one
+      initialGatewayRouteRef.current = null;
       const cName = d.name.replace(/^\//, "");
       api.listGatewayRoutes().then((routes) => {
-        const found = routes.find((r) => r.container_name === cName);
+        if (!alive) return;
+        const found = routes.find((r) => r.container_name === cName) ?? null;
+        initialGatewayRouteRef.current = found;
         if (found) {
           setEnableGateway(true);
           const dom = found.domain;
@@ -255,12 +296,15 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
           setGatewayPath("");
           setGatewayStripPrefix(false);
         }
-      }).catch(console.error);
+      }).catch((err) => {
+        if (alive) toast.error("Failed to load gateway routes", String(err));
+      });
 
       // Default collapsed when opened
       setShowAdvanced(false);
     } else {
       // New container defaults
+      initialGatewayRouteRef.current = null;
       setImage(initialImage);
       setName(containerNameFor(initialImage));
       setRestartPolicy("unless-stopped");
@@ -281,7 +325,28 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
       setGatewayStripPrefix(false);
       setShowAdvanced(false);
     }
+    return () => {
+      alive = false;
+    };
   }, [isOpen, editTarget, initialImage]);
+
+  const validGatewayTcpPort = useMemo(
+    () => firstValidTcpHostPort(ports),
+    [ports]
+  );
+
+  const portWarnings = useMemo(() => {
+    if (!isLocalEngine) return { hasEmptyHostPort: false, hasEphemeralHostPort: false };
+    let hasEmptyHostPort = false;
+    let hasEphemeralHostPort = false;
+    for (const p of ports) {
+      if ((p.container_port ?? "").trim() === "") continue;
+      const hp = (p.host_port ?? "").trim();
+      if (hp === "") hasEmptyHostPort = true;
+      else if (portSpecHasEphemeral(hp)) hasEphemeralHostPort = true;
+    }
+    return { hasEmptyHostPort, hasEphemeralHostPort };
+  }, [isLocalEngine, ports]);
 
   if (!isOpen) return null;
 
@@ -322,19 +387,68 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
       return;
     }
 
+    const activePorts = ports.filter((p) => p.container_port.trim() !== "");
+    const gatewayPort = firstValidTcpHostPort(activePorts);
+    const cleanDomain = effectiveGatewayDomain.toLowerCase();
+    const normGatewayPath = normalizeGatewayPath(gatewayPath);
+
+    if (enableGateway) {
+      if (!cleanDomain) {
+        toast.error(
+          "Validation Error",
+          "Enter a virtual domain name for the HTTPS Gateway Route."
+        );
+        return;
+      }
+      if (!gatewayPort) {
+        toast.error(
+          "Validation Error",
+          "HTTPS Gateway Route requires a valid published TCP host port (1–65535)."
+        );
+        return;
+      }
+    }
+
+    const finalContainerName = (
+      name.trim() || (isEdit && editTarget ? editTarget.details.name : "")
+    ).replace(/^\//, "");
+
+    if (isEdit && editTarget && hasAdvancedChanged) {
+      setConfirmingRecreate(true);
+      try {
+        const confirmed = await modal.showConfirm(
+          `Recreating "${finalContainerName || editTarget.id.slice(0, 12)}" will stop and replace the container to apply advanced changes (image, command, ports, environment, mounts, or network).\n\nNamed volumes and bind mounts are kept, while the container's writable layer is reset.`,
+          "Recreate Container?",
+          "warning"
+        );
+        if (!confirmed) return;
+      } finally {
+        setConfirmingRecreate(false);
+      }
+    }
+
+    let renamedInPlace = false;
     try {
       setLoading(true);
 
       // Shell-style split: `nginx -g "daemon off;"` is three arguments.
       const parsedCommand = command.trim() ? splitArgs(command.trim()) : undefined;
+      const retriesFromDetails =
+        editTarget?.details.restart_max_retries ||
+        editTarget?.details.limits?.restart_max_retries ||
+        "";
 
       const config: RunConfig = {
         image: image.trim(),
         name: name.trim() || undefined,
         restart_policy: restartPolicy,
+        restart_max_retries:
+          isEdit && restartPolicy === "on-failure" && retriesFromDetails
+            ? retriesFromDetails
+            : undefined,
         command: parsedCommand,
         network: network.trim() || undefined,
-        ports: ports.filter((p) => p.container_port.trim() !== ""),
+        ports: activePorts,
         env: envVars.filter((e) => e.key.trim() !== ""),
         volumes: volumes.filter(
           (v) => v.source.trim() !== "" && v.target.trim() !== ""
@@ -343,28 +457,34 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
           memory_mb: memoryMb.trim() || undefined,
           cpus: cpus.trim() || undefined,
         },
+        ...(isEdit && editTarget
+          ? {
+              privileged: !!editTarget.details.privileged,
+              tty: !!editTarget.details.tty,
+              stdin_open: !!editTarget.details.stdin_open,
+              auto_remove: !!editTarget.details.auto_remove,
+              read_only_rootfs: !!editTarget.details.read_only_rootfs,
+            }
+          : {}),
       };
-
-      const finalContainerName = (name.trim() || (isEdit && editTarget ? editTarget.details.name : "")).replace(/^\//, "");
 
       if (isEdit && editTarget) {
         let activeContainerId = editTarget.id;
+        const origName = editTarget.details.name.replace(/^\//, "");
 
         if (hasAdvancedChanged) {
           // Advanced parameters changed -> Recreate the container
           activeContainerId = await api.recreateContainer(editTarget.id, config);
-          // The backend re-attaches the new id to its group and broadcasts it;
-          // re-reading the store also covers a missed event.
           void primeContainerStore(true);
           toast.success(
             "Container Recreated",
-            `Container ${name || editTarget.details.name} updated and recreated.`
+            `Container ${name.trim() || origName} updated and recreated.`
           );
         } else {
           // Only hot configurations changed -> In-place update without recreation
-          const currentName = editTarget.details.name.replace(/^\//, "");
-          if (name.trim() && name.trim() !== currentName) {
+          if (name.trim() && name.trim() !== origName) {
             await api.renameContainer(editTarget.id, name.trim());
+            renamedInPlace = true;
           }
 
           // Update resources & restart policy
@@ -372,44 +492,97 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
             memory_mb: memoryMb.trim() || undefined,
             cpus: cpus.trim() || undefined,
             restart_policy: restartPolicy,
+            restart_max_retries:
+              restartPolicy === "on-failure" && retriesFromDetails
+                ? retriesFromDetails
+                : undefined,
           });
 
+          void primeContainerStore(true);
           toast.success(
             "Changes Saved",
-            `Container ${name.trim() || currentName} updated in-place.`
+            `Container ${name.trim() || origName} updated in-place.`
           );
         }
 
-        // Sync gateway route if configured
-        const currentPorts = config.ports && config.ports.length > 0 ? config.ports : (editTarget.details.port_mappings || []);
-        const firstPort = currentPorts[0]?.host_port || "80";
-        try {
-          const routes = await api.listGatewayRoutes();
-          const cleanDomain = effectiveGatewayDomain.toLowerCase();
-          const updated = routes.filter(
-            (r) => r.container_name !== finalContainerName && (cleanDomain ? r.domain !== cleanDomain : true)
-          );
+        // Sync gateway route only when changed
+        const initialRoute = initialGatewayRouteRef.current;
+        const newTarget = gatewayPort ? `127.0.0.1:${gatewayPort}` : "";
+        const gatewayUnchanged =
+          (!initialRoute && !enableGateway) ||
+          (!!initialRoute &&
+            enableGateway &&
+            initialRoute.domain === cleanDomain &&
+            initialRoute.target === newTarget &&
+            (initialRoute.path || null) === normGatewayPath &&
+            !!initialRoute.strip_prefix === gatewayStripPrefix &&
+            (initialRoute.container_name ?? "") === finalContainerName);
 
-          if (enableGateway && cleanDomain) {
-            const routeId = `route-${Date.now()}`;
-            const target = `127.0.0.1:${firstPort}`;
-            updated.push({
-              id: routeId,
-              domain: cleanDomain,
-              target,
-              path: gatewayPath.trim() ? (gatewayPath.startsWith("/") ? gatewayPath.trim() : `/${gatewayPath.trim()}`) : null,
-              strip_prefix: gatewayStripPrefix,
-              container_name: finalContainerName,
-              group_name: null,
-              enabled: true,
-              auto_detected: true,
-            });
+        if (!gatewayUnchanged) {
+          try {
+            const routes = await api.listGatewayRoutes();
+            let updated: GatewayRoute[];
+
+            if (!enableGateway) {
+              // Only remove the route this wizard loaded; preserve any other multi-path routes.
+              updated = initialRoute
+                ? routes.filter((r) => r.id !== initialRoute.id)
+                : routes;
+            } else if (initialRoute) {
+              // Update matched route by id and keep any sibling multi-path routes.
+              const foundIdx = routes.findIndex((r) => r.id === initialRoute.id);
+              const nextRoute: GatewayRoute = {
+                ...initialRoute,
+                domain: cleanDomain,
+                target: newTarget,
+                path: normGatewayPath,
+                strip_prefix: gatewayStripPrefix,
+                container_name: finalContainerName,
+                enabled: true,
+              };
+              updated = routes
+                .filter(
+                  (r) =>
+                    r.id === initialRoute.id ||
+                    !(r.domain === cleanDomain && (r.path || null) === normGatewayPath)
+                )
+                .map((r) => {
+                  if (r.id === initialRoute.id) return nextRoute;
+                  if (
+                    origName &&
+                    r.container_name === origName &&
+                    finalContainerName !== origName
+                  ) {
+                    return { ...r, container_name: finalContainerName };
+                  }
+                  return r;
+                });
+              if (foundIdx === -1) {
+                updated.push(nextRoute);
+              }
+            } else {
+              const routeId = `route-${Date.now()}`;
+              updated = routes.filter(
+                (r) => !(r.domain === cleanDomain && (r.path || null) === normGatewayPath)
+              );
+              updated.push({
+                id: routeId,
+                domain: cleanDomain,
+                target: newTarget,
+                path: normGatewayPath,
+                strip_prefix: gatewayStripPrefix,
+                container_name: finalContainerName,
+                group_name: null,
+                enabled: true,
+                auto_detected: true,
+              });
+            }
+
+            await api.saveGatewayRoutes(updated);
+            setGatewayRoutes(updated);
+          } catch (gErr) {
+            toast.error("Gateway route update failed", String(gErr));
           }
-
-          await api.saveGatewayRoutes(updated);
-          setGatewayRoutes(updated);
-        } catch (gErr) {
-          console.warn("Failed to update gateway route:", gErr);
         }
 
         onSuccess(activeContainerId);
@@ -423,19 +596,19 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
         );
 
         // Sync gateway route if configured
-        if (enableGateway && effectiveGatewayDomain) {
-          const firstPort = config.ports?.[0]?.host_port || "80";
+        if (enableGateway && cleanDomain && gatewayPort) {
           try {
             const routes = await api.listGatewayRoutes();
-            const cleanDomain = effectiveGatewayDomain.toLowerCase();
             const routeId = `route-${Date.now()}`;
-            const target = `127.0.0.1:${firstPort}`;
-            const updated = routes.filter((r) => r.domain !== cleanDomain);
+            const target = `127.0.0.1:${gatewayPort}`;
+            const updated = routes.filter(
+              (r) => !(r.domain === cleanDomain && (r.path || null) === normGatewayPath)
+            );
             updated.push({
               id: routeId,
               domain: cleanDomain,
               target,
-              path: gatewayPath.trim() ? (gatewayPath.startsWith("/") ? gatewayPath.trim() : `/${gatewayPath.trim()}`) : null,
+              path: normGatewayPath,
               strip_prefix: gatewayStripPrefix,
               container_name: effectiveName,
               group_name: null,
@@ -445,7 +618,7 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
             await api.saveGatewayRoutes(updated);
             setGatewayRoutes(updated);
           } catch (gErr) {
-            console.warn("Failed to create gateway route:", gErr);
+            toast.error("Gateway route creation failed", String(gErr));
           }
         }
 
@@ -453,6 +626,9 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
       }
       onClose();
     } catch (err) {
+      if (renamedInPlace) {
+        void primeContainerStore(true);
+      }
       toast.error(
         isEdit ? "Failed to recreate container" : "Failed to run container",
         String(err)
@@ -463,61 +639,50 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
   };
 
   return (
-    <AnimatePresence>
-      {/* z-[60]: the wizard can be opened from inside a z-50 drawer (Builder's Run). */}
-      <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
-        {/* Backdrop */}
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          className="fixed inset-0 bg-black/70 backdrop-blur-md"
-          onClick={onClose}
-        />
-
-        {/* Modal Window */}
-        <motion.div
-          initial={{ opacity: 0, scale: 0.95, y: 15 }}
-          animate={{ opacity: 1, scale: 1, y: 0 }}
-          exit={{ opacity: 0, scale: 0.95, y: 15 }}
-          className="relative w-full max-w-2xl bg-zinc-950 border border-zinc-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] z-10"
-        >
-          {/* Header */}
-          <div className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between">
-            <div className="flex items-center gap-3">
-              <div
-                className={`w-8 h-8 rounded-lg flex items-center justify-center border ${
-                  isEdit
-                    ? "bg-amber-600/20 text-amber-400 border-amber-500/30"
-                    : "bg-blue-600/20 text-blue-400 border-blue-500/30"
-                }`}
-              >
-                {isEdit ? (
-                  <RotateCw className="w-4 h-4" />
-                ) : (
-                  <Box className="w-4 h-4" />
-                )}
-              </div>
-              <div>
-                <h3 className="font-semibold text-white">
-                  {isEdit
-                    ? `Edit Container: ${editTarget.details.name.replace(
-                        /^\//,
-                        ""
-                      )}`
-                    : "Run New Container"}
-                </h3>
-                {isEdit && (
-                  <p className="text-[11px] text-zinc-400">
-                    Sửa đổi thông số và recreate container tự động mà không mất volume
-                  </p>
-                )}
-              </div>
-            </div>
-            <Button variant="ghost" size="icon" onClick={onClose} title="Close">
-              <X className="w-5 h-5" />
-            </Button>
+    <ModalShell
+      open={isOpen}
+      onClose={onClose}
+      busy={loading || confirmingRecreate}
+      zIndexClass="z-[60]"
+      ariaLabel={isEdit ? "Edit Container" : "Run New Container"}
+      className="w-full max-w-2xl bg-zinc-950 border border-zinc-800 rounded-none shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+    >
+      {/* Header */}
+      <div className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between shrink-0">
+        <div className="flex items-center gap-3">
+          <div
+            className={`w-8 h-8 rounded-none flex items-center justify-center border ${
+              isEdit
+                ? "bg-amber-600/20 text-amber-400 border-amber-500/30"
+                : "bg-blue-600/20 text-blue-400 border-blue-500/30"
+            }`}
+          >
+            {isEdit ? (
+              <RotateCw className="w-4 h-4" />
+            ) : (
+              <Box className="w-4 h-4" />
+            )}
           </div>
+          <div>
+            <h3 className="font-semibold text-white">
+              {isEdit
+                ? `Edit Container: ${editTarget.details.name.replace(
+                    /^\//,
+                    ""
+                  )}`
+                : "Run New Container"}
+            </h3>
+            {isEdit && (
+              <p className="text-[11px] text-zinc-400">
+                Modify settings and recreate the container automatically without losing volume data
+              </p>
+            )}
+          </div>
+        </div>
+        <Button variant="ghost" size="icon" onClick={onClose} disabled={loading} title="Close">
+          <X className="w-5 h-5" />
+        </Button>
+      </div>
 
           {/* Form */}
           <form
@@ -733,10 +898,16 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                       </div>
                     </div>
 
-                    {effectiveGatewayDomain && (
+                    {effectiveGatewayDomain && validGatewayTcpPort && (
                       <div className="p-2 rounded bg-violet-500/10 border border-violet-500/20 flex items-center justify-between text-[11px] font-mono text-violet-300">
-                        <span>https://{effectiveGatewayDomain}{gatewayPath || ""} &rarr; 127.0.0.1:{ports[0]?.host_port || "8080"}</span>
+                        <span>https://{effectiveGatewayDomain}{normalizeGatewayPath(gatewayPath) || ""} &rarr; 127.0.0.1:{validGatewayTcpPort}</span>
                         <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      </div>
+                    )}
+                    {!validGatewayTcpPort && (
+                      <div className="p-2 rounded bg-amber-500/10 border border-amber-500/30 flex items-center gap-2 text-[11px] text-amber-300">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span>Publish a valid TCP host port (1–65535) in Advanced Configuration &rarr; Port Forwarding to route HTTPS traffic.</span>
                       </div>
                     )}
                   </div>
@@ -861,6 +1032,22 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
                       on this machine. Use <span className="font-mono">0.0.0.0</span>{" "}
                       only when another device must reach it.
                     </p>
+                    {portWarnings.hasEmptyHostPort && (
+                      <p className="mt-2 flex items-start gap-1.5 text-[11px] text-amber-300">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>
+                          Leaving Host Port empty lets Docker assign a random port, which on the local rootless (pasta) engine often falls in the ephemeral range (32768–60999) and may not be forwarded to the host.
+                        </span>
+                      </p>
+                    )}
+                    {portWarnings.hasEphemeralHostPort && (
+                      <p className="mt-1.5 flex items-start gap-1.5 text-[11px] text-amber-300">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>
+                          Host ports in 32768–60999 are in the Linux ephemeral range and may not be forwarded from the host on the local rootless (pasta) engine. Pick a port below 32768.
+                        </span>
+                      </p>
+                    )}
                   </div>
 
 
@@ -1074,8 +1261,6 @@ export const RunContainerWizard: React.FC<RunContainerWizardProps> = ({
               </Button>
             </div>
           </form>
-        </motion.div>
-      </div>
-    </AnimatePresence>
+    </ModalShell>
   );
 };

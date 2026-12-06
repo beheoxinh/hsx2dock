@@ -98,6 +98,7 @@ fn start_background_monitoring(app_handle: AppHandle) {
         .unwrap_or(0);
     crate::runtime::spawn(async move {
         let mut last_state = None;
+        let mut last_client_gen: u64 = 0;
         // Candidate state and how many ticks in a row it was observed.
         let mut pending_state: Option<(crate::docker::models::DaemonState, u8)> = None;
         let mut last_containers: Option<Vec<crate::docker::models::ContainerItem>> = None;
@@ -112,6 +113,13 @@ fn start_background_monitoring(app_handle: AppHandle) {
             // A saved remote endpoint is live when it answers; the bundled
             // engine's state says nothing about it. Bounded, so a dead remote
             // cannot stall the tick.
+            let current_gen = state.current_client_gen();
+            if current_gen != last_client_gen {
+                last_client_gen = current_gen;
+                last_containers = None;
+                last_state = None;
+                pending_state = None;
+            }
             let remote_active = state.remote_endpoint_active().await;
             let observed = if remote_active {
                 match tokio::time::timeout(MONITOR_LIST_TIMEOUT, state.get_client()).await {
@@ -186,9 +194,11 @@ fn start_background_monitoring(app_handle: AppHandle) {
                         // earlier session or another owner) was not just
                         // booted: its containers are where the user left them.
                         let owns_engine = st.engine.is_running();
-                        if st.config.read().await.active_endpoint.is_none()
-                            && (had_previous_state || owns_engine)
-                        {
+                        let is_local = matches!(
+                            st.config.read().await.active_endpoint.as_deref(),
+                            None | Some("local")
+                        );
+                        if is_local && (had_previous_state || owns_engine) {
                             let restored_since = if had_previous_state { 0 } else { app_started };
                             crate::commands::groups::auto_start_groups(&st, restored_since).await;
                         }
@@ -219,7 +229,11 @@ fn start_background_monitoring(app_handle: AppHandle) {
                         });
                     }
                 }
-                let _ = handle.emit("engine-state-changed", status.clone());
+                // Do not emit an initial `Stopped` baseline on boot when auto-start
+                // is off; otherwise the tray fires a spurious "Engine stopped" toast.
+                if had_previous_state || is_live {
+                    let _ = handle.emit("engine-state-changed", status.clone());
+                }
             }
 
             // Engine down: nothing to poll. Drop stale figures so the tray
@@ -278,6 +292,7 @@ fn start_background_monitoring(app_handle: AppHandle) {
             if !running_ids.is_empty() && !stats_tick.is_multiple_of(stride) {
                 continue;
             }
+            let gen_before_stats = state.current_client_gen();
             if !running_ids.is_empty() {
                 // Start each pass at a different container so the budget
                 // never starves the same tail of the list.
@@ -286,6 +301,9 @@ fn start_background_monitoring(app_handle: AppHandle) {
                 running_ids.rotate_left((stats_tick as usize).wrapping_mul(MONITOR_STATS_CONCURRENCY) % len);
                 let prev = state.cached_stats.read().await.clone();
                 let stats_map = sample_stats(&client, running_ids, &prev).await;
+                if state.current_client_gen() != gen_before_stats {
+                    continue;
+                }
                 // Keep app_state's cached_stats current for tray & background
                 // readers. Replaced wholesale, so removed containers drop out.
                 *state.cached_stats.write().await = stats_map.clone();
@@ -362,10 +380,11 @@ fn init_app_logging() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    init_app_logging();
-    // Rename any pre-rebrand (`docker-manager`) tree before anything reads a
-    // path, so `AppState`/`EnginePaths` only ever see the new identity.
+    // Rename any pre-rebrand (`docker-manager`) tree BEFORE `init_app_logging`
+    // creates `~/.local/share/hsx2dock/log`, otherwise `migrate_dir` sees
+    // `BothExist` and skips legacy data migration on every upgrade.
     crate::migrate::migrate_legacy_identity();
+    init_app_logging();
     // Shared rather than owned: the MCP HTTP server keeps its own handle so it
     // can serve requests without going through Tauri's borrow of the state.
     let app_state = std::sync::Arc::new(crate::runtime::runtime().block_on(AppState::new()));
@@ -483,7 +502,11 @@ pub fn run() {
                                 // Held until the start has finished.
                                 let _lifecycle = lifecycle;
                                 tracing::info!("Auto-starting engine daemon...");
-                                let _ = crate::runtime::engine_op(move || engine.start()).await;
+                                match crate::runtime::engine_op(move || engine.start()).await {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => tracing::warn!("engine auto-start failed: {e}"),
+                                    Err(e) => tracing::warn!("engine auto-start failed: {e}"),
+                                }
                                 // Trigger client reconnection
                                 if let Some(s) = h.try_state::<std::sync::Arc<AppState>>() {
                                     let _ = s.get_client().await;
@@ -536,40 +559,6 @@ pub fn run() {
                 }
             }
 
-            // Resize window to 90% width and 95% height of primary monitor
-            if let Some(window) = app.get_webview_window("main") {
-                let win = window.clone();
-                // Spawn a short delayed task or perform on event loop so WebKitGTK / Wayland has realized the window
-                crate::runtime::spawn(async move {
-                    tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
-                    if let Ok(Some(monitor)) =
-                        win.primary_monitor().or_else(|_| win.current_monitor())
-                    {
-                        let scale_factor = monitor.scale_factor();
-                        // The work area excludes panels/docks, so 95% of the
-                        // height never slides under a bottom bar. This is the
-                        // only startup resize: the frontend used to apply a
-                        // second one, so the window visibly jumped twice.
-                        let screen_size = monitor.work_area().size;
-                        let target_width = (screen_size.width as f64 * 0.90) as u32;
-                        let target_height = (screen_size.height as f64 * 0.95) as u32;
-                        tracing::info!(
-                            "Setting window size: {}x{} (monitor: {}x{}, scale: {})",
-                            target_width,
-                            target_height,
-                            screen_size.width,
-                            screen_size.height,
-                            scale_factor
-                        );
-                        let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize {
-                            width: target_width,
-                            height: target_height,
-                        }));
-                        let _ = win.center();
-                    }
-                });
-            }
-
             // `--start-minimized` is only passed by our own autostart entry, and
             // the config is re-checked so a stale entry can never hide a manual
             // launch.
@@ -618,6 +607,18 @@ pub fn run() {
                 if start_hidden && tray_ready {
                     let _ = window.hide();
                 } else {
+                    if let Ok(Some(monitor)) =
+                        window.primary_monitor().or_else(|_| window.current_monitor())
+                    {
+                        let screen_size = monitor.work_area().size;
+                        let target_width = (screen_size.width as f64 * 0.90) as u32;
+                        let target_height = (screen_size.height as f64 * 0.95) as u32;
+                        let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize {
+                            width: target_width,
+                            height: target_height,
+                        }));
+                        let _ = window.center();
+                    }
                     let _ = window.show();
                     let _ = window.unminimize();
                     let _ = window.set_focus();
@@ -912,21 +913,28 @@ pub fn run() {
                 // with the app (PR_SET_PDEATHSIG) without dockerd getting the
                 // chance to stop containers with their own stop signal.
                 if let Some(state) = app.try_state::<std::sync::Arc<AppState>>() {
-                    commands::kind_portforward::stop_all_forwards();
-                    commands::compose_watch::stop_all_watches();
                     commands::builder::cancel_all();
                     commands::builder::stop_watches();
-                    // In-flight compose/helper processes would keep talking to
-                    // a daemon that is about to stop; end them first.
-                    let ended = procutil::terminate_tracked(std::time::Duration::from_secs(3));
-                    if ended > 0 {
-                        tracing::info!("ended {ended} running helper process(es) before exit");
-                    }
                     let supervisor = state.caddy.clone();
                     let engine = state.engine.clone();
+                    let mcp_server = state.mcp_server.clone();
+                    let st_exit = state.inner().clone();
                     crate::runtime::runtime().block_on(async move {
+                        commands::kind_portforward::stop_all_forwards_async().await;
+                        commands::compose_watch::stop_all_watches_async().await;
+                        commands::exec::close_all_exec_sessions_core(&st_exit).await;
+                        commands::kind_watch::flush_all_histories().await;
+                        // In-flight compose/helper processes would keep talking to
+                        // a daemon that is about to stop; end them first.
+                        let ended = procutil::terminate_tracked(std::time::Duration::from_secs(3));
+                        if ended > 0 {
+                            tracing::info!("ended {ended} running helper process(es) before exit");
+                        }
+                        // Drop the HTTP server handle first so `Arc<AppState>`
+                        // breaks any reference cycle and listeners close cleanly.
+                        *mcp_server.write().await = None;
                         let _ = supervisor.stop().await;
-                        if engine.child_pid().is_some() {
+                        if engine.child_pid().is_some() || engine.socket_live() {
                             tracing::info!("stopping the engine before exit");
                             match crate::runtime::engine_op(move || engine.stop()).await {
                                 Ok(Ok(())) => {}

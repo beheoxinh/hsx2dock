@@ -60,8 +60,12 @@ export const DockerfileEditor: React.FC<{
   const taRef = useRef<HTMLTextAreaElement>(null);
   const pendingCaret = useRef<number | null>(null);
 
-  const lines = useMemo(() => value.split("\n"), [value]);
-  const tokens = useMemo(() => (language === "dockerfile" ? highlightDockerfile(value) : null), [value, language]);
+  const normalizedValue = useMemo(() => value.replace(/\r\n?/g, "\n"), [value]);
+  const lines = useMemo(() => normalizedValue.split("\n"), [normalizedValue]);
+  const tokens = useMemo(
+    () => (language === "dockerfile" ? highlightDockerfile(normalizedValue) : null),
+    [normalizedValue, language]
+  );
   const markAt = useMemo(() => {
     const m = new Map<number, LintSeverity>();
     for (const x of markers) {
@@ -76,7 +80,7 @@ export const DockerfileEditor: React.FC<{
     if (pendingCaret.current === null || !taRef.current) return;
     taRef.current.selectionStart = taRef.current.selectionEnd = pendingCaret.current;
     pendingCaret.current = null;
-  }, [value]);
+  }, [normalizedValue]);
 
   // Select a requested line and bring it into view.
   useEffect(() => {
@@ -103,14 +107,17 @@ export const DockerfileEditor: React.FC<{
       const s = ta.selectionStart;
       const en = ta.selectionEnd;
       pendingCaret.current = s + 2;
-      onChange(value.slice(0, s) + "  " + value.slice(en));
+      onChange(normalizedValue.slice(0, s) + "  " + normalizedValue.slice(en));
     }
   };
 
   return (
     <div
       ref={scrollRef}
-      className={cn("flex overflow-auto border border-zinc-800 bg-zinc-950 font-mono text-xs leading-5", height)}
+      onClick={(e) => {
+        if (e.target !== taRef.current) taRef.current?.focus();
+      }}
+      className={cn("flex cursor-text overflow-auto border border-zinc-800 bg-zinc-950 font-mono text-xs leading-5 rounded-none", height)}
     >
       <div className="sticky left-0 z-10 w-12 shrink-0 select-none border-r border-zinc-800 bg-zinc-900 text-right text-zinc-600">
         {lines.map((_, i) => {
@@ -123,7 +130,7 @@ export const DockerfileEditor: React.FC<{
           );
         })}
       </div>
-      <div className="relative w-max min-w-full">
+      <div className="relative min-h-full w-max min-w-full">
         <div aria-hidden className="pointer-events-none whitespace-pre px-2">
           {lines.map((line, i) => (
             <div key={i} className="h-5">
@@ -140,7 +147,7 @@ export const DockerfileEditor: React.FC<{
         <textarea
           ref={taRef}
           aria-label={ariaLabel}
-          value={value}
+          value={normalizedValue}
           spellCheck={false}
           wrap="off"
           autoCapitalize="off"

@@ -189,40 +189,58 @@ html.light .glass-card {
 
 /* Backgrounds in Light Mode */
 html.light .bg-zinc-950,
+html.light .bg-zinc-950\/95,
+html.light .bg-zinc-950\/90,
 html.light .bg-zinc-950\/80,
+html.light .bg-zinc-950\/70,
 html.light .bg-zinc-950\/60,
 html.light .bg-zinc-950\/50,
-html.light .bg-zinc-950\/40 {
+html.light .bg-zinc-950\/40,
+html.light .bg-zinc-950\/30 {
   background-color: #f8fafc !important;
 }
 
+html.light header.bg-zinc-950\/95,
 html.light header.bg-zinc-950\/60,
+html.light aside.bg-zinc-950,
 html.light aside.bg-zinc-950\/80 {
   background-color: #ffffff !important;
   box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.04);
 }
 
 html.light .bg-zinc-900,
+html.light .bg-zinc-900\/95,
 html.light .bg-zinc-900\/90,
+html.light .bg-zinc-900\/80,
+html.light .bg-zinc-900\/70,
 html.light .bg-zinc-900\/60,
+html.light .bg-zinc-900\/50,
 html.light .bg-zinc-900\/40,
-html.light .bg-zinc-900\/30 {
+html.light .bg-zinc-900\/30,
+html.light .bg-zinc-900\/20 {
   background-color: #ffffff !important;
   box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.03), 0 1px 2px -1px rgba(0, 0, 0, 0.03);
 }
 
 html.light .bg-zinc-800,
 html.light .bg-zinc-800\/80,
+html.light .bg-zinc-800\/70,
 html.light .bg-zinc-800\/60,
-html.light .bg-zinc-800\/40 {
+html.light .bg-zinc-800\/50,
+html.light .bg-zinc-800\/40,
+html.light .bg-zinc-800\/30 {
   background-color: #f1f5f9 !important;
 }
 
 html.light .hover\:bg-zinc-800\/30:hover,
 html.light .hover\:bg-zinc-800\/60:hover,
+html.light .hover\:bg-zinc-800\/70:hover,
 html.light .hover\:bg-zinc-800\/80:hover,
 html.light .hover\:bg-zinc-800:hover,
-html.light .hover\:bg-zinc-900:hover {
+html.light .hover\:bg-zinc-700:hover,
+html.light .hover\:bg-zinc-900:hover,
+html.light .hover\:bg-zinc-900\/40:hover,
+html.light .hover\:bg-zinc-900\/60:hover {
   background-color: #e2e8f0 !important;
 }
 
@@ -234,10 +252,13 @@ html.light .bg-black\/70 {
 /* Borders in Light Mode */
 html.light .border-zinc-800,
 html.light .border-zinc-800\/80,
+html.light .border-zinc-800\/70,
 html.light .border-zinc-800\/60,
 html.light .border-zinc-800\/50,
 html.light .border-zinc-800\/40,
+html.light .border-zinc-700\/70,
 html.light .border-zinc-700\/60,
+html.light .border-zinc-700\/50,
 html.light .border-zinc-700 {
   border-color: #e2e8f0 !important;
 }
@@ -352,8 +373,17 @@ html.light .toast-item button:hover {
   color: #0f172a !important;
 }
 
-/* Loading placeholders (components/ui/Skeleton.tsx) */
+/* Respect reduced-motion preference globally across animations and transitions */
 @media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
   .skeleton,
   .skeleton.animate-pulse {
     animation: none;

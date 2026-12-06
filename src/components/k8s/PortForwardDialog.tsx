@@ -1,6 +1,7 @@
-import React, { useEffect, useId, useState } from "react";
+import React, { useId, useState } from "react";
 import { Loader2, X } from "lucide-react";
 import { Button } from "../ui/Button";
+import { ModalShell } from "../ui/ModalShell";
 import { useToast } from "../ui/Toast";
 import { api } from "../../lib/api";
 import type { PortForwardInfo } from "../../types";
@@ -46,18 +47,6 @@ export const PortForwardDialog: React.FC<PortForwardDialogProps> = ({
   const localParse = parseLocalPort(local);
   const valid = remoteParse.ok && localParse.ok;
 
-  // Escape closes the dialog unless a start is in flight.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busy) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [busy, onClose]);
-
   const start = async () => {
     if (!remoteParse.ok || !localParse.ok || busy) return;
     setBusy(true);
@@ -83,16 +72,18 @@ export const PortForwardDialog: React.FC<PortForwardDialogProps> = ({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
-      onClick={() => !busy && onClose()}
+    <ModalShell
+      open
+      onClose={onClose}
+      busy={busy}
+      ariaLabel="Forward port"
+      className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={`${remoteId}-title`}
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void start();
+        }}
       >
         <div className="flex items-center justify-between px-5 py-4 border-b border-zinc-800">
           <div className="min-w-0">
@@ -201,17 +192,17 @@ export const PortForwardDialog: React.FC<PortForwardDialogProps> = ({
             Cancel
           </Button>
           <Button
+            type="submit"
             variant="primary"
             size="sm"
             className="rounded-none gap-2"
-            onClick={start}
             disabled={!valid || busy}
           >
             {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
             Start
           </Button>
         </div>
-      </div>
-    </div>
+      </form>
+    </ModalShell>
   );
 };

@@ -86,29 +86,49 @@ pub(crate) async fn ensure_tool(tool: Tool) -> Result<PathBuf, String> {
     let dir = path.parent().ok_or("bad tool path")?.to_path_buf();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let staging = dir.join(format!(".{}.download", tool.name()));
-    crate::docker::engine::download(&url, &staging, |_, _| {})
-        .await
-        .map_err(|e| format!("{e:#}"))?;
-    let got = crate::docker::engine::sha256_file(&staging).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&staging);
+    if let Err(e) = crate::docker::engine::download(&url, &staging, |_, _| {}).await {
+        let _ = std::fs::remove_file(&staging);
+        return Err(format!("{e:#}"));
+    }
+    let got = match crate::docker::engine::sha256_file(&staging) {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = std::fs::remove_file(&staging);
+            return Err(e.to_string());
+        }
+    };
     if got != sha {
         let _ = std::fs::remove_file(&staging);
         return Err(format!("{} checksum mismatch (got {got})", tool.name()));
     }
     match tool {
-        Tool::Kubectl => std::fs::rename(&staging, &path).map_err(|e| e.to_string())?,
+        Tool::Kubectl => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(e) =
+                    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
+                {
+                    let _ = std::fs::remove_file(&staging);
+                    return Err(e.to_string());
+                }
+            }
+            if let Err(e) = std::fs::rename(&staging, &path) {
+                let _ = std::fs::remove_file(&staging);
+                return Err(e.to_string());
+            }
+        }
         Tool::Helm => {
             let s = staging.clone();
             let target = path.clone();
-            tokio::task::spawn_blocking(move || extract_helm(&s, &target))
+            let res = tokio::task::spawn_blocking(move || extract_helm(&s, &target))
                 .await
-                .map_err(|e| e.to_string())??;
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
             let _ = std::fs::remove_file(&staging);
+            res?;
         }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     }
     Ok(path)
 }
@@ -122,9 +142,22 @@ fn extract_helm(archive: &Path, target: &Path) -> Result<(), String> {
         let p = entry.path().map_err(|e| e.to_string())?.to_path_buf();
         if p.file_name().and_then(|n| n.to_str()) == Some("helm") && p.components().count() == 2 {
             let tmp = target.with_extension("tmp");
-            let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
-            return std::fs::rename(&tmp, target).map_err(|e| e.to_string());
+            let res = (|| -> Result<(), String> {
+                let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+                std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+                        .map_err(|e| e.to_string())?;
+                }
+                std::fs::rename(&tmp, target).map_err(|e| e.to_string())?;
+                Ok(())
+            })();
+            if res.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            return res;
         }
     }
     Err("helm binary not found in the release archive".into())
@@ -233,7 +266,10 @@ fn write_private(path: &Path, text: &str) -> Result<(), String> {
             .mode(0o600)
             .open(&tmp)
             .map_err(|e| e.to_string())?;
-        f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        if let Err(e) = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
         std::fs::rename(&tmp, path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             e.to_string()
@@ -294,6 +330,7 @@ pub(crate) fn helm_scratch_dir() -> PathBuf {
 }
 
 /// Env for a long-running tool process (port-forward).
+#[allow(dead_code)]
 pub(crate) async fn tool_command(
     state: &crate::state::AppState,
     tool: Tool,

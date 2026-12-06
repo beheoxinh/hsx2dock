@@ -1,25 +1,13 @@
-import React, { useEffect, useState } from "react";
-import { Copy, Info, X } from "lucide-react";
+import React, { useCallback, useEffect, useState } from "react";
+import { Copy, Info, Loader2, RefreshCw, X } from "lucide-react";
 import { Button } from "../ui/Button";
-import { inputClass } from "../compose/composeUi";
+import { IconAction, inputClass } from "../compose/composeUi";
 import { api } from "../../lib/api";
 import { COMMON_PLATFORMS, platformState, type PlatformState } from "../../lib/builderProject";
 import { cn } from "../../lib/utils";
 import type { BinfmtStatus, BuildOutput, BuilderInstance } from "../../types";
 import { ChipToggle, errorText } from "./ProjectFormSections";
 import { sectionLabel } from "./builderUi";
-
-/** The binfmt status is read once per app session; a failed read is retried next time. */
-let binfmtCache: Promise<BinfmtStatus> | null = null;
-function loadBinfmt(): Promise<BinfmtStatus> {
-  if (!binfmtCache) {
-    binfmtCache = api.builderBinfmtStatus().catch((e) => {
-      binfmtCache = null;
-      throw e;
-    });
-  }
-  return binfmtCache;
-}
 
 export const QEMU_COMMAND = "sudo docker run --privileged --rm tonistiigi/binfmt --install all";
 
@@ -54,19 +42,28 @@ export const PlatformSection: React.FC<{
   onChange: (platforms: string[]) => void;
 }> = ({ platforms, output, error, onChange }) => {
   const [binfmt, setBinfmt] = useState<BinfmtStatus | null>(null);
+  const [binfmtLoading, setBinfmtLoading] = useState(false);
   const [binfmtError, setBinfmtError] = useState<string | null>(null);
   const [custom, setCustom] = useState("");
   const [copied, setCopied] = useState(false);
 
-  useEffect(() => {
-    let cancelled = false;
-    loadBinfmt()
-      .then((s) => !cancelled && setBinfmt(s))
-      .catch((e) => !cancelled && setBinfmtError(String(e)));
-    return () => {
-      cancelled = true;
-    };
+  const refreshBinfmt = useCallback(async () => {
+    setBinfmtLoading(true);
+    try {
+      const next = await api.builderBinfmtStatus();
+      setBinfmt(next);
+      setBinfmtError(null);
+    } catch (e) {
+      setBinfmt(null);
+      setBinfmtError(String(e));
+    } finally {
+      setBinfmtLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void refreshBinfmt();
+  }, [refreshBinfmt]);
 
   const toggle = (p: string) =>
     onChange(platforms.includes(p) ? platforms.filter((x) => x !== p) : [...platforms, p]);
@@ -83,7 +80,17 @@ export const PlatformSection: React.FC<{
   return (
     <div className="space-y-3">
       <div>
-        <span className={sectionLabel}>Platforms</span>
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          <span className={cn(sectionLabel, "mb-0")}>Platforms</span>
+          <IconAction
+            title="Refresh host emulator status"
+            disabled={binfmtLoading}
+            onClick={() => void refreshBinfmt()}
+            className="h-6 w-6"
+          >
+            {binfmtLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+          </IconAction>
+        </div>
         <div className="flex flex-wrap gap-1.5">
           {COMMON_PLATFORMS.map((p) => {
             const state = platformState(p, binfmt);
@@ -195,7 +202,7 @@ export const BuilderSection: React.FC<{ builder: string; output: BuildOutput; on
   return (
     <div>
       <label className={sectionLabel} htmlFor="bp-builder">Builder instance</label>
-      <select id="bp-builder" className={inputClass} value={builder} onChange={(e) => onChange(e.target.value)}>
+      <select id="bp-builder" className={cn(inputClass, "rounded-none")} value={builder} onChange={(e) => onChange(e.target.value)}>
         <option value="">Current builder</option>
         {!known && <option value={builder}>{builder} (not found)</option>}
         {(list ?? []).map((b) => (

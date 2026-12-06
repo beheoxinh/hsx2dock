@@ -12,7 +12,7 @@ export const ClusterSparkline: React.FC<{
   if (data.length < 2) {
     return <div className={`${heightClass} ${className ?? ""}`} aria-hidden="true" />;
   }
-  const hi = max ?? Math.max(...data, 1);
+  const hi = Math.max(max ?? 1, ...data, 1);
   const lo = Math.min(...data, 0);
   const span = hi - lo || 1;
   const w = 100;

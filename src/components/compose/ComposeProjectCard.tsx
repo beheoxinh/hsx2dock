@@ -200,10 +200,12 @@ const ComposeProjectCardView: React.FC<ComposeProjectCardProps> = (props) => {
       label: "Down (remove containers)…",
       icon: <Power className="h-3.5 w-3.5" />,
       onSelect: act(props.onDown),
-      disabled: busy || !hasFile || p.services.length === 0,
+      disabled: busy || p.services.length === 0,
       danger: true,
       dividerBefore: true,
-      title: hasFile ? "Stop and remove the project's containers and networks" : noFileHint,
+      title: hasFile
+        ? "Stop and remove the project's containers and networks"
+        : "Stop and remove the project's containers and networks (by project name)",
     },
   ];
 
@@ -218,7 +220,7 @@ const ComposeProjectCardView: React.FC<ComposeProjectCardProps> = (props) => {
           props.onOpen(p);
         }
       }}
-      className="group cursor-pointer border border-zinc-800 bg-zinc-900/70 transition-colors hover:border-zinc-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60"
+      className="group cursor-pointer rounded-none border border-zinc-800 bg-zinc-900/70 transition-colors hover:border-zinc-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60"
     >
       <div className="flex items-center gap-3 border-b border-zinc-800/80 px-4 py-3">
         <span
@@ -319,7 +321,13 @@ const ComposeProjectCardView: React.FC<ComposeProjectCardProps> = (props) => {
             </IconAction>
           ) : (
             <IconAction
-              title={hasFile ? "Up: create and start all services" : noFileHint}
+              title={
+                hasFile
+                  ? "Up: create and start all services"
+                  : p.services.length > 0
+                    ? "Start all existing services (by project name)"
+                    : noFileHint
+              }
               onClick={act(props.onUp)}
               disabled={busy || (!hasFile && p.services.length === 0)}
               className="rounded-none text-emerald-300"

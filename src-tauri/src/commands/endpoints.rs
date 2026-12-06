@@ -123,35 +123,67 @@ async fn active_id(state: &AppState) -> String {
 /// all three talking to the old target until the next restart.
 async fn retarget(state: &AppState) {
     state.invalidate_client();
-    crate::commands::system::refresh_shim(state, &*state.config.read().await);
+    crate::commands::system::refresh_shim_async(state).await;
     let _ = crate::commands::system::apply_cli_bridge(state).await;
+}
+
+/// Validates the endpoint display name and computes its base ID (or preserves
+/// the explicit edit ID). Rejects blank names and anything targeting `"local"`.
+fn resolve_base_endpoint_id(ep: &EndpointInput) -> Result<(String, bool), String> {
+    let trimmed_name = ep.name.trim();
+    if trimmed_name.is_empty() {
+        return Err("Endpoint name is required".to_string());
+    }
+    let explicit = ep.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    match explicit {
+        Some("local") => Err("The bundled engine cannot be edited".to_string()),
+        Some(id) => Ok((id.to_string(), false)),
+        None => {
+            let slug = endpoint_id_from_name(trimmed_name);
+            if slug == "local" {
+                return Err("Endpoint name 'local' is reserved for the bundled engine".to_string());
+            }
+            Ok((slug, true))
+        }
+    }
+}
+
+/// Picks `base` if unused (and not `"local"`), otherwise `base-2`, `base-3`, …
+fn deduplicate_endpoint_id(base: &str, existing: &[EndpointConfig]) -> String {
+    let mut candidate = base.to_string();
+    let mut suffix = 2u32;
+    while candidate == "local" || existing.iter().any(|x| x.id == candidate) {
+        candidate = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    candidate
 }
 
 /// App-free core of [`save_endpoint`]. Returns true when the saved endpoint
 /// is the active one, so the connection was retargeted.
 pub(crate) async fn save_endpoint_core(state: &AppState, ep: EndpointInput) -> Result<bool, String> {
+    let (base_id, is_create) = resolve_base_endpoint_id(&ep)?;
     validate_endpoint(&ep.kind, &ep.uri)?;
-    if ep.id.as_deref() == Some("local") {
-        return Err("The bundled engine cannot be edited".to_string());
-    }
     // Verify reachability before saving (the UI will have tested it too; this
     // guards against TOCTOU while still keeping the form simple).
     let socket = None;
     let probe = DockerClient::connect_for_endpoint(&ep.kind, &ep.uri, socket)
         .map_err(|e| format!("{e:#}"))?;
     probe.ping().await.map_err(|e| format!("{e:#}"))?;
-    let id = ep
-        .id
-        .clone()
-        .unwrap_or_else(|| endpoint_id_from_name(&ep.name));
-    let cfg = EndpointConfig {
-        id: id.clone(),
-        name: ep.name.clone(),
-        kind: ep.kind.clone(),
-        uri: ep.uri.clone(),
-    };
+    let trimmed_name = ep.name.trim().to_string();
     let is_active = state
         .update_config(|config| {
+            let id = if is_create {
+                deduplicate_endpoint_id(&base_id, &config.endpoints)
+            } else {
+                base_id.clone()
+            };
+            let cfg = EndpointConfig {
+                id: id.clone(),
+                name: trimmed_name,
+                kind: ep.kind.clone(),
+                uri: ep.uri.clone(),
+            };
             // Edit in place so the list keeps its order.
             match config.endpoints.iter_mut().find(|x| x.id == id) {
                 Some(slot) => *slot = cfg,
@@ -341,4 +373,50 @@ pub async fn active_endpoint_host(state: State<'_, Arc<AppState>>) -> Result<Str
     }
     let engine = state.engine.clone();
     Ok(engine.paths().socket.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_input(id: Option<&str>, name: &str) -> EndpointInput {
+        EndpointInput {
+            id: id.map(str::to_string),
+            name: name.to_string(),
+            kind: "tcp".to_string(),
+            uri: "127.0.0.1:2375".to_string(),
+        }
+    }
+
+    #[test]
+    fn rejects_blank_name_and_local_id_variants() {
+        assert!(resolve_base_endpoint_id(&mk_input(None, "   ")).is_err());
+        assert!(resolve_base_endpoint_id(&mk_input(Some("local"), "Custom")).is_err());
+        assert!(resolve_base_endpoint_id(&mk_input(None, "Local")).is_err());
+        assert!(resolve_base_endpoint_id(&mk_input(None, "  local! ")).is_err());
+        assert_eq!(
+            resolve_base_endpoint_id(&mk_input(None, "Prod Box")).unwrap(),
+            ("prod-box".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn deduplicates_colliding_slug_ids_with_numeric_suffix() {
+        let existing = vec![
+            EndpointConfig {
+                id: "prod".into(),
+                name: "Prod".into(),
+                kind: "tcp".into(),
+                uri: "a:2375".into(),
+            },
+            EndpointConfig {
+                id: "prod-2".into(),
+                name: "Prod 2".into(),
+                kind: "tcp".into(),
+                uri: "b:2375".into(),
+            },
+        ];
+        assert_eq!(deduplicate_endpoint_id("prod", &existing), "prod-3");
+        assert_eq!(deduplicate_endpoint_id("staging", &existing), "staging");
+    }
 }

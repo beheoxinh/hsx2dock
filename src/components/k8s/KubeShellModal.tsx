@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { Terminal as TerminalIcon, X } from "lucide-react";
 import { Button } from "../ui/Button";
+import { ModalShell } from "../ui/ModalShell";
 import { InteractiveTerminal } from "../terminal/InteractiveTerminal";
 
 /** Single-quotes a value for the shell, escaping embedded single quotes. */
@@ -36,37 +37,35 @@ function buildShellCommand(cluster: string): string[] {
 export function KubeShellModal({ cluster, onClose }: { cluster: string; onClose: () => void }) {
   const cmd = useMemo(() => buildShellCommand(cluster), [cluster]);
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="kubectl shell"
-        className="flex h-[90vh] w-[min(1500px,96vw)] flex-col rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl"
-      >
-        <div className="flex items-center gap-2 border-b border-zinc-800 px-4 py-3">
-          <TerminalIcon className="h-4 w-4 shrink-0 text-zinc-400" />
-          <div className="min-w-0">
-            <p className="truncate text-sm font-semibold text-white">kubectl shell</p>
-            <p className="truncate text-[11px] text-zinc-500">
-              <span className="font-mono">{cluster}</span> control-plane node · KUBECONFIG and{" "}
-              <span className="font-mono">k</span> alias preset
-            </p>
-          </div>
-          <Button
-            variant="ghost"
-            size="icon"
-            title="Close shell"
-            aria-label="Close kubectl shell"
-            onClick={onClose}
-            className="ml-auto h-7 w-7 text-zinc-400 hover:text-white"
-          >
-            <X className="h-4 w-4" />
-          </Button>
+    <ModalShell
+      open
+      onClose={onClose}
+      ariaLabel="kubectl shell"
+      className="flex h-[90vh] w-[min(1500px,96vw)] flex-col rounded-none border border-zinc-800 bg-zinc-950 shadow-2xl"
+    >
+      <div className="flex items-center gap-2 border-b border-zinc-800 px-4 py-3">
+        <TerminalIcon className="h-4 w-4 shrink-0 text-zinc-400" />
+        <div className="min-w-0">
+          <p className="truncate text-sm font-semibold text-white">kubectl shell</p>
+          <p className="truncate text-[11px] text-zinc-500">
+            <span className="font-mono">{cluster}</span> control-plane node · KUBECONFIG and{" "}
+            <span className="font-mono">k</span> alias preset
+          </p>
         </div>
-        <div className="min-h-0 flex-1">
-          <InteractiveTerminal containerId={`${cluster}-control-plane`} cmd={cmd} />
-        </div>
+        <Button
+          variant="ghost"
+          size="icon"
+          title="Close shell"
+          aria-label="Close kubectl shell"
+          onClick={onClose}
+          className="ml-auto h-7 w-7 rounded-none text-zinc-400 hover:text-white"
+        >
+          <X className="h-4 w-4" />
+        </Button>
       </div>
-    </div>
+      <div className="min-h-0 flex-1">
+        <InteractiveTerminal containerId={`${cluster}-control-plane`} cmd={cmd} />
+      </div>
+    </ModalShell>
   );
 }

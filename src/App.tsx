@@ -47,10 +47,11 @@ const SettingsPage = React.lazy(() =>
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, disposeListener, events } from "./lib/api";
-import { primeContainerStore, startContainerStoreSync } from "./lib/containerStore";
+import { primeContainerStore, startContainerStoreSync, useContainerStore } from "./lib/containerStore";
 import { startContainerOpsSync, subscribeOpNotices } from "./lib/containerOps";
 import { primeDashboardStore, resetDashboardEngineData } from "./lib/dashboardStore";
 import { alertKindLabel } from "./lib/clusterAlerts";
+import { initTheme } from "./lib/theme";
 import {
   refreshRuns,
   requestNewProject,
@@ -59,7 +60,25 @@ import {
   useBuilderBadge,
 } from "./lib/builderStore";
 import { formatMs } from "./lib/builderSteps";
-import type { ClusterAlertsEvent, DaemonState } from "./types";
+import type { AlertFocus, ClusterAlertsEvent, DaemonState } from "./types";
+
+function alertTabForKind(kind?: string | null): string {
+  switch (kind) {
+    case "node-not-ready":
+      return "nodes";
+    case "pvc-pending":
+      return "pvcs";
+    case "api-down":
+      return "alerts";
+    case "crash-loop":
+    case "image-pull":
+    case "oom":
+    case "restart-spike":
+      return "podlist";
+    default:
+      return "alerts";
+  }
+}
 
 const MainLayout: React.FC = () => {
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
@@ -77,6 +96,11 @@ const MainLayout: React.FC = () => {
   const [trayCluster, setTrayCluster] = useState<string | null>(null);
   const toast = useToast();
   const builderBadge = useBuilderBadge();
+  const { containers } = useContainerStore();
+  const runningContainersCount =
+    daemonState === "Running"
+      ? containers.filter((c) => c.state === "running").length
+      : 0;
 
   const fetchEngineStatus = async () => {
     try {
@@ -91,14 +115,20 @@ const MainLayout: React.FC = () => {
   };
 
   useEffect(() => {
-    // Initialize Theme
-    const savedTheme = localStorage.getItem("theme");
-    if (savedTheme === "dark" || (!savedTheme && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
-      document.documentElement.classList.add("dark");
-      document.documentElement.classList.remove("light");
-    } else if (savedTheme === "light") {
-      document.documentElement.classList.remove("dark");
-      document.documentElement.classList.add("light");
+    // Initialize Theme via shared theme engine
+    const legacyTheme = !localStorage.getItem("hsx2dock-theme")
+      ? localStorage.getItem("theme")
+      : null;
+    initTheme(legacyTheme);
+    if (!localStorage.getItem("hsx2dock-theme")) {
+      api
+        .getAppConfig()
+        .then((cfg) => {
+          if (!localStorage.getItem("hsx2dock-theme") && cfg.theme) {
+            initTheme(cfg.theme);
+          }
+        })
+        .catch(() => {});
     }
 
     // The startup window size is set once by the backend (lib.rs). Doing it
@@ -161,6 +191,7 @@ const MainLayout: React.FC = () => {
     const unlistenEndpoint = disposeListener(
       events.onEndpointChanged(() => {
         setRefreshKey((k) => k + 1);
+        void fetchEngineStatus();
         // A different daemon means a different container list.
         void primeContainerStore(true);
         void primeDashboardStore(true);
@@ -192,14 +223,41 @@ const MainLayout: React.FC = () => {
       })
     );
 
-    // Cluster incident alerts: one plain toast per newly raised alert.
+    const navigateToAlert = (focus: {
+      cluster: string;
+      tab?: string;
+      object?: string | null;
+      namespace?: string | null;
+    }) => {
+      setTrayCluster(focus.cluster);
+      setActiveTab("kubernetes");
+      window.dispatchEvent(
+        new CustomEvent("hsx:open-cluster", {
+          detail: {
+            cluster: focus.cluster,
+            tab: focus.tab ?? "alerts",
+            object: focus.object ?? null,
+            namespace: focus.namespace ?? null,
+          },
+        })
+      );
+    };
+
+    // Cluster incident alerts: clickable toast opening the target cluster/tab/object.
     const unlistenAlerts = disposeListener(
       listen<ClusterAlertsEvent>("cluster-alerts", (e) => {
         for (const a of e.payload.fresh) {
           const title = `${alertKindLabel(a.kind)}: ${a.object}`;
           const description = `${a.cluster}${a.namespace ? "/" + a.namespace : ""} — ${a.message}`;
-          if (a.severity === "error") toast.error(title, description);
-          else toast.info(title, description);
+          const onClick = () =>
+            navigateToAlert({
+              cluster: a.cluster,
+              tab: alertTabForKind(a.kind),
+              object: a.object,
+              namespace: a.namespace,
+            });
+          if (a.severity === "error") toast.error(title, description, { onClick });
+          else toast.info(title, description, { onClick });
         }
       })
     );
@@ -208,11 +266,21 @@ const MainLayout: React.FC = () => {
     const unlistenFocus = disposeListener(
       getCurrentWindow().onFocusChanged(async (e) => {
         if (!e.payload) return;
-        const name = await api.takeAlertFocus().catch(() => null);
-        if (!name) return;
-        setTrayCluster(name);
-        setActiveTab("kubernetes");
-        window.dispatchEvent(new CustomEvent("hsx:open-cluster", { detail: name }));
+        const focus = (await api.takeAlertFocus().catch(() => null)) as
+          | string
+          | AlertFocus
+          | null;
+        if (!focus) return;
+        if (typeof focus === "string") {
+          navigateToAlert({ cluster: focus, tab: "alerts", object: null });
+        } else if (focus.cluster) {
+          navigateToAlert({
+            cluster: focus.cluster,
+            tab: alertTabForKind(focus.kind),
+            object: focus.object ?? null,
+            namespace: focus.namespace ?? null,
+          });
+        }
       })
     );
 
@@ -302,6 +370,8 @@ const MainLayout: React.FC = () => {
       {/* Sidebar Navigation */}
       <Sidebar
         activeTab={activeTab}
+        daemonState={daemonState}
+        runningContainersCount={runningContainersCount}
         builderBadge={builderBadge}
         setActiveTab={(tab) => {
           // Manual navigation always lands on the page's normal entry point,
@@ -352,7 +422,10 @@ const MainLayout: React.FC = () => {
                 {activeTab === "dashboard" && (
                   <DashboardPage
                     daemonState={daemonState}
-                    onNavigate={(tab) => setActiveTab(tab)}
+                    onNavigate={(tab) => {
+                      setTrayCluster(null);
+                      setActiveTab(tab);
+                    }}
                   />
                 )}
                 {activeTab === "containers" && (
@@ -371,7 +444,14 @@ const MainLayout: React.FC = () => {
                   <ImagesPage refreshKey={refreshKey} daemonState={daemonState} onOpenBuilder={openBuilderNew} />
                 )}
                 {activeTab === "builder" && (
-                  <BuilderPage daemonState={daemonState} onOpenSettings={() => setActiveTab("settings")} />
+                  <BuilderPage
+                    daemonState={daemonState}
+                    onOpenSettings={() => {
+                      setTrayCluster(null);
+                      setActiveTab("settings");
+                    }}
+                    {...({ refreshKey } as Record<string, unknown>)}
+                  />
                 )}
                 {activeTab === "volumes" && <VolumesPage refreshKey={refreshKey} daemonState={daemonState} />}
                 {activeTab === "networks" && <NetworksPage refreshKey={refreshKey} daemonState={daemonState} />}
@@ -380,10 +460,21 @@ const MainLayout: React.FC = () => {
                     refreshKey={refreshKey}
                     daemonState={daemonState}
                     openCluster={trayCluster}
+                    {...({ onConsumeCluster: () => setTrayCluster(null) } as Record<string, unknown>)}
                   />
                 )}
-                {activeTab === "compose" && <ComposePage daemonState={daemonState} />}
-                {activeTab === "gateway" && <GatewayPage daemonState={daemonState} />}
+                {activeTab === "compose" && (
+                  <ComposePage
+                    daemonState={daemonState}
+                    {...({ refreshKey } as Record<string, unknown>)}
+                  />
+                )}
+                {activeTab === "gateway" && (
+                  <GatewayPage
+                    daemonState={daemonState}
+                    {...({ refreshKey } as Record<string, unknown>)}
+                  />
+                )}
                 {activeTab === "mcp" && <McpPage />}
                 {activeTab === "settings" && <SettingsPage refreshKey={refreshKey} />}
               </Suspense>
@@ -395,54 +486,73 @@ const MainLayout: React.FC = () => {
 
       {/* Slide-over Container Details Drawer */}
       {selectedContainerId && (
-        <Suspense fallback={null}>
-          <ContainerDetailsDrawer
-            key={selectedContainerId}
-            containerId={selectedContainerId}
-            initialTab={drawerTab}
-            debug={drawerDebug}
-            editLimits={drawerEdit}
-            onOpenEditConfig={(details) => {
-              setWizardEditTarget({ id: details.id, details });
-              setIsWizardOpen(true);
-            }}
-            onClose={() => {
-              setSelectedContainerId(null);
-              setDrawerDebug(false);
-              setDrawerEdit(false);
-            }}
-          />
-        </Suspense>
+        <ErrorBoundary
+          key={selectedContainerId}
+          label="Container details"
+          onDismiss={() => {
+            setSelectedContainerId(null);
+            setDrawerDebug(false);
+            setDrawerEdit(false);
+          }}
+        >
+          <Suspense fallback={null}>
+            <ContainerDetailsDrawer
+              key={selectedContainerId}
+              containerId={selectedContainerId}
+              initialTab={drawerTab}
+              debug={drawerDebug}
+              editLimits={drawerEdit}
+              onOpenEditConfig={(details) => {
+                setWizardEditTarget({ id: details.id, details });
+                setIsWizardOpen(true);
+              }}
+              onClose={() => {
+                setSelectedContainerId(null);
+                setDrawerDebug(false);
+                setDrawerEdit(false);
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Run / Edit Container Wizard Modal */}
       {isWizardOpen && (
-        <Suspense fallback={null}>
-          <RunContainerWizard
-            isOpen={isWizardOpen}
-            editTarget={wizardEditTarget}
-            initialImage={wizardImage}
-            onClose={() => {
-              setIsWizardOpen(false);
-              setWizardEditTarget(null);
-              setWizardImage("");
-            }}
-            onSuccess={(newId) => {
-              setRefreshKey((k) => k + 1);
-              // Recreate swaps the container id inside its group on the
-              // backend; reload list and groups so the next group save does
-              // not write the stale id back.
-              void primeContainerStore(true);
-              if (wizardEditTarget && selectedContainerId === wizardEditTarget.id) {
-                if (newId) {
-                  setSelectedContainerId(newId);
-                } else {
-                  setSelectedContainerId(null);
+        <ErrorBoundary
+          label="Run container wizard"
+          onDismiss={() => {
+            setIsWizardOpen(false);
+            setWizardEditTarget(null);
+            setWizardImage("");
+          }}
+        >
+          <Suspense fallback={null}>
+            <RunContainerWizard
+              isOpen={isWizardOpen}
+              editTarget={wizardEditTarget}
+              initialImage={wizardImage}
+              onClose={() => {
+                setIsWizardOpen(false);
+                setWizardEditTarget(null);
+                setWizardImage("");
+              }}
+              onSuccess={(newId) => {
+                setRefreshKey((k) => k + 1);
+                // Recreate swaps the container id inside its group on the
+                // backend; reload list and groups so the next group save does
+                // not write the stale id back.
+                void primeContainerStore(true);
+                if (wizardEditTarget && selectedContainerId === wizardEditTarget.id) {
+                  if (newId) {
+                    setSelectedContainerId(newId);
+                  } else {
+                    setSelectedContainerId(null);
+                  }
                 }
-              }
-            }}
-          />
-        </Suspense>
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
     </div>
   );
@@ -453,9 +563,13 @@ const REFRESH_IN_PLACE = new Set([
   "dashboard",
   "containers",
   "images",
+  "builder",
   "volumes",
   "networks",
   "kubernetes",
+  "compose",
+  "gateway",
+  "mcp",
   // Settings holds the binary-update panels: an engine update restarts the
   // daemon, and a remount there reset the tab and blinked the whole page.
   "settings",

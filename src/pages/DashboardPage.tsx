@@ -15,7 +15,7 @@ import { useToast } from "../components/ui/Toast";
 import { useModal } from "../components/ui/ModalContext";
 import { StatTileSkeleton, ChartSkeleton, DonutSkeleton, KeyValueSkeleton } from "../components/ui/Skeleton";
 import { api, events } from "../lib/api";
-import { useContainerStore } from "../lib/containerStore";
+import { getContainerStore, useContainerStore } from "../lib/containerStore";
 import {
   primeDashboardStore,
   refreshDashboardClusters,
@@ -60,6 +60,269 @@ const MAX_SAMPLES = 120;
  * is already populated instead of replaying "Collecting samples…" from zero.
  */
 const seriesCache: StatSample[] = [];
+
+interface DashboardLiveChartsProps {
+  daemonState: DaemonState;
+  isRunning: boolean;
+  runningCount: number;
+  totalMem: number;
+  totalCpus: number;
+  clustersCard: React.ReactNode;
+}
+
+/**
+ * Isolates the 2s `useSeries` live charts from the rest of DashboardPage so
+ * KPI tiles, cluster cards, storage donut, and engine specs do not re-render
+ * on every telemetry tick.
+ */
+const DashboardLiveCharts = React.memo<DashboardLiveChartsProps>(
+  function DashboardLiveCharts({
+    daemonState,
+    isRunning,
+    runningCount,
+    totalMem,
+    totalCpus,
+    clustersCard,
+  }) {
+    const { samples, push, reset } = useSeries<StatSample>(MAX_SAMPLES, seriesCache);
+    const totalCpusRef = useRef(totalCpus);
+    totalCpusRef.current = totalCpus;
+
+    useEffect(() => {
+      let unlistenStats: (() => void) | undefined;
+      let disposed = false;
+      let prevNet: Record<string, { rx: number; tx: number }> = {};
+      let lastTs = Date.now();
+
+      events
+        .onContainerStatsTick((tick: Record<string, ContainerStats>) => {
+          const now = Date.now();
+          const dt = Math.max(0.5, (now - lastTs) / 1000);
+          lastTs = now;
+
+          // Read synchronously from containerStore so Kind nodes are never
+          // counted before a render effect catches up.
+          const kindIds = new Set(
+            getContainerStore().containers
+              .filter((c) => c.kind_cluster)
+              .map((c) => c.id)
+          );
+
+          const ids = Object.keys(tick);
+          let cpuSum = 0;
+          let memSum = 0;
+          let rxRate = 0;
+          let txRate = 0;
+          const nextNet: Record<string, { rx: number; tx: number }> = {};
+
+          let counted = 0;
+          for (const id of ids) {
+            if (kindIds.has(id)) continue;
+            counted += 1;
+            const s = tick[id];
+            const rx = s.net_rx ?? 0;
+            const tx = s.net_tx ?? 0;
+            const prev = prevNet[id];
+            if (prev) {
+              rxRate += Math.max(0, rx - prev.rx) / dt;
+              txRate += Math.max(0, tx - prev.tx) / dt;
+            }
+            nextNet[id] = { rx, tx };
+            cpuSum += s.cpu_percent ?? 0;
+            memSum += s.mem_usage ?? 0;
+          }
+          prevNet = nextNet;
+          if (document.hidden) return;
+
+          // Normalize aggregate container CPU % by host cores when known so
+          // multi-core workloads reflect true host utilization; otherwise use
+          // average across running containers without clamping above 100%.
+          const hostCpus = totalCpusRef.current;
+          const cpuPct =
+            counted === 0 ? 0 : hostCpus > 0 ? cpuSum / hostCpus : cpuSum / counted;
+
+          const sample: StatSample = {
+            cpu: cpuPct,
+            mem: memSum,
+            rxRate,
+            txRate,
+          };
+          seriesCache.push(sample);
+          if (seriesCache.length > MAX_SAMPLES) {
+            seriesCache.splice(0, seriesCache.length - MAX_SAMPLES);
+          }
+          push(sample);
+        })
+        .then((u) => {
+          if (disposed) u();
+          else unlistenStats = u;
+        });
+
+      return () => {
+        disposed = true;
+        if (unlistenStats) unlistenStats();
+      };
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [daemonState]);
+
+    useEffect(() => {
+      if (!isRunning) {
+        seriesCache.length = 0;
+        reset();
+      }
+    }, [isRunning, reset]);
+
+    const last = samples.length ? samples[samples.length - 1] : undefined;
+    const { cpuSeries, memSeries, rxSeries, txSeries, maxCpu } = useMemo(
+      () => {
+        const cpu = samples.map((s) => s.cpu);
+        return {
+          cpuSeries: cpu,
+          memSeries: samples.map((s) => s.mem),
+          rxSeries: samples.map((s) => s.rxRate),
+          txSeries: samples.map((s) => s.txRate),
+          maxCpu: cpu.length ? Math.max(...cpu) : 0,
+        };
+      },
+      [samples]
+    );
+
+    return (
+      <>
+        <div className="grid min-h-0 flex-[1.15] auto-rows-fr grid-cols-1 gap-3 lg:grid-cols-2">
+          <Card className="flex min-h-[132px] flex-col gap-2 p-3 [@media(max-height:820px)]:min-h-[104px]">
+            <div className="flex shrink-0 items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-white">CPU Usage</h3>
+                <p className="truncate text-[11px] text-zinc-500">
+                  {totalCpus > 0
+                    ? `Across ${runningCount} running ${runningCount === 1 ? "container" : "containers"} (${totalCpus} CPU cores)`
+                    : `Average across ${runningCount} running ${runningCount === 1 ? "container" : "containers"}`}
+                </p>
+              </div>
+              <span className="shrink-0 text-sm font-medium tabular-nums text-cyan-400">
+                {last ? `${last.cpu.toFixed(1)}%` : "—"}
+              </span>
+            </div>
+            <div className="min-h-0 flex-1">
+              {isRunning && samples.length === 0 ? (
+                runningCount > 0 ? (
+                  <ChartSkeleton hint="Collecting samples…" />
+                ) : (
+                  <ChartSkeleton hint="No running containers" pulse={false} />
+                )
+              ) : (
+                <motion.div
+                  className="h-full"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  transition={{ duration: 0.35 }}
+                >
+                  <AreaChart
+                    series={[{ name: "CPU", color: "#22d3ee", data: cpuSeries }]}
+                    formatValue={(v) => `${v.toFixed(0)}%`}
+                    yMax={maxCpu > 100 ? undefined : 100}
+                    emptyHint={isRunning ? "Collecting samples…" : "Engine not running"}
+                    timeHint={`last ${MAX_SAMPLES} samples (≈4 min)`}
+                  />
+                </motion.div>
+              )}
+            </div>
+          </Card>
+
+          <Card className="flex min-h-[132px] flex-col gap-2 p-3 [@media(max-height:820px)]:min-h-[104px]">
+            <div className="flex shrink-0 items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-white">Memory Usage</h3>
+                <p className="truncate text-[11px] text-zinc-500">
+                  {totalMem > 0
+                    ? `${(((last?.mem ?? 0) / totalMem) * 100).toFixed(1)}% of ${formatBytes(totalMem)}`
+                    : "Total limit unavailable"}
+                </p>
+              </div>
+              <span className="shrink-0 text-sm font-medium tabular-nums text-lime-400">
+                {last ? formatBytes(last.mem) : "—"}
+              </span>
+            </div>
+            <div className="min-h-0 flex-1">
+              {isRunning && samples.length === 0 ? (
+                runningCount > 0 ? (
+                  <ChartSkeleton hint="Collecting samples…" />
+                ) : (
+                  <ChartSkeleton hint="No running containers" pulse={false} />
+                )
+              ) : (
+                <motion.div
+                  className="h-full"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  transition={{ duration: 0.35 }}
+                >
+                  <AreaChart
+                    series={[{ name: "Memory", color: "#a3e635", data: memSeries }]}
+                    formatValue={(v) => formatBytes(v)}
+                    yMax={totalMem > 0 ? totalMem : undefined}
+                    emptyHint={isRunning ? "Collecting samples…" : "Engine not running"}
+                    timeHint={`last ${MAX_SAMPLES} samples (≈4 min)`}
+                  />
+                </motion.div>
+              )}
+            </div>
+          </Card>
+        </div>
+
+        <div className="grid min-h-0 flex-[1.15] auto-rows-fr grid-cols-1 gap-3 lg:grid-cols-2">
+          <Card className="flex min-h-[132px] flex-col gap-2 p-3 [@media(max-height:820px)]:min-h-[104px]">
+            <div className="flex shrink-0 items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-white">Network I/O</h3>
+                <p className="truncate text-[11px] text-zinc-500">
+                  Aggregate throughput across containers
+                </p>
+              </div>
+              <div className="flex shrink-0 gap-3 text-xs tabular-nums">
+                <span className="text-sky-400">
+                  ↓ {last ? `${formatBytes(last.rxRate)}/s` : "—"}
+                </span>
+                <span className="text-orange-400">
+                  ↑ {last ? `${formatBytes(last.txRate)}/s` : "—"}
+                </span>
+              </div>
+            </div>
+            <div className="min-h-0 flex-1">
+              {isRunning && samples.length === 0 ? (
+                runningCount > 0 ? (
+                  <ChartSkeleton hint="Collecting samples…" />
+                ) : (
+                  <ChartSkeleton hint="No running containers" pulse={false} />
+                )
+              ) : (
+                <motion.div
+                  className="h-full"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  transition={{ duration: 0.35 }}
+                >
+                  <AreaChart
+                    series={[
+                      { name: "Download", color: "#38bdf8", data: rxSeries },
+                      { name: "Upload", color: "#fb923c", data: txSeries },
+                    ]}
+                    formatValue={(v) => `${formatBytes(v)}/s`}
+                    emptyHint={isRunning ? "Collecting samples…" : "Engine not running"}
+                    timeHint={`last ${MAX_SAMPLES} samples (≈4 min)`}
+                  />
+                </motion.div>
+              )}
+            </div>
+          </Card>
+
+          {clustersCard}
+        </div>
+      </>
+    );
+  }
+);
 
 /**
  * The page fills `main` exactly (the app clips overflow rather than scrolling),
@@ -109,11 +372,6 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   }, []);
   const kindNetwork = networks.find((n) => n.name === "kind");
 
-  // Kind node ids, so their CPU/memory never inflates the user's charts.
-  const kindIdsRef = useRef<Set<string>>(new Set());
-
-  const { samples, push, reset } = useSeries<StatSample>(MAX_SAMPLES, seriesCache);
-
   // Kind node containers live on the Kubernetes tab — exclude them so the
   // dashboard reflects the user's own containers.
   const appContainers = useMemo(() => containers.filter((c) => !c.kind_cluster), [containers]);
@@ -122,14 +380,6 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     [appContainers]
   );
   const isRunning = daemonState === "Running";
-
-  // Keep the Kind container id set current so their stats never reach the
-  // user-facing charts (the engine reports every running container).
-  useEffect(() => {
-    kindIdsRef.current = new Set(
-      containers.filter((c) => c.kind_cluster).map((c) => c.id)
-    );
-  }, [containers]);
 
   // Cluster status for the dashboard card. Clusters change slowly, so a gentle
   // poll is enough while the engine is up.
@@ -144,84 +394,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     return () => window.clearInterval(timer);
   }, [isRunning]);
 
-  const loadData = async () => {
+  useEffect(() => {
     // Cached panels stay on screen; the store only revalidates what is stale
     // and emits when the answer actually differs from the cache.
-    await primeDashboardStore();
-  };
-
-  useEffect(() => {
-    loadData();
-
-    let unlistenStats: (() => void) | undefined;
-    let disposed = false;
-    let prevNet: Record<string, { rx: number; tx: number }> = {};
-    let lastTs = Date.now();
-
-    events.onContainerStatsTick((tick: Record<string, ContainerStats>) => {
-      const now = Date.now();
-      const dt = Math.max(0.5, (now - lastTs) / 1000);
-      lastTs = now;
-
-      const ids = Object.keys(tick);
-      let cpuSum = 0;
-      let memSum = 0;
-      let rxRate = 0;
-      let txRate = 0;
-      const nextNet: Record<string, { rx: number; tx: number }> = {};
-
-      let counted = 0;
-      for (const id of ids) {
-        // Kind nodes belong to the Kubernetes tab; they must not move the
-        // dashboard's CPU/memory/network charts.
-        if (kindIdsRef.current.has(id)) continue;
-        counted += 1;
-        const s = tick[id];
-        const rx = s.net_rx ?? 0;
-        const tx = s.net_tx ?? 0;
-        const prev = prevNet[id];
-        if (prev) {
-          rxRate += Math.max(0, rx - prev.rx) / dt;
-          txRate += Math.max(0, tx - prev.tx) / dt;
-        }
-        nextNet[id] = { rx, tx };
-        cpuSum += s.cpu_percent ?? 0;
-        memSum += s.mem_usage ?? 0;
-      }
-      prevNet = nextNet;
-      // Hidden window: nobody sees the charts, so skip the store write (one
-      // re-render per 2s otherwise). The rate baseline above still advances.
-      if (document.hidden) return;
-
-      const sample: StatSample = {
-        cpu: counted ? cpuSum / counted : 0,
-        mem: memSum,
-        rxRate,
-        txRate,
-      };
-      seriesCache.push(sample);
-      if (seriesCache.length > MAX_SAMPLES) {
-        seriesCache.splice(0, seriesCache.length - MAX_SAMPLES);
-      }
-      push(sample);
-    }).then((u) => {
-      if (disposed) u();
-      else unlistenStats = u;
-    });
-
-    return () => {
-      disposed = true;
-      if (unlistenStats) unlistenStats();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    void primeDashboardStore();
   }, [daemonState]);
-
-  useEffect(() => {
-    if (!isRunning) {
-      seriesCache.length = 0;
-      reset();
-    }
-  }, [isRunning, reset]);
 
   const handlePrune = async () => {
     const confirmed = await modal.showConfirm(
@@ -244,16 +421,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   };
 
   const totalMem = engineInfo?.memory_total ?? 0;
-  const last = samples.length ? samples[samples.length - 1] : undefined;
-  const { cpuSeries, memSeries, rxSeries, txSeries } = useMemo(
-    () => ({
-      cpuSeries: samples.map((s) => s.cpu),
-      memSeries: samples.map((s) => s.mem),
-      rxSeries: samples.map((s) => s.rxRate),
-      txSeries: samples.map((s) => s.txRate),
-    }),
-    [samples]
-  );
+  const totalCpus = engineInfo?.cpus ?? 0;
 
   const runningClusters = clusters.filter((c) => c.running).length;
 
@@ -364,6 +532,98 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     ["Kubeconfig", kindStatus?.installed ? "isolated (hsx2dock)" : "not created"],
   ];
 
+  const clustersCard = useMemo(
+    () => (
+      <Card className="flex min-h-[132px] flex-col gap-2 p-3 [@media(max-height:820px)]:min-h-[104px]">
+        <div className="flex shrink-0 items-center justify-between gap-2">
+          <div className="min-w-0">
+            <h3 className="text-sm font-semibold text-white">Kubernetes Clusters</h3>
+            <p className="truncate text-[11px] text-zinc-500">
+              {loading
+                ? "Loading clusters…"
+                : clusters.length === 0
+                  ? isRunning
+                    ? "No clusters yet"
+                    : "Engine not running"
+                  : `${runningClusters} of ${clusters.length} running`}
+            </p>
+          </div>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => onNavigate("kubernetes")}
+            className="shrink-0 text-[11px] text-zinc-400 hover:text-zinc-100"
+          >
+            View all
+          </Button>
+        </div>
+        <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto">
+          {isRunning && loading && <KeyValueSkeleton rows={3} compact />}
+          {!loading && clusters.length === 0 && (
+            <div className="flex h-full flex-col items-center justify-center gap-1 text-center">
+              <Boxes className="h-7 w-7 text-zinc-600" />
+              <p className="text-[11px] text-zinc-500">
+                {isRunning
+                  ? "Create a cluster on the Kubernetes page"
+                  : "Start the engine to manage clusters"}
+              </p>
+            </div>
+          )}
+          {clusters.slice(0, 8).map((c) => {
+            const parts: string[] = [];
+            if (c.running) {
+              if (c.cpu_percent != null) parts.push(`${c.cpu_percent.toFixed(1)}% CPU`);
+              if (c.mem_used_mb != null) parts.push(`${c.mem_used_mb.toFixed(0)} MB RAM`);
+              if (c.disk_size_bytes != null && c.disk_size_bytes > 0) {
+                parts.push(formatBytes(c.disk_size_bytes));
+              }
+            }
+
+            return (
+              <button
+                key={c.name}
+                type="button"
+                onClick={() => onNavigate("kubernetes")}
+                className="flex w-full items-center gap-2 rounded-lg border border-zinc-800/60 bg-zinc-900/40 px-2.5 py-1.5 text-left transition-colors hover:bg-zinc-800/60"
+              >
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 shrink-0 rounded-full",
+                    c.running ? "bg-emerald-400" : "bg-zinc-500"
+                  )}
+                />
+                <span className="min-w-0 flex-1 truncate text-xs font-medium text-zinc-200">
+                  {c.name}
+                </span>
+                <div className="shrink-0 flex items-center gap-2 text-[10px] tabular-nums text-zinc-400">
+                  {c.running ? (
+                    <>
+                      <span className="text-zinc-400">
+                        {c.running_nodes}/{c.node_count} nodes
+                        {c.uptime_seconds != null ? ` · ${formatDuration(c.uptime_seconds)}` : ""}
+                      </span>
+                      {parts.length > 0 && (
+                        <span className="text-zinc-300 font-mono bg-zinc-800/70 px-1.5 py-0.5 rounded border border-zinc-700/50">
+                          {parts.join(" · ")}
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <span className="text-zinc-500">
+                      stopped
+                      {c.last_started_at ? ` · last run ${formatRelativeTime(c.last_started_at)}` : ""}
+                    </span>
+                  )}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </Card>
+    ),
+    [clusters, loading, isRunning, runningClusters, onNavigate]
+  );
+
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-4">
       {/* KPI strip — every metric appears exactly once */}
@@ -408,230 +668,15 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         })}
       </div>
 
-      {/* Live resource charts — each row shares the leftover height */}
-      <div className="grid min-h-0 flex-[1.15] auto-rows-fr grid-cols-1 gap-3 lg:grid-cols-2">
-        <Card className="flex min-h-[132px] flex-col gap-2 p-3 [@media(max-height:820px)]:min-h-[104px]">
-          <div className="flex shrink-0 items-start justify-between gap-2">
-            <div className="min-w-0">
-              <h3 className="text-sm font-semibold text-white">CPU Usage</h3>
-              <p className="truncate text-[11px] text-zinc-500">
-                Average across {runningCount} running{" "}
-                {runningCount === 1 ? "container" : "containers"}
-              </p>
-            </div>
-            <span className="shrink-0 text-sm font-medium tabular-nums text-cyan-400">
-              {last ? `${last.cpu.toFixed(1)}%` : "—"}
-            </span>
-          </div>
-          <div className="min-h-0 flex-1">
-            {isRunning && samples.length === 0 ? (
-              // No running container means no stats tick will ever arrive:
-              // a pulsing "collecting" placeholder would animate forever.
-              runningCount > 0 ? (
-                <ChartSkeleton hint="Collecting samples…" />
-              ) : (
-                <ChartSkeleton hint="No running containers" pulse={false} />
-              )
-            ) : (
-              <motion.div
-                className="h-full"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                transition={{ duration: 0.35 }}
-              >
-                <AreaChart
-                  series={[{ name: "CPU", color: "#22d3ee", data: cpuSeries }]}
-                  formatValue={(v) => `${v.toFixed(0)}%`}
-                  yMax={100}
-                  emptyHint={isRunning ? "Collecting samples…" : "Engine not running"}
-                  timeHint={`last ${MAX_SAMPLES} samples (≈4 min)`}
-                />
-              </motion.div>
-            )}
-          </div>
-        </Card>
-
-        <Card className="flex min-h-[132px] flex-col gap-2 p-3 [@media(max-height:820px)]:min-h-[104px]">
-          <div className="flex shrink-0 items-start justify-between gap-2">
-            <div className="min-w-0">
-              <h3 className="text-sm font-semibold text-white">Memory Usage</h3>
-              <p className="truncate text-[11px] text-zinc-500">
-                {totalMem > 0
-                  ? `${(((last?.mem ?? 0) / totalMem) * 100).toFixed(1)}% of ${formatBytes(totalMem)}`
-                  : "Total limit unavailable"}
-              </p>
-            </div>
-            <span className="shrink-0 text-sm font-medium tabular-nums text-lime-400">
-              {last ? formatBytes(last.mem) : "—"}
-            </span>
-          </div>
-          <div className="min-h-0 flex-1">
-            {isRunning && samples.length === 0 ? (
-              // No running container means no stats tick will ever arrive:
-              // a pulsing "collecting" placeholder would animate forever.
-              runningCount > 0 ? (
-                <ChartSkeleton hint="Collecting samples…" />
-              ) : (
-                <ChartSkeleton hint="No running containers" pulse={false} />
-              )
-            ) : (
-              <motion.div
-                className="h-full"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                transition={{ duration: 0.35 }}
-              >
-                <AreaChart
-                  series={[{ name: "Memory", color: "#a3e635", data: memSeries }]}
-                  formatValue={(v) => formatBytes(v)}
-                  yMax={totalMem > 0 ? totalMem : undefined}
-                  emptyHint={isRunning ? "Collecting samples…" : "Engine not running"}
-                  timeHint={`last ${MAX_SAMPLES} samples (≈4 min)`}
-                />
-              </motion.div>
-            )}
-          </div>
-        </Card>
-      </div>
-
-      <div className="grid min-h-0 flex-[1.15] auto-rows-fr grid-cols-1 gap-3 lg:grid-cols-2">
-        <Card className="flex min-h-[132px] flex-col gap-2 p-3 [@media(max-height:820px)]:min-h-[104px]">
-          <div className="flex shrink-0 items-start justify-between gap-2">
-            <div className="min-w-0">
-              <h3 className="text-sm font-semibold text-white">Network I/O</h3>
-              <p className="truncate text-[11px] text-zinc-500">
-                Aggregate throughput across containers
-              </p>
-            </div>
-            <div className="flex shrink-0 gap-3 text-xs tabular-nums">
-              <span className="text-sky-400">
-                ↓ {last ? `${formatBytes(last.rxRate)}/s` : "—"}
-              </span>
-              <span className="text-orange-400">
-                ↑ {last ? `${formatBytes(last.txRate)}/s` : "—"}
-              </span>
-            </div>
-          </div>
-          <div className="min-h-0 flex-1">
-            {isRunning && samples.length === 0 ? (
-              // No running container means no stats tick will ever arrive:
-              // a pulsing "collecting" placeholder would animate forever.
-              runningCount > 0 ? (
-                <ChartSkeleton hint="Collecting samples…" />
-              ) : (
-                <ChartSkeleton hint="No running containers" pulse={false} />
-              )
-            ) : (
-              <motion.div
-                className="h-full"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                transition={{ duration: 0.35 }}
-              >
-                <AreaChart
-                  series={[
-                    { name: "Download", color: "#38bdf8", data: rxSeries },
-                    { name: "Upload", color: "#fb923c", data: txSeries },
-                  ]}
-                  formatValue={(v) => `${formatBytes(v)}/s`}
-                  emptyHint={isRunning ? "Collecting samples…" : "Engine not running"}
-                  timeHint={`last ${MAX_SAMPLES} samples (≈4 min)`}
-                />
-              </motion.div>
-            )}
-          </div>
-        </Card>
-
-        <Card className="flex min-h-[132px] flex-col gap-2 p-3 [@media(max-height:820px)]:min-h-[104px]">
-          <div className="flex shrink-0 items-center justify-between gap-2">
-            <div className="min-w-0">
-              <h3 className="text-sm font-semibold text-white">Kubernetes Clusters</h3>
-              <p className="truncate text-[11px] text-zinc-500">
-                {loading
-                  ? "Loading clusters…"
-                  : clusters.length === 0
-                    ? isRunning
-                      ? "No clusters yet"
-                      : "Engine not running"
-                    : `${runningClusters} of ${clusters.length} running`}
-              </p>
-            </div>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => onNavigate("kubernetes")}
-              className="shrink-0 text-[11px] text-zinc-400 hover:text-zinc-100"
-            >
-              View all
-            </Button>
-          </div>
-          <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto">
-            {isRunning && loading && (
-              <KeyValueSkeleton rows={3} compact />
-            )}
-            {!loading && clusters.length === 0 && (
-              <div className="flex h-full flex-col items-center justify-center gap-1 text-center">
-                <Boxes className="h-7 w-7 text-zinc-600" />
-                <p className="text-[11px] text-zinc-500">
-                  {isRunning
-                    ? "Create a cluster on the Kubernetes page"
-                    : "Start the engine to manage clusters"}
-                </p>
-              </div>
-            )}
-            {clusters.slice(0, 8).map((c) => {
-              // Resource usage for running clusters; last run for stopped ones.
-              const parts: string[] = [];
-              if (c.running) {
-                if (c.cpu_percent != null) parts.push(`${c.cpu_percent.toFixed(1)}% CPU`);
-                if (c.mem_used_mb != null) parts.push(`${c.mem_used_mb.toFixed(0)} MB RAM`);
-                if (c.disk_size_bytes != null && c.disk_size_bytes > 0) {
-                  parts.push(formatBytes(c.disk_size_bytes));
-                }
-              }
-
-              return (
-                <button
-                  key={c.name}
-                  type="button"
-                  onClick={() => onNavigate("kubernetes")}
-                  className="flex w-full items-center gap-2 rounded-lg border border-zinc-800/60 bg-zinc-900/40 px-2.5 py-1.5 text-left transition-colors hover:bg-zinc-800/60"
-                >
-                  <span
-                    className={cn(
-                      "h-1.5 w-1.5 shrink-0 rounded-full",
-                      c.running ? "bg-emerald-400" : "bg-zinc-500"
-                    )}
-                  />
-                  <span className="min-w-0 flex-1 truncate text-xs font-medium text-zinc-200">
-                    {c.name}
-                  </span>
-                  <div className="shrink-0 flex items-center gap-2 text-[10px] tabular-nums text-zinc-400">
-                    {c.running ? (
-                      <>
-                        <span className="text-zinc-400">
-                          {c.running_nodes}/{c.node_count} nodes
-                          {c.uptime_seconds != null ? ` · ${formatDuration(c.uptime_seconds)}` : ""}
-                        </span>
-                        {parts.length > 0 && (
-                          <span className="text-zinc-300 font-mono bg-zinc-800/70 px-1.5 py-0.5 rounded border border-zinc-700/50">
-                            {parts.join(" · ")}
-                          </span>
-                        )}
-                      </>
-                    ) : (
-                      <span className="text-zinc-500">
-                        stopped
-                        {c.last_started_at ? ` · last run ${formatRelativeTime(c.last_started_at)}` : ""}
-                      </span>
-                    )}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </Card>
-      </div>
+      {/* Live resource charts — isolated in DashboardLiveCharts so 2s ticks skip the rest of the page */}
+      <DashboardLiveCharts
+        daemonState={daemonState}
+        isRunning={isRunning}
+        runningCount={runningCount}
+        totalMem={totalMem}
+        totalCpus={totalCpus}
+        clustersCard={clustersCard}
+      />
 
       {/* Storage · Engine · Containers */}
       <div className="grid min-h-0 flex-[1.25] auto-rows-fr grid-cols-1 gap-3 lg:grid-cols-2 xl:grid-cols-3">

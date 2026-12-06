@@ -502,12 +502,19 @@ impl AppConfig {
                             .duration_since(std::time::UNIX_EPOCH)
                             .map_or(0, |d| d.as_secs());
                         let backup = path.with_extension(format!("toml.corrupt-{stamp}"));
-                        let _ = tokio::fs::rename(&path, &backup).await;
-                        tracing::error!(
-                            "Config file {} could not be read ({e:#}); kept it as {} and started with defaults",
-                            path.display(),
-                            backup.display()
-                        );
+                        if let Err(re) = tokio::fs::rename(&path, &backup).await {
+                            CONFIG_UNREADABLE.store(true, std::sync::atomic::Ordering::SeqCst);
+                            tracing::error!(
+                                "Config file {} could not be read ({e:#}) and backup rename failed ({re}); started with defaults and will not overwrite it",
+                                path.display()
+                            );
+                        } else {
+                            tracing::error!(
+                                "Config file {} could not be read ({e:#}); kept it as {} and started with defaults",
+                                path.display(),
+                                backup.display()
+                            );
+                        }
                         return Ok(Self::default());
                     }
                 };
@@ -533,30 +540,41 @@ impl AppConfig {
     async fn load_and_migrate(path: &std::path::Path) -> anyhow::Result<(Self, bool)> {
         let content = tokio::fs::read_to_string(path).await?;
         let mut cfg: AppConfig = toml::from_str(&content)?;
+        if cfg.active_endpoint.as_deref() == Some("local") {
+            cfg.active_endpoint = None;
+        }
         let stale = cfg.schema_version < CONFIG_SCHEMA_VERSION;
         cfg.migrate();
         Ok((cfg, stale))
     }
 
-    /// One-time upgrades for files written by older versions. Idempotent: only
-    /// acts when the file predates the flag it changes.
+    /// One-time upgrades for files written by older versions. Idempotent: each
+    /// step only runs for files predating that specific schema version so
+    /// explicit user opt-outs on newer schemas are preserved.
     fn migrate(&mut self) {
-        if self.schema_version < CONFIG_SCHEMA_VERSION {
-            // Before this schema the CLI bridge shipped off-by-default. A user
-            // who never touched it has `false` stored, which we now flip on —
-            // the app's whole point is wiring `docker` to its engine.
+        if self.schema_version < 1 {
+            // Before schema 1 the CLI bridge shipped off-by-default.
             self.cli_bridge_enabled = true;
             self.cli_bridge_set_default = true;
-            // Schema 2 makes close-to-tray the default. Files written by the
-            // first release lack the key (already flipped by the serde default)
-            // or stored `false` from the toggle — both move to the new default
-            // so the installed app behaves like a fresh one.
+        }
+        if self.schema_version < 2 {
+            // Schema 2 makes close-to-tray the default.
             self.close_to_tray = true;
-            // Schema 3 adds the MCP settings. They default to "off, no token",
-            // so nothing needs rewriting here — bumping the version is what
-            // makes the app rewrite the file with the new keys.
+        }
+        if self.schema_version < CONFIG_SCHEMA_VERSION {
+            // Schema 3 adds MCP settings (default off, no token).
             self.schema_version = CONFIG_SCHEMA_VERSION;
         }
+    }
+
+    /// Returns a copy safe to send over IPC to the WebView: registry `auth`
+    /// secrets are cleared so base64-encoded credentials never enter JS memory.
+    pub fn redacted_for_ui(&self) -> Self {
+        let mut copy = self.clone();
+        for r in &mut copy.registries {
+            r.auth.clear();
+        }
+        copy
     }
 
     /// Drops settings that only mean something together. "Start minimized" is

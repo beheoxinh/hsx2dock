@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   KeyRound,
   Loader2,
@@ -9,6 +10,7 @@ import {
   ShieldAlert,
   Star,
   Trash2,
+  X,
   XCircle,
 } from "lucide-react";
 import { Card } from "../ui/Card";
@@ -37,7 +39,18 @@ interface DraftState {
   password: string;
   insecure: boolean;
   allowHttp: boolean;
+  origHost?: string;
+  origUsername?: string;
+  origInsecure?: boolean;
+  origAllowHttp?: boolean;
 }
+
+const normalizeHost = (raw: string) =>
+  raw
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .replace(/\/+$/, "");
 
 const EMPTY_DRAFT: DraftState = {
   id: null,
@@ -65,6 +78,7 @@ export const RegistriesCard: React.FC = () => {
   const [tested, setTested] = useState<RegistryTestResult | null>(null);
   /** Id of the login whose default toggle is in flight, so its star can spin. */
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [restartNotice, setRestartNotice] = useState<string | null>(null);
 
   const load = async () => {
     try {
@@ -99,9 +113,21 @@ export const RegistriesCard: React.FC = () => {
       password: "",
       insecure: reg.insecure,
       allowHttp: reg.allow_http,
+      origHost: reg.host,
+      origUsername: reg.username,
+      origInsecure: reg.insecure,
+      origAllowHttp: reg.allow_http,
     });
     setTested(null);
   };
+
+  const credentialsUnchanged = Boolean(
+    draft?.id &&
+      draft.password === "" &&
+      normalizeHost(draft.host) === normalizeHost(draft.origHost ?? "") &&
+      draft.username.trim() === (draft.origUsername ?? "").trim()
+  );
+  const canSave = Boolean(tested?.ok || credentialsUnchanged);
 
   const payload = (d: DraftState): RegistryInput => ({
     id: d.id,
@@ -147,6 +173,22 @@ export const RegistriesCard: React.FC = () => {
     }
   };
 
+  const maybeNotifyEngineRestart = async (reason: string) => {
+    try {
+      const [engineState, endpoint] = await Promise.all([
+        api.getEngineStatus(),
+        api.getActiveEndpoint(),
+      ]);
+      const isLocal = !endpoint || endpoint.kind === "local";
+      if (isLocal && engineState === "Running") {
+        setRestartNotice(reason);
+        toast.info("Engine restart needed", reason);
+      }
+    } catch {
+      /* non-fatal */
+    }
+  };
+
   const handleSave = async () => {
     if (!draft) return;
     const problem = validateDraft();
@@ -154,16 +196,27 @@ export const RegistriesCard: React.FC = () => {
       toast.error(problem);
       return;
     }
-    if (!tested?.ok) {
+    if (!canSave) {
       toast.error("Test the login first", "A login is only saved after it verifies.");
       return;
     }
     try {
+      const insecureChanged = draft.id
+        ? draft.insecure !== Boolean(draft.origInsecure) ||
+          draft.allowHttp !== Boolean(draft.origAllowHttp) ||
+          ((draft.insecure || draft.allowHttp) &&
+            normalizeHost(draft.host) !== normalizeHost(draft.origHost ?? ""))
+        : draft.insecure || draft.allowHttp;
       await api.saveRegistryAuth(payload(draft));
       toast.success("Registry login saved", draft.host.trim());
       setDraft(null);
       setTested(null);
       await load();
+      if (insecureChanged) {
+        await maybeNotifyEngineRestart(
+          "Restart the local engine in Settings → Engine for --insecure-registry changes to take effect."
+        );
+      }
     } catch (e) {
       toast.error("Could not save the login", String(e));
     }
@@ -180,6 +233,11 @@ export const RegistriesCard: React.FC = () => {
       await api.removeRegistryAuth(reg.id);
       toast.success("Login removed", reg.host);
       await load();
+      if (reg.insecure || reg.allow_http) {
+        await maybeNotifyEngineRestart(
+          `Restart the local engine to stop trusting ${reg.host} as an insecure registry.`
+        );
+      }
     } catch (e) {
       toast.error("Could not remove the login", String(e));
     }
@@ -200,7 +258,23 @@ export const RegistriesCard: React.FC = () => {
   };
 
   return (
-    <Card className="space-y-4">
+    <Card className="space-y-4 rounded-none">
+      {restartNotice && (
+        <div className="flex items-start justify-between gap-3 border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 rounded-none">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <span>{restartNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRestartNotice(null)}
+            aria-label="Dismiss notice"
+            className="text-amber-300 hover:text-white shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
       <div className="flex items-center justify-between gap-3">
         <div>
           <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
@@ -228,7 +302,7 @@ export const RegistriesCard: React.FC = () => {
             type="button"
             onClick={() => openNew(p.host, p.label)}
             title={p.hint}
-            className="rounded-md border border-zinc-800 bg-zinc-900/50 px-2 py-0.5 text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 transition-colors"
+            className="rounded-none border border-zinc-800 bg-zinc-900/50 px-2 py-0.5 text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 transition-colors"
           >
             {p.label}
           </button>
@@ -249,29 +323,29 @@ export const RegistriesCard: React.FC = () => {
           {registries.map((reg) => (
             <div
               key={reg.id}
-              className="flex items-center justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-900/40 px-3 py-2.5"
+              className="flex items-center justify-between gap-3 rounded-none border border-zinc-800 bg-zinc-900/40 px-3 py-2.5"
             >
               <div className="flex min-w-0 items-center gap-3">
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-900/70 text-amber-400">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-none bg-zinc-900/70 text-amber-400">
                   <KeyRound className="h-4 w-4" />
                 </div>
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="truncate text-sm text-zinc-100">{reg.name}</span>
                     {reg.is_default && (
-                      <span className="flex shrink-0 items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/5 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-emerald-400">
+                      <span className="flex shrink-0 items-center gap-1 rounded-none border border-emerald-500/30 bg-emerald-500/5 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-emerald-400">
                         <Star className="h-3 w-3" />
                         default
                       </span>
                     )}
                     {reg.insecure && (
-                      <span className="flex shrink-0 items-center gap-1 rounded border border-amber-500/30 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-amber-400">
+                      <span className="flex shrink-0 items-center gap-1 rounded-none border border-amber-500/30 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-amber-400">
                         <ShieldAlert className="h-3 w-3" />
                         insecure TLS
                       </span>
                     )}
                     {reg.allow_http && (
-                      <span className="flex shrink-0 items-center gap-1 rounded border border-rose-500/30 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-rose-400">
+                      <span className="flex shrink-0 items-center gap-1 rounded-none border border-rose-500/30 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-rose-400">
                         <ShieldAlert className="h-3 w-3" />
                         plain HTTP
                       </span>
@@ -332,7 +406,7 @@ export const RegistriesCard: React.FC = () => {
       )}
 
       {draft && (
-        <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-900/30 p-3">
+        <div className="space-y-3 rounded-none border border-zinc-800 bg-zinc-900/30 p-3">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-zinc-400">Display name</label>
@@ -342,7 +416,7 @@ export const RegistriesCard: React.FC = () => {
                 value={draft.name}
                 onChange={(e) => setDraft({ ...draft, name: e.target.value })}
                 placeholder="GitHub ghcr"
-                className="h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 text-sm text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
+                className="h-9 w-full rounded-none border border-zinc-800 bg-zinc-900/60 px-2.5 text-sm text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
               />
             </div>
             <div className="space-y-1.5">
@@ -356,7 +430,7 @@ export const RegistriesCard: React.FC = () => {
                   setTested(null);
                 }}
                 placeholder="ghcr.io"
-                className="h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 font-mono text-xs text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
+                className="h-9 w-full rounded-none border border-zinc-800 bg-zinc-900/60 px-2.5 font-mono text-xs text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
               />
               <datalist id="registry-host-presets">
                 {PRESETS.map((p) => (
@@ -382,7 +456,7 @@ export const RegistriesCard: React.FC = () => {
                   setTested(null);
                 }}
                 placeholder="your-user or robot$ci"
-                className="h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 text-sm text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
+                className="h-9 w-full rounded-none border border-zinc-800 bg-zinc-900/60 px-2.5 text-sm text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
               />
             </div>
             <div className="space-y-1.5">
@@ -397,7 +471,7 @@ export const RegistriesCard: React.FC = () => {
                   setTested(null);
                 }}
                 placeholder={draft.id ? "•••••••• (unchanged if blank)" : "token or password"}
-                className="h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 text-sm text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
+                className="h-9 w-full rounded-none border border-zinc-800 bg-zinc-900/60 px-2.5 text-sm text-white outline-none focus:border-zinc-700 placeholder:text-zinc-600"
               />
               <p className="text-[11px] text-zinc-600">
                 ghcr/GitLab need a token (write:packages / read_registry scope);
@@ -406,7 +480,7 @@ export const RegistriesCard: React.FC = () => {
             </div>
           </div>
 
-          <label className="flex items-center gap-2 text-xs text-zinc-400 cursor-pointer select-none">
+          <label className="flex items-start gap-2 text-xs text-zinc-400 cursor-pointer select-none">
             <input
               type="checkbox"
               checked={draft.insecure}
@@ -414,10 +488,14 @@ export const RegistriesCard: React.FC = () => {
                 setDraft({ ...draft, insecure: e.target.checked });
                 setTested(null);
               }}
-              className="rounded border-zinc-700 bg-zinc-900"
+              className="mt-0.5 rounded-none border-zinc-700 bg-zinc-900"
             />
-            Allow self-signed certificates
-            <span className="text-zinc-600">(personal Harbor behind a LAN cert; plain HTTP for localhost)</span>
+            <span>
+              Allow self-signed certificates
+              <span className="block text-zinc-600">
+                Personal Harbor behind a LAN cert (plain HTTP for localhost). Applied as an insecure registry on the next engine restart.
+              </span>
+            </span>
           </label>
 
           <label className="flex items-start gap-2 text-xs text-zinc-400 cursor-pointer select-none">
@@ -428,7 +506,7 @@ export const RegistriesCard: React.FC = () => {
                 setDraft({ ...draft, allowHttp: e.target.checked });
                 setTested(null);
               }}
-              className="mt-0.5 rounded border-zinc-700 bg-zinc-900"
+              className="mt-0.5 rounded-none border-zinc-700 bg-zinc-900"
             />
             <span>
               This registry only speaks plain HTTP
@@ -439,9 +517,18 @@ export const RegistriesCard: React.FC = () => {
             </span>
           </label>
 
+          {(draft.insecure || draft.allowHttp) && (
+            <div className="rounded-none border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300 flex items-center gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>
+                The local engine applies <code className="font-mono">--insecure-registry</code> flags on startup — restart the engine after saving if it is running.
+              </span>
+            </div>
+          )}
+
           {tested && (
             <div
-              className={`rounded-lg border px-3 py-2 text-xs ${
+              className={`rounded-none border px-3 py-2 text-xs ${
                 tested.ok
                   ? "border-emerald-500/30 bg-emerald-500/5 text-emerald-400"
                   : "border-rose-500/30 bg-rose-500/5 text-rose-400"
@@ -477,8 +564,12 @@ export const RegistriesCard: React.FC = () => {
               variant="primary"
               size="sm"
               onClick={handleSave}
-              disabled={!tested?.ok}
-              title={tested?.ok ? "Save this login" : "Test the login first"}
+              disabled={!canSave}
+              title={
+                canSave
+                  ? "Save this login"
+                  : "Test the login first"
+              }
             >
               Save
             </Button>

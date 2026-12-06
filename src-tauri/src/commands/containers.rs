@@ -24,7 +24,7 @@ where
     let claim = state
         .ops
         .claim_guard(id, op, None)
-        .ok_or_else(|| "This container is already being started, stopped or restarted".to_string())?;
+        .ok_or_else(|| "This container already has an operation in flight".to_string())?;
     claim.running();
     let result = call.await;
     claim.finish(result.clone());
@@ -82,11 +82,24 @@ pub async fn remove_container(
     id: String,
     force: bool,
 ) -> Result<(), String> {
+    remove_container_core(&state, &id, force).await
+}
+
+/// App-free core of [`remove_container`], shared with the MCP server.
+///
+/// Enforces kind cluster node protection, claims `state.ops` to serialize
+/// against concurrent lifecycle operations, and prunes the removed container
+/// from `container_groups`.
+pub(crate) async fn remove_container_core(
+    state: &AppState,
+    id: &str,
+    force: bool,
+) -> Result<(), String> {
     let client = state.get_client().await?;
     // kind node containers *are* the cluster: deleting one silently destroys
     // user data. Cluster lifecycle is owned by the Kubernetes page.
     let details = client
-        .inspect_container(&id)
+        .inspect_container(id)
         .await
         .map_err(|e| e.to_string())?;
     if details
@@ -100,10 +113,47 @@ pub async fn remove_container(
                 .to_string(),
         );
     }
-    client
-        .remove_container(&id, force)
-        .await
-        .map_err(|e| e.to_string())
+
+    let cid = details.id.clone();
+    let cshort = details.short_id.clone();
+    let cname = details.name.trim_start_matches('/').to_string();
+    let raw_token = id.trim_start_matches('/').to_string();
+
+    claimed_lifecycle(state, &cid, "remove", async {
+        client
+            .remove_container(&cid, force)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut cfg = state.config.write().await;
+        let mut next = cfg.clone();
+        let mut groups_changed = false;
+        for g in next.container_groups.iter_mut() {
+            let before = g.container_ids.len();
+            g.container_ids.retain(|m| {
+                let token = m.trim_start_matches('/');
+                token != cid
+                    && token != cshort
+                    && token != raw_token
+                    && (cname.is_empty() || token != cname)
+            });
+            if g.container_ids.len() != before {
+                groups_changed = true;
+            }
+        }
+        if groups_changed {
+            if let Err(e) = next.save().await {
+                tracing::warn!("remove_container: could not save pruned groups: {e}");
+            } else {
+                *cfg = next;
+                state
+                    .ops
+                    .emit("container-groups-changed", &cfg.container_groups);
+            }
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -298,15 +348,16 @@ fn inherit_unmanaged_settings(config: &mut RunConfig, details: &crate::docker::m
         config.healthcheck = details.healthcheck.clone();
     }
     if config.restart_max_retries.trim().is_empty()
+        && !config.resources.restart_max_retries.trim().is_empty()
+    {
+        config.restart_max_retries = config.resources.restart_max_retries.clone();
+    }
+    if config.restart_max_retries.trim().is_empty()
         && config.restart_policy == crate::docker::models::RestartPolicy::OnFailure
         && details.restart_max_retries.trim().parse::<u32>().is_ok_and(|n| n > 0)
     {
         config.restart_max_retries = details.restart_max_retries.clone();
     }
-    config.privileged |= details.privileged;
-    config.tty |= details.tty;
-    config.stdin_open |= details.stdin_open;
-    config.read_only_rootfs |= details.read_only_rootfs;
 }
 
 /// Core function that recreates a container from an updated [`RunConfig`].
@@ -351,99 +402,218 @@ pub(crate) async fn recreate_container_core(
 
     config.validate().map_err(|e| e.to_string())?;
 
+    let original_name = details.name.trim_start_matches('/').to_string();
+    let new_name = config.name.trim_start_matches('/').to_string();
+
     // Check if the old container was in a container group so we can preserve membership
     let old_group_info: Option<(String, usize)> = {
         let cfg = state.config.read().await;
         cfg.container_groups.iter().find_map(|g| {
             g.container_ids
                 .iter()
-                .position(|cid| cid == id || cid == &details.id || cid == &details.short_id)
+                .position(|cid| {
+                    let clean = cid.trim_start_matches('/');
+                    cid == id
+                        || cid == &details.id
+                        || cid == &details.short_id
+                        || (!original_name.is_empty() && clean == original_name)
+                })
                 .map(|pos| (g.id.clone(), pos))
         })
     };
+
+    // Secondary networks attached beyond the primary `network_mode`.
+    let primary_net = match config.network.trim() {
+        "default" => "",
+        other => other,
+    };
+    let old_primary_net = match details.network.trim() {
+        "default" => "",
+        other => other,
+    };
+    let secondary_networks: Vec<String> =
+        if !matches!(primary_net, "host" | "none") && !primary_net.starts_with("container:") {
+            details
+                .networks
+                .iter()
+                .filter(|net| {
+                    let n = net.as_str();
+                    n != primary_net
+                        && !(primary_net.is_empty() && n == "bridge")
+                        && n != old_primary_net
+                        && !(old_primary_net.is_empty() && n == "bridge")
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
 
     // The old container is kept (renamed aside) until the new one runs. It
     // used to be force-removed first — with its anonymous volumes — so a bad
     // image or a port clash left the user with no container at all.
     let was_running = matches!(details.state.as_str(), "running" | "restarting" | "paused");
-    let original_name = details.name.trim_start_matches('/').to_string();
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let parked_name = format!("{original_name}-old-{stamp}");
-    if was_running {
-        client
-            .stop_container(&details.id)
-            .await
-            .map_err(|e| format!("Could not stop the container before recreating it: {e}"))?;
-    }
-    if let Err(e) = client.rename_container(&details.id, &parked_name).await {
-        if was_running {
-            let _ = client.start_container(&details.id).await;
-        }
-        return Err(format!("Could not set the old container aside: {e}"));
-    }
-
-    // Puts the original back the way it was after a failed attempt.
-    let restore = |reason: String| {
-        let client = client.clone();
-        let old_id = details.id.clone();
-        let original_name = original_name.clone();
-        async move {
-            let mut msg = reason;
-            if let Err(e) = client.rename_container(&old_id, &original_name).await {
-                msg.push_str(&format!(" Restoring the original name also failed: {e}."));
-            }
-            if was_running {
-                if let Err(e) = client.start_container(&old_id).await {
-                    msg.push_str(&format!(" Restarting the original container failed: {e}."));
-                }
-            }
-            msg
-        }
-    };
 
     // Created stopped (even for `detach`) so a start failure leaves us the
     // id to clean up.
     let mut create_cfg = config.clone();
     create_cfg.detach = false;
-    let new_id = match client.create_container(&create_cfg, false).await {
-        Ok(nid) => nid,
-        Err(e) => {
+
+    let new_id = if details.auto_remove {
+        // `--rm` containers are deleted by Docker the instant they stop, so
+        // rename aside BEFORE stopping and create the replacement while the
+        // original still exists (Docker allows renaming a running container).
+        if let Err(e) = client.rename_container(&details.id, &parked_name).await {
+            return Err(format!("Could not set the old container aside: {e}"));
+        }
+        let nid = match client.create_container(&create_cfg, false).await {
+            Ok(nid) => nid,
+            Err(e) => {
+                let mut msg = format!(
+                    "Creating the new container failed: {e}. The original container was kept."
+                );
+                if let Err(re) = client.rename_container(&details.id, &original_name).await {
+                    msg.push_str(&format!(" Restoring the original name also failed: {re}."));
+                }
+                return Err(msg);
+            }
+        };
+        for net in &secondary_networks {
+            if let Err(e) = client.connect_container_network(net, &nid).await {
+                tracing::warn!("recreate: could not reconnect secondary network {net}: {e}");
+            }
+        }
+        if was_running {
+            if let Err(e) = client.stop_container(&details.id).await {
+                let lower = e.to_string().to_lowercase();
+                if !lower.contains("no such container") && !lower.contains("is not running") {
+                    let _ = client.remove_container(&nid, true).await;
+                    let mut msg = format!("Could not stop the container before recreating it: {e}");
+                    if let Err(re) = client.rename_container(&details.id, &original_name).await {
+                        msg.push_str(&format!(" Restoring the original name also failed: {re}."));
+                    }
+                    return Err(msg);
+                }
+            }
+        } else if let Err(e) = client.remove_container_with(&details.id, true, false).await {
+            tracing::warn!("recreate: could not remove the old container {parked_name}: {e}");
+        }
+        if let Err(e) = client.start_container(&nid).await {
+            let _ = client.remove_container(&nid, true).await;
+            return Err(format!(
+                "The new container failed to start: {e}. Because the original container used --rm (auto-remove), the engine deleted it when stopped."
+            ));
+        }
+        nid
+    } else {
+        if was_running {
+            client
+                .stop_container(&details.id)
+                .await
+                .map_err(|e| format!("Could not stop the container before recreating it: {e}"))?;
+        }
+        if let Err(e) = client.rename_container(&details.id, &parked_name).await {
+            if was_running {
+                let _ = client.start_container(&details.id).await;
+            }
+            return Err(format!("Could not set the old container aside: {e}"));
+        }
+
+        // Puts the original back the way it was after a failed attempt.
+        let restore = |reason: String| {
+            let client = client.clone();
+            let old_id = details.id.clone();
+            let original_name = original_name.clone();
+            async move {
+                let mut msg = reason;
+                if let Err(e) = client.rename_container(&old_id, &original_name).await {
+                    msg.push_str(&format!(" Restoring the original name also failed: {e}."));
+                }
+                if was_running {
+                    if let Err(e) = client.start_container(&old_id).await {
+                        msg.push_str(&format!(" Restarting the original container failed: {e}."));
+                    }
+                }
+                msg
+            }
+        };
+
+        let nid = match client.create_container(&create_cfg, false).await {
+            Ok(nid) => nid,
+            Err(e) => {
+                return Err(restore(format!(
+                    "Creating the new container failed: {e}. The original container was kept."
+                ))
+                .await);
+            }
+        };
+        for net in &secondary_networks {
+            if let Err(e) = client.connect_container_network(net, &nid).await {
+                tracing::warn!("recreate: could not reconnect secondary network {net}: {e}");
+            }
+        }
+        if let Err(e) = client.start_container(&nid).await {
+            let _ = client.remove_container(&nid, true).await;
             return Err(restore(format!(
-                "Creating the new container failed: {e}. The original container was kept."
+                "The new container failed to start: {e}. The original container was kept."
             ))
             .await);
         }
+        // Anonymous volumes of the old container stay on disk (unused) rather
+        // than being deleted with it.
+        if let Err(e) = client.remove_container_with(&details.id, true, false).await {
+            tracing::warn!("recreate: could not remove the old container {parked_name}: {e}");
+        }
+        nid
     };
-    if let Err(e) = client.start_container(&new_id).await {
-        let _ = client.remove_container(&new_id, true).await;
-        return Err(restore(format!(
-            "The new container failed to start: {e}. The original container was kept."
-        ))
-        .await);
-    }
-    // Anonymous volumes of the old container stay on disk (unused) rather
-    // than being deleted with it.
-    if let Err(e) = client.remove_container_with(&details.id, true, false).await {
-        tracing::warn!("recreate: could not remove the old container {parked_name}: {e}");
-    }
 
-    // If the old container belonged to a group, update that group's container_ids
-    if let Some((group_id, pos)) = old_group_info {
+    // Update group membership and gateway routes when renamed.
+    let renamed = !original_name.is_empty() && !new_name.is_empty() && original_name != new_name;
+    if old_group_info.is_some() || renamed {
         let mut cfg = state.config.write().await;
-        if let Some(group) = cfg.container_groups.iter_mut().find(|g| g.id == group_id) {
-            if pos < group.container_ids.len() {
-                group.container_ids[pos] = new_id.clone();
+        let mut next = cfg.clone();
+        let mut groups_changed = false;
+        let mut routes_changed = false;
+
+        if let Some((group_id, pos)) = old_group_info {
+            if let Some(group) = next.container_groups.iter_mut().find(|g| g.id == group_id) {
+                if pos < group.container_ids.len() {
+                    group.container_ids[pos] = new_id.clone();
+                } else {
+                    group.container_ids.push(new_id.clone());
+                }
+                groups_changed = true;
+            }
+        }
+
+        if renamed {
+            for r in next.gateway_routes.iter_mut() {
+                if r.container_name
+                    .as_deref()
+                    .map(|n| n.trim_start_matches('/'))
+                    == Some(original_name.as_str())
+                {
+                    r.container_name = Some(new_name.clone());
+                    routes_changed = true;
+                }
+            }
+        }
+
+        if groups_changed || routes_changed {
+            if let Err(e) = next.save().await {
+                tracing::error!("recreate: could not save updated groups/routes: {e}");
             } else {
-                group.container_ids.push(new_id.clone());
+                *cfg = next;
+                if groups_changed {
+                    state
+                        .ops
+                        .emit("container-groups-changed", &cfg.container_groups);
+                }
             }
-            if let Err(e) = cfg.save().await {
-                tracing::error!("recreate: could not save group membership for {group_id}: {e}");
-            }
-            state
-                .ops
-                .emit("container-groups-changed", &cfg.container_groups);
         }
     }
 

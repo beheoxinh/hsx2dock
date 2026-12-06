@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
@@ -73,36 +73,98 @@ pub(crate) fn err(e: anyhow::Error) -> String {
     format!("{e:#}")
 }
 
+/// Fallback `DOCKER_HOST` resolution for app-free `*_core` helpers called
+/// from MCP / groups / builder without `&AppState`.
+pub(crate) async fn resolve_docker_host_fallback() -> Result<String, String> {
+    let cfg = crate::config::AppConfig::load()
+        .await
+        .map_err(|e| format!("failed to load config: {e}"))?;
+    match cfg.active_endpoint.as_deref() {
+        None | Some("local") => {
+            let paths =
+                crate::docker::engine::EnginePaths::with_custom_data_root(Some(&cfg.data_root));
+            Ok(format!("unix://{}", paths.socket.display()))
+        }
+        Some(id) => {
+            let ep = cfg
+                .endpoints
+                .iter()
+                .find(|e| e.id == id)
+                .ok_or_else(|| format!("Active endpoint '{id}' no longer exists"))?;
+            crate::docker::models::endpoint_docker_host(&ep.kind, &ep.uri)
+                .ok_or_else(|| format!("Unsupported endpoint '{}' ({})", ep.name, ep.kind))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Discovery
 // ---------------------------------------------------------------------------
 
+const MAX_MODEL_CACHE: usize = 64;
+
 type ModelKey = (PathBuf, Option<SystemTime>, Option<SystemTime>, Option<(PathBuf, Option<SystemTime>)>);
 
 /// `compose config` costs a CLI round trip, so each file's model is kept
-/// until the file or its `.env` changes.
-type ModelCache = HashMap<PathBuf, (ModelKey, Result<ComposeModel, String>)>;
+/// until the file or its `.env` changes (bounded and invalidated on save).
+type ModelCache = HashMap<PathBuf, (Instant, ModelKey, Result<ComposeModel, String>)>;
 static MODEL_CACHE: LazyLock<Mutex<ModelCache>> = LazyLock::new(Default::default);
+
+pub(crate) fn canon_path(p: &Path) -> PathBuf {
+    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+}
 
 fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-pub(crate) async fn cached_model(file: &Path) -> Result<ComposeModel, String> {
-    let env = compose::env_path(file, None).ok();
-    let over = compose::override_file_for(file).map(|o| {
+/// Drops cached models for `file` (and its base compose file when `file` is
+/// an override file). Called after saving compose files or `.env`.
+pub(crate) fn invalidate_model_cache(file: &Path) {
+    let canon = canon_path(file);
+    let base = file
+        .parent()
+        .and_then(compose::compose_file_in)
+        .map(|b| canon_path(&b));
+    if let Ok(mut c) = MODEL_CACHE.lock() {
+        c.remove(file);
+        c.remove(&canon);
+        if let Some(b) = base {
+            c.remove(&b);
+        }
+    }
+}
+
+pub(crate) async fn cached_model(
+    file: &Path,
+    docker_host: Option<&str>,
+) -> Result<ComposeModel, String> {
+    let canon = canon_path(file);
+    let env = compose::env_path(&canon, None).ok();
+    let over = compose::override_file_for(&canon).map(|o| {
         let t = mtime(&o);
         (o, t)
     });
-    let key: ModelKey = (file.to_path_buf(), mtime(file), env.as_deref().and_then(mtime), over);
-    if let Some((k, v)) = MODEL_CACHE.lock().ok().and_then(|c| c.get(file).cloned()) {
+    let key: ModelKey = (canon.clone(), mtime(&canon), env.as_deref().and_then(mtime), over);
+    if let Some((_, k, v)) = MODEL_CACHE.lock().ok().and_then(|c| c.get(&canon).cloned()) {
         if k == key {
             return v;
         }
     }
-    let v = compose::config(file, None).await.map_err(err);
+    let v = compose::config_with_host(&canon, None, docker_host.map(str::to_string))
+        .await
+        .map_err(err);
     if let Ok(mut c) = MODEL_CACHE.lock() {
-        c.insert(file.to_path_buf(), (key, v.clone()));
+        if c.len() >= MAX_MODEL_CACHE && !c.contains_key(&canon) {
+            if let Some(oldest) = c
+                .iter()
+                .min_by_key(|(_, (at, _, _))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                c.remove(&oldest);
+            }
+        }
+        c.insert(canon, (Instant::now(), key, v.clone()));
     }
     v
 }
@@ -116,7 +178,7 @@ fn dir_name(file: &Path) -> String {
 }
 
 /// Fill in what the compose file says about a project.
-async fn describe_file(file: &Path, info: &mut ComposeProjectInfo) {
+async fn describe_file(file: &Path, docker_host: Option<&str>, info: &mut ComposeProjectInfo) {
     info.path = file.display().to_string();
     info.working_dir = file.parent().map(|p| p.display().to_string()).unwrap_or_default();
     if let Ok(env) = compose::env_path(file, None) {
@@ -128,7 +190,7 @@ async fn describe_file(file: &Path, info: &mut ComposeProjectInfo) {
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     info.watching = crate::commands::compose_watch::is_watching(file);
-    match cached_model(file).await {
+    match cached_model(file, docker_host).await {
         Ok(model) => {
             if info.name.is_empty() {
                 info.name = if model.name.is_empty() { dir_name(file) } else { model.name.clone() };
@@ -143,6 +205,17 @@ async fn describe_file(file: &Path, info: &mut ComposeProjectInfo) {
             info.config_error = e;
         }
     }
+}
+
+fn is_pinned(pinned: &[String], raw: &str, canon: &Path) -> bool {
+    let canon_s = canon.display().to_string();
+    pinned.iter().any(|p| {
+        p == raw
+            || p == &canon_s
+            || compose::resolve_compose_file(p)
+                .ok()
+                .is_some_and(|r| canon_path(&r) == canon)
+    })
 }
 
 #[tauri::command]
@@ -160,6 +233,7 @@ pub(crate) async fn list_compose_projects_core(
         let cfg = state.config.read().await;
         (cfg.compose_file.clone(), cfg.compose_projects.clone())
     };
+    let docker_host = state.active_docker_host().await.ok();
 
     // Containers carrying compose labels, grouped by project.
     let client = state.get_client().await.ok();
@@ -183,12 +257,14 @@ pub(crate) async fn list_compose_projects_core(
     for (raw, source) in files {
         let mut info = ComposeProjectInfo { source: source.into(), ..Default::default() };
         match compose::resolve_compose_file(&raw) {
-            Ok(file) => {
+            Ok(resolved) => {
+                let file = canon_path(&resolved);
                 if seen_files.contains(&file) {
                     continue;
                 }
                 seen_files.push(file.clone());
-                describe_file(&file, &mut info).await;
+                describe_file(&file, docker_host.as_deref(), &mut info).await;
+                info.pinned = is_pinned(&pinned, &raw, &file);
             }
             Err(e) => {
                 // A pinned file that vanished stays listed so it can be
@@ -199,9 +275,9 @@ pub(crate) async fn list_compose_projects_core(
                 info.path = raw.clone();
                 info.name = dir_name(Path::new(&raw));
                 info.config_error = err(e);
+                info.pinned = pinned.contains(&raw);
             }
         }
-        info.pinned = pinned.contains(&info.path) || pinned.contains(&raw);
         if projects.iter().any(|p| p.name == info.name) {
             continue;
         }
@@ -215,13 +291,26 @@ pub(crate) async fn list_compose_projects_core(
     for (_, mut info) in by_label {
         info.source = "labels".into();
         if let Some(client) = &client {
-            let file = compose_config_file(client, &info.services).await;
-            if let Ok(f) = compose::resolve_compose_file(&file) {
-                info.pinned = pinned.contains(&f.display().to_string());
+            let raw_file = compose_config_file(client, &info.services).await;
+            if let Ok(resolved) = compose::resolve_compose_file(&raw_file) {
+                let canon = canon_path(&resolved);
+                if seen_files.contains(&canon) {
+                    // Merge container rows into the matching canonical project if
+                    // it did not already pick up containers by project name.
+                    let canon_s = canon.display().to_string();
+                    if let Some(existing) = projects.iter_mut().find(|p| p.path == canon_s) {
+                        if existing.services.is_empty() {
+                            existing.services = info.services;
+                        }
+                    }
+                    continue;
+                }
+                seen_files.push(canon.clone());
+                info.pinned = is_pinned(&pinned, &raw_file, &canon);
                 // `info.name` is already the label's project name and wins.
-                describe_file(&f, &mut info).await;
+                describe_file(&canon, docker_host.as_deref(), &mut info).await;
             } else {
-                info.path = file;
+                info.path = raw_file;
             }
         }
         projects.push(info);
@@ -305,26 +394,49 @@ pub(crate) async fn compose_pin_core(
     file_path: &str,
     pin: bool,
 ) -> Result<String, String> {
-    let resolved = if pin {
-        let f = compose::resolve_compose_file(file_path).map_err(err)?;
+    let trimmed = file_path.trim();
+    if pin {
+        let f = canon_path(&compose::resolve_compose_file(trimmed).map_err(err)?);
+        let host = state.active_docker_host().await?;
         // Refuse files compose itself cannot read, so the list only holds
         // real projects.
-        compose::config(&f, None).await.map_err(err)?;
-        f.display().to_string()
-    } else {
-        file_path.trim().to_string()
-    };
-    let key = resolved.clone();
-    state
-        .update_config(move |cfg| {
-            cfg.compose_projects.retain(|p| p != &key);
-            if pin {
+        compose::config_with_host(&f, None, Some(host)).await.map_err(err)?;
+        let resolved = f.display().to_string();
+        let key = resolved.clone();
+        state
+            .update_config(move |cfg| {
+                cfg.compose_projects.retain(|p| {
+                    p != &key
+                        && p != trimmed
+                        && compose::resolve_compose_file(p).ok().map(|r| canon_path(&r)) != Some(f.clone())
+                });
                 cfg.compose_projects.push(key);
-            }
-            Ok(())
-        })
-        .await?;
-    Ok(resolved)
+                Ok(())
+            })
+            .await?;
+        Ok(resolved)
+    } else {
+        crate::commands::compose_watch::stop_watch_for_path(trimmed).await;
+        let canon = compose::resolve_compose_file(trimmed)
+            .ok()
+            .map(|r| canon_path(&r))
+            .unwrap_or_else(|| canon_path(Path::new(trimmed)));
+        invalidate_model_cache(&canon);
+        let resolved = canon.display().to_string();
+        let key = resolved.clone();
+        let raw = trimmed.to_string();
+        state
+            .update_config(move |cfg| {
+                cfg.compose_projects.retain(|p| {
+                    p != &key
+                        && p != &raw
+                        && compose::resolve_compose_file(p).ok().map(|r| canon_path(&r)) != Some(canon.clone())
+                });
+                Ok(())
+            })
+            .await?;
+        Ok(resolved)
+    }
 }
 
 /// Compose files under `dir` (default depth 3, at most 6).
@@ -370,7 +482,7 @@ pub struct UpRequest {
 }
 
 pub(crate) fn file_target(file_path: &str, env_file: Option<&str>, profiles: Vec<String>) -> Result<Target, String> {
-    let file = compose::resolve_compose_file(file_path).map_err(err)?;
+    let file = canon_path(&compose::resolve_compose_file(file_path).map_err(err)?);
     let env_file = match env_file.map(str::trim).filter(|e| !e.is_empty()) {
         Some(name) => Some(compose::env_path(&file, Some(name)).map_err(err)?),
         None => None,
@@ -384,11 +496,13 @@ pub(crate) fn file_target(file_path: &str, env_file: Option<&str>, profiles: Vec
 #[tauri::command]
 pub async fn compose_up(
     app: AppHandle,
+    state: State<'_, Arc<AppState>>,
     file_path: String,
     options: Option<UpRequest>,
     op_id: Option<String>,
 ) -> Result<String, String> {
-    compose_up_core(&file_path, options.unwrap_or_default(), progress_sink(&app, op_id)).await
+    let host = state.active_docker_host().await?;
+    compose_up_with_host(&file_path, options.unwrap_or_default(), Some(host), progress_sink(&app, op_id)).await
 }
 
 /// App-free core of [`compose_up`], shared with the MCP server.
@@ -397,7 +511,18 @@ pub(crate) async fn compose_up_core(
     req: UpRequest,
     sink: Option<LineSink>,
 ) -> Result<String, String> {
+    let host = resolve_docker_host_fallback().await?;
+    compose_up_with_host(file_path, req, Some(host), sink).await
+}
+
+async fn compose_up_with_host(
+    file_path: &str,
+    req: UpRequest,
+    docker_host: Option<String>,
+    sink: Option<LineSink>,
+) -> Result<String, String> {
     let mut target = file_target(file_path, req.env_file.as_deref(), req.profiles)?;
+    target.docker_host = docker_host;
     if req.skip_override {
         target.extra_files.clear();
     }
@@ -408,11 +533,13 @@ pub(crate) async fn compose_up_core(
 #[tauri::command]
 pub async fn compose_down(
     app: AppHandle,
+    state: State<'_, Arc<AppState>>,
     file_path: String,
     options: Option<DownOptions>,
     op_id: Option<String>,
 ) -> Result<String, String> {
-    compose_down_core(&file_path, options.unwrap_or_default(), progress_sink(&app, op_id)).await
+    let host = state.active_docker_host().await?;
+    compose_down_with_host(&file_path, options.unwrap_or_default(), Some(host), progress_sink(&app, op_id)).await
 }
 
 /// App-free core of [`compose_down`], shared with the MCP server.
@@ -421,8 +548,20 @@ pub(crate) async fn compose_down_core(
     opts: DownOptions,
     sink: Option<LineSink>,
 ) -> Result<String, String> {
+    let host = resolve_docker_host_fallback().await?;
+    compose_down_with_host(file_path, opts, Some(host), sink).await
+}
+
+async fn compose_down_with_host(
+    file_path: &str,
+    opts: DownOptions,
+    docker_host: Option<String>,
+    sink: Option<LineSink>,
+) -> Result<String, String> {
+    crate::commands::compose_watch::stop_watch_for_path(file_path).await;
     // Every profile, so services started under one are removed too.
-    let target = file_target(file_path, None, vec!["*".into()])?;
+    let mut target = file_target(file_path, None, vec!["*".into()])?;
+    target.docker_host = docker_host;
     compose::run(target, compose::down_args(&opts), sink).await.map_err(err)
 }
 
@@ -432,6 +571,7 @@ pub(crate) async fn compose_down_core(
 #[tauri::command]
 pub async fn compose_service_action(
     app: AppHandle,
+    state: State<'_, Arc<AppState>>,
     project: String,
     file_path: Option<String>,
     service: String,
@@ -439,12 +579,14 @@ pub async fn compose_service_action(
     replicas: Option<u32>,
     op_id: Option<String>,
 ) -> Result<String, String> {
-    compose_service_action_core(
+    let host = state.active_docker_host().await?;
+    compose_service_action_with_host(
         &project,
         file_path.as_deref(),
         &service,
         &action,
         replicas,
+        Some(host),
         progress_sink(&app, op_id),
     )
     .await
@@ -458,13 +600,26 @@ pub(crate) async fn compose_service_action_core(
     replicas: Option<u32>,
     sink: Option<LineSink>,
 ) -> Result<String, String> {
+    let host = resolve_docker_host_fallback().await?;
+    compose_service_action_with_host(project, file_path, service, action, replicas, Some(host), sink).await
+}
+
+async fn compose_service_action_with_host(
+    project: &str,
+    file_path: Option<&str>,
+    service: &str,
+    action: &str,
+    replicas: Option<u32>,
+    docker_host: Option<String>,
+    sink: Option<LineSink>,
+) -> Result<String, String> {
     let verb = compose::service_action_args(action, service, replicas).map_err(err)?;
     let file = file_path.map(str::trim).filter(|f| !f.is_empty());
-    let target = match file {
+    let mut target = match file {
         Some(f) => {
             let mut t = file_target(f, None, Vec::new())?;
             // A service behind a profile has to be enabled to be addressed.
-            if let Ok(model) = cached_model(t.file.as_deref().unwrap_or(Path::new(""))).await {
+            if let Ok(model) = cached_model(t.file.as_deref().unwrap_or(Path::new("")), docker_host.as_deref()).await {
                 if let Some(spec) = model.services.iter().find(|s| s.name == service) {
                     t.profiles = spec.profiles.clone();
                 }
@@ -479,17 +634,23 @@ pub(crate) async fn compose_service_action_core(
         }
         None => Target::project(project.trim()),
     };
+    target.docker_host = docker_host;
     compose::run(target, verb, sink).await.map_err(err)
 }
 
 #[tauri::command]
 pub async fn compose_logs(
+    state: State<'_, Arc<AppState>>,
     file_path: String,
     tail: String,
     services: Option<Vec<String>>,
 ) -> Result<String, String> {
+    let host = state.active_docker_host().await?;
     let tail_n: usize = tail.parse().unwrap_or(100);
-    compose_logs_core(&file_path, tail_n, &services.unwrap_or_default()).await
+    let file = compose::resolve_compose_file(&file_path).map_err(err)?;
+    compose::logs_with_host(&file, tail_n.min(5000), &services.unwrap_or_default(), Some(host))
+        .await
+        .map_err(err)
 }
 
 /// App-free core of [`compose_logs`], shared with the MCP server.
@@ -498,8 +659,11 @@ pub(crate) async fn compose_logs_core(
     tail: usize,
     services: &[String],
 ) -> Result<String, String> {
+    let host = resolve_docker_host_fallback().await?;
     let file = compose::resolve_compose_file(file_path).map_err(err)?;
-    compose::logs(&file, tail.min(5000), services).await.map_err(err)
+    compose::logs_with_host(&file, tail.min(5000), services, Some(host))
+        .await
+        .map_err(err)
 }
 
 /// Lifecycle for a compose project addressed by name only (`compose -p X
@@ -509,11 +673,13 @@ pub(crate) async fn compose_logs_core(
 #[tauri::command]
 pub async fn compose_project_action(
     app: AppHandle,
+    state: State<'_, Arc<AppState>>,
     project: String,
     action: String,
     op_id: Option<String>,
 ) -> Result<String, String> {
-    compose::project_action_streaming(&project, &action, progress_sink(&app, op_id))
+    let host = state.active_docker_host().await?;
+    compose::project_action_with_host(&project, &action, Some(host), progress_sink(&app, op_id))
         .await
         .map_err(err)
 }
@@ -523,7 +689,10 @@ pub(crate) async fn compose_project_action_core(
     project: &str,
     action: &str,
 ) -> Result<String, String> {
-    compose::project_action(project, action).await.map_err(err)
+    let host = resolve_docker_host_fallback().await?;
+    compose::project_action_with_host(project, action, Some(host), None)
+        .await
+        .map_err(err)
 }
 
 /// Open the project's directory in the desktop file manager.
@@ -553,6 +722,7 @@ pub async fn compose_open_folder(file_path: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn compose_read_file(file_path: String) -> Result<String, String> {
     let file = compose::resolve_compose_file(&file_path).map_err(err)?;
+    let file = compose::verify_project_file(&file).map_err(err)?;
     compose::read_text(&file)
         .map_err(err)?
         .ok_or_else(|| format!("compose file not found: {}", file.display()))
@@ -569,11 +739,13 @@ pub struct ComposeValidation {
 /// `compose config`, as if it were the project's compose file.
 #[tauri::command]
 pub async fn compose_validate(
+    state: State<'_, Arc<AppState>>,
     file_path: String,
     content: Option<String>,
     env_file: Option<String>,
 ) -> Result<ComposeValidation, String> {
-    compose_validate_core(&file_path, content, env_file.as_deref()).await
+    let host = state.active_docker_host().await?;
+    compose_validate_with_host(&file_path, content, env_file.as_deref(), Some(host)).await
 }
 
 pub(crate) async fn compose_validate_core(
@@ -581,7 +753,18 @@ pub(crate) async fn compose_validate_core(
     content: Option<String>,
     env_file: Option<&str>,
 ) -> Result<ComposeValidation, String> {
+    let host = resolve_docker_host_fallback().await?;
+    compose_validate_with_host(file_path, content, env_file, Some(host)).await
+}
+
+async fn compose_validate_with_host(
+    file_path: &str,
+    content: Option<String>,
+    env_file: Option<&str>,
+    docker_host: Option<String>,
+) -> Result<ComposeValidation, String> {
     let file = compose::resolve_compose_file(file_path).map_err(err)?;
+    let file = compose::verify_project_file(&file).map_err(err)?;
     let env = match env_file.map(str::trim).filter(|e| !e.is_empty()) {
         Some(name) => Some(compose::env_path(&file, Some(name)).map_err(err)?),
         None => None,
@@ -591,7 +774,7 @@ pub(crate) async fn compose_validate_core(
         None => compose::read_text(&file).map_err(err)?.unwrap_or_default(),
     };
     let stack = edit_stack(&file);
-    Ok(match compose::validate_in_stack(&file, text, env, &stack).await {
+    Ok(match compose::validate_in_stack_with_host(&file, text, env, &stack, docker_host).await {
         Ok(model) => ComposeValidation { ok: true, error: String::new(), model: Some(model) },
         Err(e) => ComposeValidation { ok: false, error: err(e), model: None },
     })
@@ -606,12 +789,16 @@ pub async fn compose_save_file(
     original: String,
 ) -> Result<(), String> {
     let file = compose::resolve_compose_file(&file_path).map_err(err)?;
+    let file = compose::verify_project_file(&file).map_err(err)?;
+    let host = resolve_docker_host_fallback().await?;
     let stack = edit_stack(&file);
-    let check = compose::validate_in_stack(&file, content.clone(), None, &stack).await;
+    let check = compose::validate_in_stack_with_host(&file, content.clone(), None, &stack, Some(host)).await;
     if let Err(e) = check {
         return Err(format!("not saved, the file does not validate: {}", err(e)));
     }
-    compose::write_text_checked(&file, &content, Some(&original)).map_err(err)
+    compose::write_text_checked(&file, &content, Some(&original)).map_err(err)?;
+    invalidate_model_cache(&file);
+    Ok(())
 }
 
 /// The `-f` stack an edited file is validated in: an override file is only
@@ -647,6 +834,7 @@ pub async fn compose_read_env(
     env_file: Option<String>,
 ) -> Result<EnvFileInfo, String> {
     let file = compose::resolve_compose_file(&file_path).map_err(err)?;
+    let file = compose::verify_project_file(&file).map_err(err)?;
     let path = compose::env_path(&file, env_file.as_deref()).map_err(err)?;
     let content = compose::read_text(&path).map_err(err)?;
     Ok(EnvFileInfo {
@@ -666,8 +854,11 @@ pub async fn compose_save_env(
     original: Option<String>,
 ) -> Result<(), String> {
     let file = compose::resolve_compose_file(&file_path).map_err(err)?;
+    let file = compose::verify_project_file(&file).map_err(err)?;
     let path = compose::env_path(&file, env_file.as_deref()).map_err(err)?;
-    compose::write_text_checked(&path, &content, original.as_deref()).map_err(err)
+    compose::write_text_checked(&path, &content, original.as_deref()).map_err(err)?;
+    invalidate_model_cache(&file);
+    Ok(())
 }
 
 #[cfg(test)]

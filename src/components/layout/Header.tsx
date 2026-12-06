@@ -5,6 +5,7 @@ import { Button } from "../ui/Button";
 import { StatusBadge } from "../ui/StatusBadge";
 import { summarizeClusters } from "../../lib/clusterHealth";
 import { api } from "../../lib/api";
+import { useTheme } from "../../lib/theme";
 import type { DaemonState, KindCluster } from "../../types";
 
 interface HeaderProps {
@@ -25,12 +26,9 @@ export const Header = React.memo<HeaderProps>(function Header({
 }) {
   const isRunning = daemonState === "Running";
   const stateStr = typeof daemonState === "string" ? daemonState : "Error";
-  const [isDark, setIsDark] = useState(true);
+  const { effective, setTheme } = useTheme();
+  const isDark = effective === "dark";
   const [clusters, setClusters] = useState<KindCluster[]>([]);
-
-  useEffect(() => {
-    setIsDark(document.documentElement.classList.contains("dark"));
-  }, []);
 
   // Cluster status next to the daemon badge. Clusters can only change while
   // the engine is up, so the poll is idle otherwise.
@@ -89,17 +87,7 @@ export const Header = React.memo<HeaderProps>(function Header({
   const health = summarizeClusters(clusters, isRunning);
 
   const toggleTheme = () => {
-    const nextDark = !isDark;
-    setIsDark(nextDark);
-    if (nextDark) {
-      document.documentElement.classList.add("dark");
-      document.documentElement.classList.remove("light");
-      localStorage.setItem("theme", "dark");
-    } else {
-      document.documentElement.classList.remove("dark");
-      document.documentElement.classList.add("light");
-      localStorage.setItem("theme", "light");
-    }
+    setTheme(isDark ? "light" : "dark");
   };
 
   return (

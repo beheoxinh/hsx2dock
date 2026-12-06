@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -31,7 +31,7 @@ import { useToast } from "../ui/Toast";
 import { ClusterSparkline } from "./ClusterSparkline";
 import { ClusterOverflowMenu, type OverflowItem } from "./ClusterOverflowMenu";
 import { AlertBadge } from "./AlertsPanel";
-import { open as openExternal } from "@tauri-apps/plugin-shell";
+import { openExternalUrl } from "../../lib/api";
 import {
   HEALTH_LABEL,
   accentFor,
@@ -147,7 +147,7 @@ const IconAction: React.FC<{
     disabled={disabled}
     title={title}
     aria-label={title}
-    className="h-8 w-8 text-zinc-300"
+    className="h-8 w-8 rounded-none text-zinc-300"
   >
     {children}
   </Button>
@@ -381,9 +381,17 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
   const disk = c.disk_size_bytes ?? null;
   const activeForwards = props.forwards.filter((f) => LIVE_FORWARD_STATES.has(f.status));
 
+  const logScrollRef = useRef<HTMLDivElement>(null);
+  const logStickRef = useRef(true);
+
+  useEffect(() => {
+    const el = logScrollRef.current;
+    if (el && logStickRef.current) el.scrollTop = el.scrollHeight;
+  }, [logLines.length]);
+
   const openForward = async (url: string) => {
     try {
-      await openExternal(url);
+      await openExternalUrl(url);
     } catch (e) {
       toast.error("Could not open link", String(e));
     }
@@ -391,7 +399,7 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
 
   return (
     <Card
-      className="p-0 hover:border-zinc-700 transition-colors"
+      className="p-0 rounded-none hover:border-zinc-700 transition-colors"
       style={{ borderLeftWidth: 4, borderLeftColor: accent }}
       data-health={state}
     >
@@ -526,11 +534,10 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
                   const chip =
                     "inline-flex max-w-full items-center gap-1 border px-1.5 py-0.5 font-mono text-[10px]";
                   return url ? (
-                    <a
+                    <button
                       key={idx}
-                      href={url}
-                      target="_blank"
-                      rel="noreferrer"
+                      type="button"
+                      onClick={() => void openForward(url)}
                       className={cn(
                         chip,
                         "border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 hover:border-sky-500/50 transition-colors"
@@ -538,7 +545,7 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
                       title={`Open ${url} (node :${p.container_port}/${p.protocol})`}
                     >
                       {body}
-                    </a>
+                    </button>
                   ) : (
                     <span
                       key={idx}
@@ -703,8 +710,10 @@ export const ClusterCard: React.FC<ClusterCardProps> = (props) => {
             </div>
           </div>
           <div
-            ref={(el) => {
-              if (el) el.scrollTop = el.scrollHeight;
+            ref={logScrollRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              logStickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
             }}
             className="px-3.5 py-2.5 max-h-40 overflow-y-auto font-mono text-xs leading-relaxed space-y-0.5 select-text"
           >

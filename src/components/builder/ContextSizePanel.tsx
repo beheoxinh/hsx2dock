@@ -99,7 +99,11 @@ export const ContextSizePanel: React.FC<{ contextDir: string; dockerfile: string
               <AlertTriangle className="h-3.5 w-3.5" /> The context is over 100 MB. Exclude build outputs and dependencies in .dockerignore.
             </p>
           )}
-          {data.truncated && <p className="text-[11px] text-zinc-500">The list is cut short; the totals cover the whole walk.</p>}
+          {data.truncated && (
+            <p className="text-[11px] text-amber-300">
+              Walk stopped at 200,000 entries; totals and lists only reflect what was scanned so far.
+            </p>
+          )}
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             <BarRows rows={data.top_level} title="Top-level folders" />

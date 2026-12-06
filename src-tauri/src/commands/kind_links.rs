@@ -110,13 +110,17 @@ pub(crate) fn link_manifest(
                      "annotations": {SOURCE_ANNOTATION: source, MODE_ANNOTATION: mode}},
         "spec": {"ports": svc_ports}
     });
+    let addr_type = match address.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(_)) => "IPv6",
+        _ => "IPv4",
+    };
     let slice = serde_json::json!({
         "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
         "metadata": {"name": format!("{name}-link"), "namespace": namespace,
                      "labels": {"kubernetes.io/service-name": name,
                                 "endpointslice.kubernetes.io/managed-by": "hsx2dock",
                                 LINK_LABEL: "true"}},
-        "addressType": "IPv4",
+        "addressType": addr_type,
         "ports": ep_ports,
         "endpoints": [{"addresses": [address], "conditions": {"ready": true}}]
     });
@@ -133,14 +137,45 @@ fn check_k8s_name(n: &str) -> Result<(), String> {
     if ok { Ok(()) } else { Err(format!("'{n}' is not a valid Kubernetes name")) }
 }
 
+fn parse_json_payload(raw: &str) -> Result<serde_json::Value, String> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return Ok(v);
+    }
+    if let Some(idx) = trimmed.find('{') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&trimmed[idx..]) {
+            return Ok(v);
+        }
+    }
+    Err("unexpected non-JSON kubectl output".into())
+}
+
 async fn node_internal_ip(state: &AppState, cluster: &str) -> Result<String, String> {
     let node = kubectl_json(state, cluster, &["get", "node", &control_plane_node(cluster), "-o", "json"]).await?;
-    node["status"]["addresses"]
-        .as_array()
-        .and_then(|a| a.iter().find(|x| x["type"] == "InternalIP" && x["address"].as_str().is_some_and(|s| s.contains('.'))))
-        .and_then(|x| x["address"].as_str())
+    let addrs = node["status"]["addresses"].as_array();
+    let v4 = addrs
+        .and_then(|a| {
+            a.iter().find(|x| {
+                x["type"] == "InternalIP"
+                    && x["address"]
+                        .as_str()
+                        .is_some_and(|s| s.parse::<std::net::Ipv4Addr>().is_ok())
+            })
+        })
+        .and_then(|x| x["address"].as_str());
+    let v6 = addrs
+        .and_then(|a| {
+            a.iter().find(|x| {
+                x["type"] == "InternalIP"
+                    && x["address"]
+                        .as_str()
+                        .is_some_and(|s| s.parse::<std::net::Ipv6Addr>().is_ok())
+            })
+        })
+        .and_then(|x| x["address"].as_str());
+    v4.or(v6)
         .map(str::to_string)
-        .ok_or_else(|| format!("{cluster} has no IPv4 node address"))
+        .ok_or_else(|| format!("{cluster} has no node InternalIP address"))
 }
 
 #[tauri::command]
@@ -166,20 +201,29 @@ pub(crate) async fn link_cluster_service_core(state: &AppState, req: LinkRequest
     .await?;
     let node_ip = node_internal_ip(state, &req.source_cluster).await?;
     let (address, mode, ports) = resolve_target(&svc, &node_ip)?;
-    // Refuse to overwrite a real (non-link) service.
-    if let Ok(existing) = kubectl_json(
+    // Refuse to overwrite a real (non-link) service; propagate API errors.
+    let existing_raw = super::kind::kubectl_raw(
         state,
         &req.target_cluster,
         &["get", "service", &name, "-n", &req.target_namespace, "-o", "json", "--ignore-not-found"],
     )
-    .await
-    {
+    .await?;
+    if !existing_raw.trim().is_empty() {
+        let existing = parse_json_payload(&existing_raw)?;
         if existing.is_object() && existing["metadata"]["labels"][LINK_LABEL].as_str() != Some("true") {
             return Err(format!("{}/{name} already exists in {} and is not a link", req.target_namespace, req.target_cluster));
         }
     }
-    let ns_yaml = format!("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: {}\n", req.target_namespace);
-    let _ = super::kind::apply_yaml_core(state, &req.target_cluster, &ns_yaml).await;
+    let ns_exists = super::kind::kubectl_raw(
+        state,
+        &req.target_cluster,
+        &["get", "namespace", &req.target_namespace, "--ignore-not-found", "-o", "name"],
+    )
+    .await?;
+    if ns_exists.trim().is_empty() {
+        let ns_yaml = format!("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: {}\n", req.target_namespace);
+        super::kind::apply_yaml_core(state, &req.target_cluster, &ns_yaml).await?;
+    }
     let source = format!("{}/{}/{}", req.source_cluster, req.source_namespace, req.source_service);
     let yaml = link_manifest(&name, &req.target_namespace, &source, &address, &mode, &ports);
     super::kind::apply_yaml_core(state, &req.target_cluster, &yaml).await?;
@@ -198,7 +242,7 @@ pub(crate) async fn list_service_links_core(state: &AppState, cluster: &str) -> 
     let slices = kubectl_json(state, cluster, &["get", "endpointslices", "-A", "-l", &label, "-o", "json"]).await?;
     let empty = vec![];
     let slices = slices["items"].as_array().unwrap_or(&empty);
-    Ok(svcs["items"]
+    let mut links: Vec<ServiceLink> = svcs["items"]
         .as_array()
         .unwrap_or(&empty)
         .iter()
@@ -235,7 +279,47 @@ pub(crate) async fn list_service_links_core(state: &AppState, cluster: &str) -> 
                 mode: s["metadata"]["annotations"][MODE_ANNOTATION].as_str().unwrap_or("").into(),
             }
         })
-        .collect())
+        .collect();
+
+    // Reconcile NodePort links whose source cluster control-plane IP changed
+    // across a cluster restart.
+    let mut source_ips: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    for link in &mut links {
+        if link.mode != "NodePort" {
+            continue;
+        }
+        let Some(src_cluster) = link.source.split('/').next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if super::kind::check_cluster_name(src_cluster).is_err() {
+            continue;
+        }
+        let live_ip = if let Some(cached) = source_ips.get(src_cluster) {
+            cached.clone()
+        } else {
+            let fetched = node_internal_ip(state, src_cluster).await.ok();
+            source_ips.insert(src_cluster.to_string(), fetched.clone());
+            fetched
+        };
+        let Some(live_ip) = live_ip else {
+            continue;
+        };
+        if live_ip != link.address {
+            let yaml = link_manifest(
+                &link.name,
+                &link.namespace,
+                &link.source,
+                &live_ip,
+                &link.mode,
+                &link.ports,
+            );
+            if super::kind::apply_yaml_core(state, cluster, &yaml).await.is_ok() {
+                link.address = live_ip;
+            }
+        }
+    }
+    Ok(links)
 }
 
 #[tauri::command]
@@ -257,15 +341,40 @@ pub(crate) async fn unlink_cluster_service_core(
     super::kind::check_cluster_name(cluster)?;
     check_k8s_name(namespace)?;
     check_k8s_name(name)?;
-    let svc = kubectl_json(state, cluster, &["get", "service", name, "-n", namespace, "-o", "json"]).await?;
-    if svc["metadata"]["labels"][LINK_LABEL].as_str() != Some("true") {
-        return Err(format!("{namespace}/{name} is not a service link"));
+    let slice_name = format!("{name}-link");
+    let svc_raw = super::kind::kubectl_raw(
+        state,
+        cluster,
+        &["get", "service", name, "-n", namespace, "-o", "json", "--ignore-not-found"],
+    )
+    .await?;
+    if !svc_raw.trim().is_empty() {
+        let svc = parse_json_payload(&svc_raw)?;
+        if svc["metadata"]["labels"][LINK_LABEL].as_str() != Some("true") {
+            return Err(format!("{namespace}/{name} is not a service link"));
+        }
+        super::kind::kubectl_raw(state, cluster, &["delete", "service", name, "-n", namespace, "--ignore-not-found"]).await?;
+    } else {
+        // Service may already have been deleted; verify the orphaned EndpointSlice
+        // belongs to hsx2dock before deleting it.
+        let slice_raw = super::kind::kubectl_raw(
+            state,
+            cluster,
+            &["get", "endpointslice", &slice_name, "-n", namespace, "-o", "json", "--ignore-not-found"],
+        )
+        .await?;
+        if slice_raw.trim().is_empty() {
+            return Ok(());
+        }
+        let slice = parse_json_payload(&slice_raw)?;
+        if slice["metadata"]["labels"][LINK_LABEL].as_str() != Some("true") {
+            return Err(format!("{namespace}/{name} is not a service link"));
+        }
     }
-    super::kind::kubectl_raw(state, cluster, &["delete", "service", name, "-n", namespace, "--ignore-not-found"]).await?;
     super::kind::kubectl_raw(
         state,
         cluster,
-        &["delete", "endpointslice", &format!("{name}-link"), "-n", namespace, "--ignore-not-found"],
+        &["delete", "endpointslice", &slice_name, "-n", namespace, "--ignore-not-found"],
     )
     .await?;
     Ok(())
@@ -289,32 +398,88 @@ pub async fn check_service_link(
     check_service_link_core(&state, &cluster, &namespace, &name).await
 }
 
-/// TCP connect from the target cluster's node to every linked endpoint.
+async fn probe_endpoint(
+    client: &crate::docker::client::DockerClient,
+    node: &str,
+    ip: std::net::IpAddr,
+    port: u16,
+    protocol: &str,
+) -> Result<bool, String> {
+    let script = match protocol {
+        "TCP" => format!(
+            "if timeout 3 bash -c '</dev/tcp/{ip}/{port}' 2>/dev/null; then echo OK; else echo FAIL; fi"
+        ),
+        "UDP" => format!(
+            "if timeout 2 bash -c 'exec 3<>/dev/udp/{ip}/{port} && printf \"\" >&3 && sleep 0.1 && printf \"\" >&3' 2>/dev/null; then echo OK; else echo FAIL; fi"
+        ),
+        _ => return Err(format!("protocol {protocol} check is not supported")),
+    };
+    let r = client.exec_capture(node, vec!["sh".into(), "-c".into(), script]).await;
+    match r {
+        Ok(s) => Ok(s.trim_end().ends_with("OK")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Connectivity check from the target cluster's node to every linked endpoint
+/// (and through the local ClusterIP Service when allocated).
 pub(crate) async fn check_service_link_core(
     state: &AppState,
     cluster: &str,
     namespace: &str,
     name: &str,
 ) -> Result<Vec<LinkCheck>, String> {
+    super::kind::check_cluster_name(cluster)?;
+    check_k8s_name(namespace)?;
+    check_k8s_name(name)?;
     let links = list_service_links_core(state, cluster).await?;
     let link = links
         .into_iter()
         .find(|l| l.namespace == namespace && l.name == name)
         .ok_or_else(|| format!("{namespace}/{name} is not a service link"))?;
-    let ip: std::net::Ipv4Addr = link.address.parse().map_err(|_| "the link has no endpoint address")?;
+    let ip: std::net::IpAddr = link.address.parse().map_err(|_| "the link has no endpoint address")?;
+    let svc = kubectl_json(state, cluster, &["get", "service", name, "-n", namespace, "-o", "json"]).await?;
+    let cluster_ip = svc["spec"]["clusterIP"]
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != "None")
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok());
     let client = local_client(state).await?;
     let node = control_plane_node(cluster);
     let mut out = Vec::new();
-    for p in link.ports.iter().filter(|p| p.protocol == "TCP") {
-        let script = format!(
-            "if timeout 3 bash -c '</dev/tcp/{ip}/{}' 2>/dev/null; then echo OK; else echo FAIL; fi",
-            p.remote_port
-        );
-        let r = client.exec_capture(&node, vec!["sh".into(), "-c".into(), script]).await;
-        let (ok, message) = match r {
-            Ok(s) if s.trim_end().ends_with("OK") => (true, format!("{ip}:{} reachable", p.remote_port)),
-            Ok(_) => (false, format!("{ip}:{} did not accept a connection within 3s", p.remote_port)),
-            Err(e) => (false, e.to_string()),
+    for p in &link.ports {
+        let proto = p.protocol.to_ascii_uppercase();
+        if proto != "TCP" && proto != "UDP" {
+            out.push(LinkCheck {
+                port: p.port,
+                ok: false,
+                message: format!("{}/{}: {} connectivity checks are not supported", link.address, p.remote_port, p.protocol),
+            });
+            continue;
+        }
+        let remote_res = probe_endpoint(&client, &node, ip, p.remote_port, &proto).await;
+        let (ok, message) = match remote_res {
+            Ok(true) => {
+                if let Some(cip) = cluster_ip {
+                    match probe_endpoint(&client, &node, cip, p.port, &proto).await {
+                        Ok(true) => (
+                            true,
+                            format!("{ip}:{} ({proto}) and ClusterIP {cip}:{} reachable", p.remote_port, p.port),
+                        ),
+                        Ok(false) => (
+                            false,
+                            format!("{ip}:{} ({proto}) reachable, but ClusterIP {cip}:{} did not accept traffic", p.remote_port, p.port),
+                        ),
+                        Err(e) => (false, format!("ClusterIP {cip}:{} check failed: {e}", p.port)),
+                    }
+                } else {
+                    (false, format!("{ip}:{} ({proto}) reachable, but target Service has no ClusterIP", p.remote_port))
+                }
+            }
+            Ok(false) => {
+                let kind = if proto == "UDP" { "UDP port unreachable or timed out" } else { "did not accept a connection within 3s" };
+                (false, format!("{ip}:{} ({proto}) {kind}", p.remote_port))
+            }
+            Err(e) => (false, e),
         };
         out.push(LinkCheck { port: p.port, ok, message });
     }

@@ -14,6 +14,9 @@
 //! the JSON Schema directly keeps the contract explicit and dependency-free.
 //! [`crate::mcp::args`] still validates every call against it.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use serde_json::{json, Map, Value};
 
 /// What a tool does to the world, which decides how the agent should treat it.
@@ -166,6 +169,23 @@ fn object() -> Value {
     json!({ "type": "object" })
 }
 
+fn registry_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string", "description": "Existing login id to update; omit for a new login" },
+            "name": { "type": "string", "description": "Display name for this registry login" },
+            "host": { "type": "string", "description": "Registry host, e.g. docker.io, ghcr.io, or localhost:5000" },
+            "username": { "type": "string", "description": "Registry username" },
+            "password": { "type": "string", "description": "Password or token (empty on edit keeps the stored secret)" },
+            "insecure": { "type": "boolean", "description": "Skip TLS certificate verification" },
+            "allow_http": { "type": "boolean", "description": "Allow plain HTTP instead of HTTPS (default false)" }
+        },
+        "required": ["name", "host", "username", "password", "insecure"],
+        "additionalProperties": false
+    })
+}
+
 /// Enum-of-strings schema, for arguments with a fixed set of valid values.
 fn enumerated(values: &[&str]) -> Value {
     json!({ "type": "string", "enum": values })
@@ -182,8 +202,8 @@ fn id_arg() -> (&'static str, Value, bool, &'static str) {
     )
 }
 
-/// Every tool this server exposes.
-pub fn catalogue() -> Vec<ToolSpec> {
+/// Build the static tool list once.
+fn build_catalogue() -> Vec<ToolSpec> {
     let mut tools = vec![
         // ---------------------------------------------------------------- engine
         ToolSpec {
@@ -491,7 +511,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
                           retries, start_period_s}`), `cap_add`, `cap_drop`, `extra_hosts`, \
                           `privileged`, `stdin_open`, `tty`, `auto_remove`, `read_only_rootfs`. \
                           Returns the new container id.",
-            access: Access::Write,
+            access: Access::Destructive,
             engine_only: false,
             input_schema: obj(&[(
                 "config",
@@ -562,7 +582,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Save container groups",
             description: "Replace the stored container groups with the given list. Include existing \
                           groups you want to keep — this is a full replacement, not a merge.",
-            access: Access::Write,
+            access: Access::Destructive,
             engine_only: false,
             input_schema: obj(&[(
                 "groups",
@@ -886,14 +906,15 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Bring a compose project up detached from its compose file, creating and \
                           starting its containers and networks. Optional profiles, env file \
                           (relative to the project directory), --force-recreate, \
-                          --remove-orphans, or a subset of services. Slow for a project that needs \
-                          to pull or build images.",
-            access: Access::Write,
-            engine_only: false,
+                          --remove-orphans, skip_override, or a subset of services. Slow for a \
+                          project that needs to pull or build images.",
+            access: Access::Destructive,
+            engine_only: true,
             input_schema: obj(&[
                 ("file_path", string(), true, "Path to the compose file (or its directory)"),
                 ("profiles", string_array(), false, "Compose profiles to enable"),
                 ("env_file", string(), false, "Env file relative to the project directory"),
+                ("skip_override", boolean(), false, "Ignore compose.override.yaml when bringing the project up"),
                 ("force_recreate", boolean(), false, "Recreate containers even if unchanged"),
                 ("remove_orphans", boolean(), false, "Remove containers of services no longer in the file"),
                 ("services", string_array(), false, "Only these services (and their dependencies)"),
@@ -906,7 +927,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
                           (services of every profile). Named volumes are kept unless \
                           remove_volumes is true.",
             access: Access::Destructive,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("file_path", string(), true, "Path to the compose file (or its directory)"),
                 ("remove_volumes", boolean(), false, "Also remove named volumes (-v)"),
@@ -919,7 +940,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Logs from the containers of a compose project, optionally only some \
                           services.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("file_path", string(), true, "Path to the compose file (or its directory)"),
                 ("tail", integer(), false, "Number of trailing lines per container (default 200, max 5000)"),
@@ -932,8 +953,8 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Act on one service of a compose project: start, stop, restart (by project \
                           name), or up, recreate (force-recreate without deps) and scale (set the \
                           replica count), which need file_path.",
-            access: Access::Write,
-            engine_only: false,
+            access: Access::Destructive,
+            engine_only: true,
             input_schema: obj(&[
                 ("project", string(), true, "Compose project name"),
                 ("service", string(), true, "Service name"),
@@ -954,7 +975,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
                           model (services, depends_on, ports, profiles). Pass content to validate \
                           unsaved YAML as if it were the file; nothing is written.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("file_path", string(), true, "Path to the compose file (or its directory)"),
                 ("content", string(), false, "YAML to validate instead of the file on disk"),
@@ -977,7 +998,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
                           `compose config` (an override file is checked merged onto its base). With \
                           `original`, the save is refused if the file changed on disk since it was read.",
             access: Access::Destructive,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("file_path", string(), true, "Path to the compose file"),
                 ("content", string(), true, "The complete new YAML"),
@@ -1190,7 +1211,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Write a software bill of materials of a local image with Trivy \
                           (must be installed). `dest` is an absolute file path in an existing \
                           folder; an existing file there is replaced.",
-            access: Access::Write,
+            access: Access::Destructive,
             engine_only: true,
             input_schema: obj(&[
                 ("image", string(), true, "Image reference or id"),
@@ -1214,7 +1235,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Add a compose file (or a directory holding one) to the app's Compose \
                           project list. The file must pass `compose config`.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[(
                 "file_path",
                 string(),
@@ -1250,7 +1271,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Start, stop or restart every container of a compose project by project \
                           name — works without the compose file, using the project's labels.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("project", string(), true, "Compose project name"),
                 (
@@ -1277,17 +1298,17 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Every kind cluster, with its node count, Kubernetes version, state and \
                           per-node resource caps.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: no_args(),
         },
         ToolSpec {
             name: "cluster_create",
             title: "Create kind cluster",
             description: "Create a kind Kubernetes cluster. Slow — a single-node cluster takes tens \
-                          of seconds and pulls the node image on first use. Poll `cluster_list` \
-                          until the cluster reports running.",
+                          of seconds and pulls the node image on first use. Blocks until creation \
+                          completes; follow up with `cluster_list` to verify.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("name", string(), true, "Cluster name"),
                 ("image", string(), false, "Node image; omit for kind's default"),
@@ -1324,7 +1345,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
                           existing node, joined with kubeadm). Takes about a minute. Returns \
                           the new node's name.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1333,7 +1354,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Drain and delete a worker node, then remove its container and \
                           state. Pods on it are evicted. Control-plane nodes are refused.",
             access: Access::Destructive,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("node", string(), true, "Node name, e.g. dev-worker2"),
@@ -1346,7 +1367,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
                           `spec` (or `config`) would use, without creating anything. Returns \
                           {yaml, finalYaml, nodes, errors, warnings}.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("spec", object(), false, "Cluster spec, as for cluster_create"),
                 ("config", string(), false, "kind config YAML to validate instead"),
@@ -1358,7 +1379,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Kubernetes versions available as kind node images: kind's default, \
                           images already pulled, and tags published on Docker Hub. Newest first.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: no_args(),
         },
         ToolSpec {
@@ -1367,7 +1388,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "State of the shared local registry (kind-registry, localhost:5001): \
                           whether it runs, which clusters pull from it, its repositories.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: no_args(),
         },
         ToolSpec {
@@ -1376,7 +1397,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Create (pulling registry:2 if needed) and start the shared local \
                           registry on localhost:5001.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: no_args(),
         },
         ToolSpec {
@@ -1385,7 +1406,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Remove the local registry container; with delete_data also its \
                           volume (every pushed image is lost).",
             access: Access::Destructive,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[(
                 "delete_data",
                 boolean(),
@@ -1399,7 +1420,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Tag a local image as localhost:5001/<name>:<tag> and push it to the \
                           local registry. Pods in connected clusters can then use that ref.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("image", string(), true, "Local image, e.g. myapp:dev")]),
         },
         ToolSpec {
@@ -1408,7 +1429,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Start the local registry if needed and let a running cluster's nodes \
                           pull localhost:5001/… images from it.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1426,7 +1447,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Start port-forward",
             description: "Forward a host port (127.0.0.1) to a Service, Pod or Deployment port in a cluster. Runs in the background, reconnects on failure, stops when the cluster stops. local_port 0/omitted picks a free port below the ephemeral range. auto_start saves it to start with the cluster.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("namespace", string(), true, "Namespace"),
@@ -1453,7 +1474,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "List cluster addons",
             description: "Addon catalog (ingress-nginx, metallb, cert-manager, dashboard, metrics-server) with each one's state in the cluster.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
             ]),
@@ -1463,7 +1484,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Install cluster addon",
             description: "Install a pinned, checksum-verified addon and wait until it is ready (minutes). metallb gets an address pool on the kind network, cert-manager a self-signed ClusterIssuer 'selfsigned', dashboard an admin-user ServiceAccount.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("addon", string(), true, "ingress-nginx, metallb, cert-manager, dashboard or metrics-server"),
@@ -1474,7 +1495,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Uninstall cluster addon",
             description: "Delete everything an addon installed (its namespace and CRDs included).",
             access: Access::Destructive,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("addon", string(), true, "Addon id"),
@@ -1485,7 +1506,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Dashboard login token",
             description: "A 24 h token for the Kubernetes Dashboard admin-user (dashboard addon required).",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
             ]),
@@ -1495,7 +1516,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "List ingresses",
             description: "Ingresses in a cluster with their hosts and how to open each from this machine.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
             ]),
@@ -1505,7 +1526,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Expose ingress host",
             description: "Add (or with expose=false remove) an app gateway route so http://<host> on this machine reaches the cluster's ingress controller. The gateway writes the hosts entry.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("host", string(), true, "Ingress host, e.g. app.local"),
@@ -1517,7 +1538,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Link service across clusters",
             description: "Make a NodePort or LoadBalancer Service of one cluster reachable by name in another: creates a selector-less Service plus EndpointSlice in the target.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("source_cluster", string(), true, "Cluster that runs the service"),
                 ("source_namespace", string(), true, "Its namespace"),
@@ -1532,7 +1553,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "List service links",
             description: "Cross-cluster service links that exist in a cluster.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
             ]),
@@ -1542,7 +1563,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Remove service link",
             description: "Delete a cross-cluster service link (its Service and EndpointSlice).",
             access: Access::Destructive,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("namespace", string(), true, "Namespace"),
@@ -1554,7 +1575,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Check service link",
             description: "TCP-connect from the cluster's node to each endpoint of a service link.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("namespace", string(), true, "Namespace"),
@@ -1566,7 +1587,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "List Helm releases",
             description: "Helm releases in all namespaces of a cluster.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
             ]),
@@ -1576,7 +1597,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Helm release detail",
             description: "Values (user and computed), manifest, notes and revision history of a release.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("namespace", string(), true, "Namespace"),
@@ -1587,8 +1608,8 @@ pub fn catalogue() -> Vec<ToolSpec> {
             name: "helm_install",
             title: "Install or upgrade Helm chart",
             description: "helm install (or upgrade --install with upgrade=true) and wait up to 10 min. values is YAML.",
-            access: Access::Write,
-            engine_only: false,
+            access: Access::Destructive,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("namespace", string(), true, "Namespace"),
@@ -1604,8 +1625,8 @@ pub fn catalogue() -> Vec<ToolSpec> {
             name: "helm_rollback",
             title: "Roll back Helm release",
             description: "Roll a release back to an earlier revision.",
-            access: Access::Write,
-            engine_only: false,
+            access: Access::Destructive,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("namespace", string(), true, "Namespace"),
@@ -1618,7 +1639,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Uninstall Helm release",
             description: "helm uninstall a release and its resources.",
             access: Access::Destructive,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("namespace", string(), true, "Namespace"),
@@ -1648,7 +1669,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             name: "helm_repo_remove",
             title: "Remove Helm repository",
             description: "Remove a chart repository from the app's helm.",
-            access: Access::Write,
+            access: Access::Destructive,
             engine_only: false,
             input_schema: obj(&[
                 ("name", string(), true, "Repository name"),
@@ -1699,7 +1720,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Snapshot cluster",
             description: "Snapshot every node (docker commit plus /var and containerd state). A running cluster is stopped during the snapshot and started again. Slow for large clusters.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("note", string(), false, "Label for the snapshot"),
@@ -1710,7 +1731,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Delete cluster snapshot",
             description: "Delete a snapshot's images and files.",
             access: Access::Destructive,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("id", string(), true, "Snapshot id"),
@@ -1721,7 +1742,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Restore cluster snapshot",
             description: "Replace the cluster's current nodes and state with a snapshot. Everything changed since the snapshot is lost.",
             access: Access::Destructive,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("id", string(), true, "Snapshot id"),
@@ -1732,7 +1753,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Clone cluster from snapshot",
             description: "Create a new cluster from a snapshot (single control plane only) with its own API port; node names inside Kubernetes stay those of the source.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("id", string(), true, "Snapshot id"),
@@ -1744,7 +1765,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Cluster alerts",
             description: "Current incidents in running clusters: CrashLoopBackOff, image pull errors, OOM kills, restart spikes, NotReady nodes, API down, Pending PVCs.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), false, "Only this cluster"),
             ]),
@@ -1766,7 +1787,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Delete a kind cluster and its node containers, releases its kubeconfig \
                           entry and its app-managed state. Any workloads in it are lost.",
             access: Access::Destructive,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("name", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1774,7 +1795,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Start cluster",
             description: "Start a stopped kind cluster's node containers.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("name", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1783,7 +1804,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Stop a kind cluster's node containers. The cluster keeps its state on \
                           disk and `cluster_start` brings it back.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("name", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1792,7 +1813,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "The kubeconfig for a kind cluster, as YAML. Write it to a file to use \
                           `kubectl` against the cluster.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("name", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1801,7 +1822,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Load a local image into a kind cluster's nodes so pods can use it without \
                           a registry. Slow for large images.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("image", string(), true, "Local image reference to load"),
@@ -1812,7 +1833,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Get cluster nodes",
             description: "A kind cluster's nodes with roles, readiness and Kubernetes version.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1821,7 +1842,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Pods in a kind cluster with namespace, phase, restart count, node and \
                           container statuses. Filter by one namespace with `namespace`.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 (
@@ -1837,7 +1858,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Get cluster deployments",
             description: "Deployments in a kind cluster with ready/desired replica counts.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1845,7 +1866,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Get cluster statefulsets",
             description: "StatefulSets in a kind cluster with ready/desired replica counts.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1853,7 +1874,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Get cluster daemonsets",
             description: "DaemonSets in a kind cluster with ready/desired counts.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1861,7 +1882,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Get cluster services",
             description: "Services in a kind cluster with type, cluster IP and exposed ports.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1870,7 +1891,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Recent events across a kind cluster, newest last. This is the first place \
                           to look when a pod will not start.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1878,7 +1899,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Get cluster namespaces",
             description: "Namespaces in a kind cluster with their status and age.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1886,7 +1907,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Get cluster ingresses",
             description: "Ingress rules in a kind cluster with hosts, paths and backends.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1894,7 +1915,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Get cluster jobs",
             description: "Jobs in a kind cluster with completion counts and status.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1902,7 +1923,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Get cluster cronjobs",
             description: "CronJobs in a kind cluster with schedule, suspend state and last run.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1911,7 +1932,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "PersistentVolumeClaims in a kind cluster with status, capacity and \
                           storage class.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1920,7 +1941,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "PersistentVolumes in a kind cluster with capacity, access modes and \
                           claim reference.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1930,7 +1951,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
                           unless `include_secrets` is set — leave it off unless the values are \
                           genuinely needed.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 (
@@ -1947,7 +1968,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "A one-call overview of a kind cluster: node, pod, workload and namespace \
                           counts plus resource totals.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1956,7 +1977,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "CPU and memory usage per node and pod, from the metrics-server. Requires \
                           metrics-server to be installed in the cluster.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1965,7 +1986,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Whether metrics-server is installed and ready in a kind cluster. If it \
                           is missing, `cluster_metrics` returns nothing.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1974,7 +1995,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Install metrics-server into a kind cluster so `cluster_metrics` returns \
                           data. Slow — it applies upstream manifests and waits for readiness.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -1982,7 +2003,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Get pod logs",
             description: "Logs from one pod in a kind cluster.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("namespace", string(), true, "Pod namespace"),
@@ -1997,7 +2018,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Delete a workload (deployment, statefulset, daemonset, job or cronjob) \
                           from a kind cluster. Pods it owns are removed with it.",
             access: Access::Destructive,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 (
@@ -2021,7 +2042,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Restart workload",
             description: "Roll-restart a workload in a kind cluster by patching its pod template.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 (
@@ -2040,7 +2061,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Set the replica count of a deployment, statefulset or replicaset in a \
                           kind cluster.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 (
@@ -2059,7 +2080,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Delete pod",
             description: "Delete a pod from a kind cluster. A controller-managed pod is recreated.",
             access: Access::Destructive,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("namespace", string(), true, "Pod namespace"),
@@ -2071,7 +2092,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Create namespace",
             description: "Create a namespace in a kind cluster.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("name", string(), true, "Namespace name"),
@@ -2083,7 +2104,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Cordon a kind node and evict its pods, in preparation for stopping it. \
                           Workloads move to other nodes; pods without a controller are lost.",
             access: Access::Destructive,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("node", string(), true, "Node name from `cluster_nodes`"),
@@ -2094,7 +2115,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             title: "Set node schedulable",
             description: "Cordon (false) or uncordon (true) a kind node.",
             access: Access::Write,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("node", string(), true, "Node name from `cluster_nodes`"),
@@ -2107,7 +2128,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
             description: "Apply a Kubernetes manifest (YAML or JSON, possibly with several \
                           documents) to a kind cluster.",
             access: Access::Destructive,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("yaml", string(), true, "Manifest contents"),
@@ -2120,7 +2141,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
                           (`kubectl diff`: a server-side dry run, nothing is changed). Returns a \
                           unified diff and whether anything differs.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("yaml", string(), true, "Manifest contents (at most 90 KiB)"),
@@ -2133,7 +2154,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
                           workload) in one namespace, all containers, each line \
                           `<timestamp> [pod/<pod>/<container>] <message>`, sorted by time.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[
                 ("cluster", string(), true, "Cluster name"),
                 ("namespace", string(), true, "Namespace"),
@@ -2151,7 +2172,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
                           whether that port answers, whether the user's kubeconfig holds its \
                           context, and whether kubectl is installed.",
             access: Access::Read,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -2161,7 +2182,7 @@ pub fn catalogue() -> Vec<ToolSpec> {
                           ($KUBECONFIG or ~/.kube/config) and make it the current context. \
                           The file is backed up to <file>.hsx2dock.bak first.",
             access: Access::Destructive,
-            engine_only: false,
+            engine_only: true,
             input_schema: obj(&[("cluster", string(), true, "Cluster name")]),
         },
         ToolSpec {
@@ -2282,9 +2303,9 @@ pub fn catalogue() -> Vec<ToolSpec> {
             engine_only: false,
             input_schema: obj(&[(
                 "input",
-                object(),
+                registry_input_schema(),
                 true,
-                "Credentials to test: `{id, registry, username, password}`",
+                "Credentials to test: `{name, host, username, password, insecure, allow_http?, id?}`",
             )]),
         },
         ToolSpec {
@@ -2296,9 +2317,9 @@ pub fn catalogue() -> Vec<ToolSpec> {
             engine_only: false,
             input_schema: obj(&[(
                 "input",
-                object(),
+                registry_input_schema(),
                 true,
-                "Credentials to save: `{id, registry, username, password}`",
+                "Credentials to save: `{name, host, username, password, insecure, allow_http?, id?}`",
             )]),
         },
         ToolSpec {
@@ -2393,9 +2414,23 @@ pub fn catalogue() -> Vec<ToolSpec> {
     tools
 }
 
-/// Look up one tool by name.
-pub fn find(name: &str) -> Option<ToolSpec> {
-    catalogue().into_iter().find(|t| t.name == name)
+static CATALOGUE: OnceLock<Vec<ToolSpec>> = OnceLock::new();
+static INDEX: OnceLock<HashMap<&'static str, &'static ToolSpec>> = OnceLock::new();
+
+/// Every tool this server exposes, cached across calls.
+pub fn catalogue() -> &'static [ToolSpec] {
+    CATALOGUE.get_or_init(build_catalogue).as_slice()
+}
+
+/// Look up one tool by name in O(1) using the cached index.
+pub fn find(name: &str) -> Option<&'static ToolSpec> {
+    let index = INDEX.get_or_init(|| {
+        catalogue()
+            .iter()
+            .map(|spec| (spec.name, spec))
+            .collect()
+    });
+    index.get(name).copied()
 }
 
 #[cfg(test)]
@@ -2403,7 +2438,7 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    fn tools() -> Vec<ToolSpec> {
+    fn tools() -> &'static [ToolSpec] {
         catalogue()
     }
 
@@ -2769,6 +2804,67 @@ mod tests {
                 tools().iter().any(|t| t.name.starts_with(prefix)),
                 "no tool covers the '{prefix}' domain"
             );
+        }
+    }
+
+    #[test]
+    fn high_impact_tools_require_confirmation() {
+        for name in [
+            "container_run",
+            "group_save",
+            "compose_up",
+            "compose_service_action",
+            "builder_export_sbom",
+            "helm_install",
+            "helm_rollback",
+            "helm_repo_remove",
+        ] {
+            let t = find(name).unwrap_or_else(|| panic!("{name} missing"));
+            assert_eq!(t.access, Access::Destructive, "{name} must be Destructive");
+        }
+    }
+
+    #[test]
+    fn registry_schemas_match_registry_input() {
+        for name in ["registry_test", "registry_save"] {
+            let t = find(name).unwrap();
+            let input = &t.input_schema["properties"]["input"];
+            let props = input["properties"].as_object().unwrap();
+            for field in ["name", "host", "username", "password", "insecure", "allow_http", "id"] {
+                assert!(props.contains_key(field), "{name}.input missing '{field}'");
+            }
+            let req: Vec<&str> = input["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            for field in ["name", "host", "username", "password", "insecure"] {
+                assert!(req.contains(&field), "{name}.input must require '{field}'");
+            }
+        }
+    }
+
+    #[test]
+    fn compose_up_advertises_skip_override_and_local_socket_tools_are_engine_only() {
+        let up = find("compose_up").unwrap();
+        assert!(up.input_schema["properties"]["skip_override"].is_object());
+        for name in [
+            "compose_up",
+            "compose_down",
+            "compose_logs",
+            "compose_service_action",
+            "compose_config",
+            "compose_save_file",
+            "compose_project_pin",
+            "compose_project_action",
+            "cluster_list",
+            "cluster_create",
+            "cluster_pod_logs",
+            "helm_install",
+            "portforward_start",
+        ] {
+            assert!(find(name).unwrap().engine_only, "{name} must be engine_only");
         }
     }
 }

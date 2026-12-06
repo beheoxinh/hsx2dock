@@ -13,6 +13,7 @@ import {
   ArrowDown,
 } from "lucide-react";
 import { Button } from "../ui/Button";
+import { ModalShell } from "../ui/ModalShell";
 import { useToast } from "../ui/Toast";
 import { api } from "../../lib/api";
 import type { ContainerItem } from "../../types";
@@ -154,6 +155,9 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
   const [autoScroll, setAutoScroll] = useState(true);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const parsedLineCacheRef = useRef<
+    Map<string, { timestamp: string; rawTime?: number; message: string }>
+  >(new Map());
 
   // Map each container to a fixed color palette
   const containerColors = useMemo(() => {
@@ -295,25 +299,38 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
       const cName = c.name.replace(/^\//, "");
       const color = containerColors[c.id]?.hex || "#94a3b8";
 
+      const cache = parsedLineCacheRef.current;
+      if (cache.size > 4000) {
+        cache.clear();
+      }
+
       rawLines.forEach((line, idx) => {
         if (!line.trim()) return;
 
-        // Docker timestamp format: 2026-03-29T10:15:30.123456789Z message
-        let timestamp = "";
-        let message = line;
-        let rawTime: number | undefined;
+        let parsed = cache.get(line);
+        if (!parsed) {
+          // Docker timestamp format: 2026-03-29T10:15:30.123456789Z message
+          let timestamp = "";
+          let message = line;
+          let rawTime: number | undefined;
 
-        const spaceIdx = line.indexOf(" ");
-        if (spaceIdx > 19 && line.slice(0, 4).match(/^\d{4}$/)) {
-          const possibleDate = line.slice(0, spaceIdx);
-          const t = parseDockerTime(possibleDate);
-          if (!isNaN(t)) {
-            rawTime = t;
-            // Format nice time string: HH:mm:ss.SSS
-            const d = new Date(t);
-            timestamp = d.toTimeString().split(" ")[0] + "." + String(d.getMilliseconds()).padStart(3, "0");
-            message = line.slice(spaceIdx + 1);
+          const spaceIdx = line.indexOf(" ");
+          if (spaceIdx > 19 && /^\d{4}/.test(line.slice(0, 4))) {
+            const possibleDate = line.slice(0, spaceIdx);
+            const t = parseDockerTime(possibleDate);
+            if (!isNaN(t)) {
+              rawTime = t;
+              // Format nice time string: HH:mm:ss.SSS
+              const d = new Date(t);
+              timestamp =
+                d.toTimeString().split(" ")[0] +
+                "." +
+                String(d.getMilliseconds()).padStart(3, "0");
+              message = line.slice(spaceIdx + 1);
+            }
           }
+          parsed = { timestamp, rawTime, message };
+          cache.set(line, parsed);
         }
 
         lines.push({
@@ -321,18 +338,20 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
           containerId: c.id,
           containerName: cName,
           color,
-          timestamp,
-          rawTime,
-          message,
+          timestamp: parsed.timestamp,
+          rawTime: parsed.rawTime,
+          message: parsed.message,
         });
       });
     });
 
-    // Sort lines by raw timestamp if available so logs interleave chronologically
+    // Strict weak order: timestamped lines ascending, untimestamped lines after.
     lines.sort((a, b) => {
       if (a.rawTime !== undefined && b.rawTime !== undefined) {
         return a.rawTime - b.rawTime;
       }
+      if (a.rawTime !== undefined) return -1;
+      if (b.rawTime !== undefined) return 1;
       return 0;
     });
 
@@ -358,6 +377,17 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
     }
   }, [filteredLines, autoScroll]);
 
+  const handleLogScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+    if (!atBottom && autoScroll) {
+      setAutoScroll(false);
+    } else if (atBottom && !autoScroll) {
+      setAutoScroll(true);
+    }
+  };
+
   // Toggle filter tags
   const toggleContainerTag = (id: string) => {
     setSelectedContainerIds((prev) => {
@@ -375,7 +405,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
     setSelectedContainerIds(new Set());
   };
 
-  const handleCopy = () => {
+  const handleCopy = async () => {
     const text = filteredLines
       .map(
         (l) =>
@@ -383,10 +413,14 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
       )
       .join("\n");
     if (!text) return;
-    navigator.clipboard.writeText(text);
-    setCopied(true);
-    toast.success("Group logs copied to clipboard");
-    setTimeout(() => setCopied(false), 2000);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      toast.success("Group logs copied to clipboard");
+      setTimeout(() => setCopied(false), 2000);
+    } catch (err) {
+      toast.error("Could not copy logs", String(err));
+    }
   };
 
   if (!isOpen) return null;
@@ -399,11 +433,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
 
   const panel = (
       <div
-        className={
-          embedded
-            ? "h-full min-h-0 flex flex-col bg-zinc-950 overflow-hidden"
-            : "w-full max-w-6xl h-[88vh] flex flex-col bg-zinc-950 border border-zinc-800 rounded-2xl shadow-2xl overflow-hidden"
-        }
+        className="h-full min-h-0 flex flex-col bg-zinc-950 overflow-hidden"
       >
         {/* Header */}
         <div className="px-6 py-4 border-b border-zinc-800/80 bg-zinc-900/60 backdrop-blur flex items-center justify-between gap-4 shrink-0">
@@ -502,7 +532,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
               <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400 pointer-events-none" />
               <input
                 type="text"
-                placeholder="Filter logs or search regex..."
+                placeholder="Filter logs by text..."
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 className="w-full bg-zinc-950/80 border border-zinc-800 rounded-lg pl-8.5 pr-8 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-indigo-500/80 focus:ring-1 focus:ring-indigo-500/30"
@@ -536,7 +566,13 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
 
               <button
                 type="button"
-                onClick={() => setAutoScroll(!autoScroll)}
+                onClick={() => {
+                  const next = !autoScroll;
+                  setAutoScroll(next);
+                  if (next && scrollRef.current) {
+                    scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+                  }
+                }}
                 className={`flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
                   autoScroll
                     ? "bg-indigo-500/15 border-indigo-500/30 text-indigo-300"
@@ -605,6 +641,7 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
         {/* Log Viewer Content */}
         <div
           ref={scrollRef}
+          onScroll={handleLogScroll}
           className="flex-1 overflow-y-auto bg-zinc-950 p-4 font-mono text-xs leading-relaxed select-text"
         >
           {visibleLines.length === 0 ? (
@@ -680,8 +717,13 @@ export const GroupLogsModal: React.FC<GroupLogsModalProps> = ({
   );
   if (embedded) return panel;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/80 backdrop-blur-md animate-in fade-in duration-200">
+    <ModalShell
+      open={isOpen}
+      onClose={onClose}
+      ariaLabel={`${groupName} group logs`}
+      className="w-full max-w-6xl h-[88vh] flex flex-col bg-zinc-950 border border-zinc-800 rounded-none shadow-2xl overflow-hidden"
+    >
       {panel}
-    </div>
+    </ModalShell>
   );
 };

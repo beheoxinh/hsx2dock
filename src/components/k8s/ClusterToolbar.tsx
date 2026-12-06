@@ -83,7 +83,7 @@ export const ClusterToolbar: React.FC<ClusterToolbarProps> = (p) => {
           onKeyDown={(e) => {
             if (e.key === "Escape" && p.query) p.onQuery("");
           }}
-          className="w-full h-8 pl-8 pr-8 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-white placeholder-zinc-400 focus:outline-none focus:border-blue-500"
+          className="w-full h-8 pl-8 pr-8 rounded-none bg-zinc-900 border border-zinc-800 text-xs text-white placeholder-zinc-400 focus:outline-none focus:border-blue-500"
         />
         {p.query && (
           <button
@@ -91,7 +91,7 @@ export const ClusterToolbar: React.FC<ClusterToolbarProps> = (p) => {
             aria-label="Clear search"
             title="Clear search"
             onClick={() => p.onQuery("")}
-            className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-zinc-500 hover:text-white outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+            className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-none text-zinc-500 hover:text-white outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -143,7 +143,7 @@ export const ClusterToolbar: React.FC<ClusterToolbarProps> = (p) => {
               ? "Every cluster is already running"
               : `Start ${p.startableCount} stopped cluster${p.startableCount === 1 ? "" : "s"}`
           }
-          className="gap-1.5 h-7"
+          className="gap-1.5 h-7 rounded-none"
         >
           <Play className="w-3.5 h-3.5" />
           <span>Start all</span>
@@ -158,7 +158,7 @@ export const ClusterToolbar: React.FC<ClusterToolbarProps> = (p) => {
               ? "No cluster is running"
               : `Stop ${p.stoppableCount} running cluster${p.stoppableCount === 1 ? "" : "s"} (data is kept)`
           }
-          className="gap-1.5 h-7"
+          className="gap-1.5 h-7 rounded-none"
         >
           <Square className="w-3.5 h-3.5" />
           <span>Stop all</span>
@@ -187,7 +187,7 @@ export const ClusterToolbar: React.FC<ClusterToolbarProps> = (p) => {
             id="cluster-sort"
             value={p.sort}
             onChange={(e) => p.onSort(e.target.value as SortKey)}
-            className="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-zinc-200 focus:outline-none focus:border-blue-500"
+            className="h-7 px-2 rounded-none bg-zinc-900 border border-zinc-800 text-xs text-zinc-200 focus:outline-none focus:border-blue-500"
           >
             {SORT_KEYS.map((k) => (
               <option key={k} value={k}>

@@ -12,7 +12,7 @@ export const Card = React.memo(
         <div
           ref={ref}
           className={cn(
-            "bg-zinc-900/90 border border-zinc-800/80 rounded-2xl p-5 shadow-lg transition-colors duration-150 hover:border-zinc-700/80",
+            "bg-zinc-900/90 border border-zinc-800/80 rounded-none p-5 shadow-lg transition-colors duration-150 hover:border-zinc-700/80",
             className
           )}
           {...props}

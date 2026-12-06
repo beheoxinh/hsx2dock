@@ -3,6 +3,8 @@ import {
   Search,
   Plus,
   Layers,
+  AlertTriangle,
+  RotateCw,
 } from "lucide-react";
 import { Button } from "../components/ui/Button";
 import { EngineGate } from "../components/ui/EngineGate";
@@ -18,19 +20,19 @@ import {
 import { useDraggable } from "../components/ContainerDragLayer";
 import {
   canonicalContainerIds,
-  reconcileStats,
   routesByContainer,
 } from "../lib/containerGroups";
-import { api, disposeListener, events } from "../lib/api";
+import { api } from "../lib/api";
 import { isContainerBusy, trackContainerOp } from "../lib/containerOps";
 import { useStableCallback } from "../hooks/useStableCallback";
 import {
   primeContainerStore,
   refreshContainers,
   saveContainerGroups,
+  startContainerStatsSync,
   useContainerStore,
 } from "../lib/containerStore";
-import type { ContainerGroup, ContainerItem, ContainerStats, DaemonState } from "../types";
+import type { ContainerGroup, ContainerItem, DaemonState } from "../types";
 import { useProgressiveList } from "../hooks/useProgressiveList";
 
 interface ContainersPageProps {
@@ -59,7 +61,6 @@ type GatewayRouteLike = { domain: string; target: string; path?: string | null; 
  */
 const DraggableContainerCard = React.memo<{
   container: ContainerItem;
-  stats?: ContainerStats;
   sizeBytes?: number;
   busy: boolean;
   onAction: (c: ContainerItem, action: ContainerAction) => void;
@@ -69,7 +70,6 @@ const DraggableContainerCard = React.memo<{
   gatewayRoutes?: GatewayRouteLike[];
 }>(function DraggableContainerCard({
   container,
-  stats,
   sizeBytes,
   busy,
   onAction,
@@ -99,7 +99,6 @@ const DraggableContainerCard = React.memo<{
   return (
     <ContainerCard
       container={container}
-      stats={stats}
       sizeBytes={sizeBytes}
       busy={busy}
       dragHandle={dragHandle}
@@ -129,7 +128,6 @@ export const ContainersPage: React.FC<ContainersPageProps> = ({
   const groups = store.groups;
   const gatewayRoutes = store.gatewayRoutes;
   const loading = !store.ready;
-  const [statsMap, setStatsMap] = useState<Record<string, ContainerStats>>({});
   const [search, setSearch] = useState("");
   const toast = useToast();
   const modal = useModal();
@@ -152,15 +150,7 @@ export const ContainersPage: React.FC<ContainersPageProps> = ({
     // cold deep-link into the tab and the case where the engine was stopped
     // when the app opened.
     void primeContainerStore();
-
-    // Each tick carries every running container, so the map is replaced (a
-    // removed container drops out) while unchanged entries keep their
-    // identity and their cards stay memoised.
-    return disposeListener(
-      events.onContainerStatsTick((stats) => {
-        setStatsMap((prev) => reconcileStats(prev, stats ?? {}));
-      })
-    );
+    startContainerStatsSync();
   }, []);
 
   const handleAction = useStableCallback(async (c: ContainerItem, action: ContainerAction) => {
@@ -305,14 +295,32 @@ export const ContainersPage: React.FC<ContainersPageProps> = ({
           *inside* the Isolated bucket rather than floating below it. This whole
           block scrolls as one region now that the list lives inside it. */}
       <div className="flex-1 overflow-y-auto pb-8">
-        {!store.ready ? (
+        {!store.ready && store.error ? (
+          <div className="flex flex-col items-center justify-center py-16 px-4 text-center space-y-4">
+            <div className="p-3 rounded-none bg-rose-500/10 border border-rose-500/30 text-rose-400">
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+            <div className="space-y-1 max-w-md">
+              <h3 className="text-base font-semibold text-white">Failed to load containers</h3>
+              <p className="text-xs text-zinc-400 break-words">{store.error}</p>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void primeContainerStore(true)}
+              className="gap-2"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+              Retry
+            </Button>
+          </div>
+        ) : !store.ready ? (
           <ContainerGroupsSkeleton />
         ) : (
         <ContainerGroupsBar
         containers={containers}
         groups={groups}
         onSaveGroups={saveGroups}
-        statsMap={statsMap}
         sizesMap={sizesMap}
         onChanged={loadContainers}
         onOpenDetails={openDetails}
@@ -329,7 +337,6 @@ export const ContainersPage: React.FC<ContainersPageProps> = ({
             <DraggableContainerCard
               key={c.id}
               container={c}
-              stats={statsMap[c.id]}
               sizeBytes={sizesMap[c.id]}
               busy={false}
               onAction={handleAction}

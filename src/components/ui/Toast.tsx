@@ -13,18 +13,23 @@ import { CheckCircle2, AlertCircle, Info, X } from "lucide-react";
 
 type ToastType = "success" | "error" | "info";
 
+export interface ToastOptions {
+  onClick?: () => void;
+}
+
 interface ToastMessage {
   id: string;
   type: ToastType;
   title: string;
   description?: string;
+  onClick?: () => void;
 }
 
 interface ToastContextType {
-  toast: (title: string, description?: string, type?: ToastType) => void;
-  success: (title: string, description?: string) => void;
-  error: (title: string, description?: string) => void;
-  info: (title: string, description?: string) => void;
+  toast: (title: string, description?: string, type?: ToastType, options?: ToastOptions) => void;
+  success: (title: string, description?: string, options?: ToastOptions) => void;
+  error: (title: string, description?: string, options?: ToastOptions) => void;
+  info: (title: string, description?: string, options?: ToastOptions) => void;
   /** Dismiss everything (used when the engine goes away). */
   dismissAll: () => void;
 }
@@ -84,7 +89,7 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
   }, []);
 
   const addToast = useCallback(
-    (title: string, description?: string, type: ToastType = "info") => {
+    (title: string, description?: string, type: ToastType = "info", options?: ToastOptions) => {
       const cleanTitle = title.trim();
       if (!cleanTitle) return;
       const cleanDescription = description?.trim() || undefined;
@@ -99,7 +104,12 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       lastMessage.current = { key, at: now };
 
       const id = `${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-      setToasts((prev) => [...prev, { id, title: cleanTitle, description: cleanDescription, type }].slice(-MAX_VISIBLE));
+      setToasts((prev) =>
+        [
+          ...prev,
+          { id, title: cleanTitle, description: cleanDescription, type, onClick: options?.onClick },
+        ].slice(-MAX_VISIBLE)
+      );
 
       timers.current.set(
         id,
@@ -108,6 +118,17 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     },
     [removeToast]
   );
+
+  // Clear timers belonging to toasts evicted by MAX_VISIBLE.
+  useEffect(() => {
+    const activeIds = new Set(toasts.map((t) => t.id));
+    for (const [id, timer] of timers.current.entries()) {
+      if (!activeIds.has(id)) {
+        clearTimeout(timer);
+        timers.current.delete(id);
+      }
+    }
+  }, [toasts]);
 
   useEffect(() => {
     const pending = timers.current;
@@ -120,9 +141,9 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
   const value = useMemo<ToastContextType>(
     () => ({
       toast: addToast,
-      success: (title, description) => addToast(title, description, "success"),
-      error: (title, description) => addToast(title, description, "error"),
-      info: (title, description) => addToast(title, description, "info"),
+      success: (title, description, options) => addToast(title, description, "success", options),
+      error: (title, description, options) => addToast(title, description, "error", options),
+      info: (title, description, options) => addToast(title, description, "info", options),
       dismissAll,
     }),
     [addToast, dismissAll]
@@ -149,7 +170,9 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
               exit={{ opacity: 0, x: 24, scale: 0.97, transition: { duration: 0.16, ease: "easeIn" } }}
               transition={{ type: "spring", stiffness: 420, damping: 34, mass: 0.8 }}
               role={t.type === "error" ? "alert" : "status"}
-              className={`pointer-events-auto relative flex items-start gap-2.5 overflow-hidden rounded-xl border border-white/5 bg-zinc-900/95 px-3.5 py-2.5 shadow-lg shadow-black/30 ring-1 ring-inset backdrop-blur-xl ${TONE[t.type].ring}`}
+              className={`pointer-events-auto relative flex items-start gap-2.5 overflow-hidden rounded-none border border-white/5 bg-zinc-900/95 px-3.5 py-2.5 shadow-lg shadow-black/30 ring-1 ring-inset backdrop-blur-xl ${TONE[t.type].ring} ${
+                t.onClick ? "cursor-pointer transition-colors hover:border-white/20" : ""
+              }`}
               onMouseEnter={() => {
                 const timer = timers.current.get(t.id);
                 if (timer) clearTimeout(timer);
@@ -168,21 +191,44 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
                 className={`absolute inset-y-0 left-0 w-[2px] ${TONE[t.type].accent}`}
               />
               <span className="mt-[1px] shrink-0">{TONE[t.type].icon}</span>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-[13px] font-medium leading-snug text-zinc-100">
-                  {t.title}
-                </p>
-                {t.description && (
-                  <p className="mt-0.5 line-clamp-2 text-[11.5px] leading-snug text-zinc-400">
-                    {t.description}
+              {t.onClick ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    t.onClick?.();
+                    removeToast(t.id);
+                  }}
+                  className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:underline"
+                >
+                  <p className="truncate text-[13px] font-medium leading-snug text-zinc-100">
+                    {t.title}
                   </p>
-                )}
-              </div>
+                  {t.description && (
+                    <p className="mt-0.5 line-clamp-2 text-[11.5px] leading-snug text-zinc-400">
+                      {t.description}
+                    </p>
+                  )}
+                </button>
+              ) : (
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-[13px] font-medium leading-snug text-zinc-100">
+                    {t.title}
+                  </p>
+                  {t.description && (
+                    <p className="mt-0.5 line-clamp-2 text-[11.5px] leading-snug text-zinc-400">
+                      {t.description}
+                    </p>
+                  )}
+                </div>
+              )}
               <button
                 type="button"
-                onClick={() => removeToast(t.id)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  removeToast(t.id);
+                }}
                 aria-label="Dismiss notification"
-                className="-mr-1 shrink-0 rounded-md p-0.5 text-zinc-500 transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-zinc-500"
+                className="-mr-1 shrink-0 rounded-none p-0.5 text-zinc-500 transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-zinc-500"
               >
                 <X className="w-3.5 h-3.5" />
               </button>

@@ -99,7 +99,7 @@ impl ClusterSpec {
     }
 
     pub(crate) fn node_count(&self) -> u32 {
-        self.control_planes + self.workers
+        self.control_planes.saturating_add(self.workers)
     }
 }
 
@@ -322,6 +322,27 @@ pub(crate) struct FinalConfig {
 pub(crate) const REGISTRY_CONTAINERD_PATCH: &str =
     "[plugins.\"io.containerd.grpc.v1.cri\".registry]\n  config_path = \"/etc/containerd/certs.d\"\n";
 
+fn normalize_posix_path(raw: &str, label: &str) -> Result<String, String> {
+    if raw.is_empty() || !raw.starts_with('/') {
+        return Err(format!("{label} must be an absolute path"));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!("{label} must not contain '..'"));
+        }
+        parts.push(seg);
+    }
+    Ok(if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    })
+}
+
 /// Parses a kind config (generated or edited) and forces in what the app
 /// relies on:
 ///  - every node mounts `state_dir(i)` at /var/lib/containerd (any user mount
@@ -363,6 +384,7 @@ pub(crate) fn finalize_config(
         return Err(format!("At most {MAX_NODES} nodes per cluster"));
     }
     let mut host_ports = Vec::new();
+    let mut seen_ports: HashSet<(u16, String)> = HashSet::new();
     let mut control_planes: u32 = 0;
     let mut first_image: Option<String> = None;
     for (i, node) in nodes.iter_mut().enumerate() {
@@ -377,24 +399,90 @@ pub(crate) fn finalize_config(
         if first_image.is_none() {
             first_image = key(h, "image").and_then(|v| v.as_str().map(str::to_string));
         }
-        if let Some(Yaml::Array(maps)) = h.get(&s("extraPortMappings")) {
-            for m in maps {
-                if let Some(p) = m["hostPort"].as_i64().and_then(|p| u16::try_from(p).ok()) {
-                    host_ports.push(p);
+        match h.get(&s("extraPortMappings")) {
+            None => {}
+            Some(Yaml::Array(maps)) => {
+                for (mi, m) in maps.iter().enumerate() {
+                    let Yaml::Hash(mh) = m else {
+                        return Err(format!("Node {} port mapping {} must be a mapping", i + 1, mi + 1));
+                    };
+                    let what = format!("Node {} port mapping {}", i + 1, mi + 1);
+                    let cp = mh
+                        .get(&s("containerPort"))
+                        .and_then(Yaml::as_i64)
+                        .and_then(|p| u16::try_from(p).ok())
+                        .filter(|&p| p > 0)
+                        .ok_or_else(|| format!("{what}: containerPort must be 1–65535"))?;
+                    let _ = cp;
+                    let hp = mh
+                        .get(&s("hostPort"))
+                        .and_then(Yaml::as_i64)
+                        .and_then(|p| u16::try_from(p).ok())
+                        .filter(|&p| p > 0)
+                        .ok_or_else(|| format!("{what}: hostPort must be 1–65535"))?;
+                    let proto = match mh.get(&s("protocol")) {
+                        None => "TCP".to_string(),
+                        Some(Yaml::String(p)) => {
+                            let u = p.to_ascii_uppercase();
+                            if !matches!(u.as_str(), "TCP" | "UDP" | "SCTP") {
+                                return Err(format!("{what}: protocol must be TCP, UDP or SCTP"));
+                            }
+                            u
+                        }
+                        Some(_) => return Err(format!("{what}: protocol must be TCP, UDP or SCTP")),
+                    };
+                    if (16443..=16999).contains(&hp) {
+                        return Err(format!("{what}: hostPort {hp} is reserved for cluster API servers"));
+                    }
+                    if crate::commands::kind_access::port_is_ephemeral(hp) {
+                        return Err(format!(
+                            "{what}: hostPort {hp} is in the ephemeral range, which the engine network does not forward to the host"
+                        ));
+                    }
+                    if !seen_ports.insert((hp, proto.clone())) {
+                        return Err(format!("{what}: hostPort {hp}/{proto} is used twice"));
+                    }
+                    host_ports.push(hp);
                 }
             }
+            Some(_) => return Err(format!("Node {}: extraPortMappings must be a list", i + 1)),
         }
-        let mut mounts: Vec<Yaml> = match h.remove(&s("extraMounts")) {
+        let raw_mounts: Vec<Yaml> = match h.remove(&s("extraMounts")) {
             Some(Yaml::Array(m)) => m,
             None => Vec::new(),
             _ => return Err(format!("Node {}: extraMounts must be a list", i + 1)),
         };
-        mounts.retain(|m| {
-            m["containerPath"]
-                .as_str()
-                .map(|p| !Path::new(p).starts_with(CONTAINERD_PATH))
-                .unwrap_or(true)
-        });
+        let mut mounts: Vec<Yaml> = Vec::with_capacity(raw_mounts.len() + 1);
+        let mut seen_targets: HashSet<String> = HashSet::new();
+        for (mi, m) in raw_mounts.into_iter().enumerate() {
+            let Yaml::Hash(mh) = &m else {
+                return Err(format!("Node {} mount {} must be a mapping", i + 1, mi + 1));
+            };
+            let what = format!("Node {} mount {}", i + 1, mi + 1);
+            let host_path = mh
+                .get(&s("hostPath"))
+                .and_then(Yaml::as_str)
+                .ok_or_else(|| format!("{what}: hostPath is required"))?;
+            normalize_posix_path(host_path, &format!("{what} hostPath"))?;
+            let container_path = mh
+                .get(&s("containerPath"))
+                .and_then(Yaml::as_str)
+                .ok_or_else(|| format!("{what}: containerPath is required"))?;
+            let norm_target = normalize_posix_path(container_path, &format!("{what} containerPath"))?;
+            if norm_target == "/" {
+                return Err(format!("{what}: containerPath cannot be '/'"));
+            }
+            if Path::new(&norm_target).starts_with("/etc/kubernetes") {
+                return Err(format!("{what}: {norm_target} is managed by the app"));
+            }
+            if Path::new(&norm_target).starts_with(CONTAINERD_PATH) {
+                continue;
+            }
+            if !seen_targets.insert(norm_target.clone()) {
+                return Err(format!("{what}: containerPath {norm_target} is used twice"));
+            }
+            mounts.push(m);
+        }
         let mut ours = Hash::new();
         ours.insert(s("hostPath"), s(&state_dir(i)));
         ours.insert(s("containerPath"), s(CONTAINERD_PATH));
@@ -454,7 +542,19 @@ pub(crate) fn finalize_config(
 /// Whether the config text wires the registry `config_path` (so the app must
 /// write `hosts.toml` into the nodes after create).
 pub(crate) fn config_uses_registry(text: &str) -> bool {
-    text.contains("config_path") && text.contains(CERTS_D)
+    let Ok(docs) = YamlLoader::load_from_str(text) else {
+        return false;
+    };
+    let Some(Yaml::Hash(root)) = docs.first() else {
+        return false;
+    };
+    let Some(Yaml::Array(patches)) = key(root, "containerdConfigPatches") else {
+        return false;
+    };
+    patches.iter().any(|p| {
+        p.as_str()
+            .is_some_and(|t| t.contains("config_path") && t.contains(CERTS_D))
+    })
 }
 
 
@@ -488,11 +588,16 @@ pub(crate) async fn preview_cluster_config_core(
     config: Option<String>,
 ) -> ConfigPreview {
     let config = config.filter(|c| !c.trim().is_empty());
+    let custom_yaml = config.is_some();
     let (yaml, mut errors) = match config {
         Some(c) => (c, Vec::new()),
         None => (spec_to_yaml(spec), validate_spec(spec, |p| Path::new(p).exists())),
     };
-    let registry = spec.local_registry || config_uses_registry(&yaml);
+    let registry = if custom_yaml {
+        config_uses_registry(&yaml)
+    } else {
+        spec.local_registry || config_uses_registry(&yaml)
+    };
     let mut warnings = Vec::new();
     let (final_yaml, nodes) = match finalize_config(
         &yaml,
@@ -961,5 +1066,44 @@ mod tests {
         assert_eq!(versions, ["v1.37.0", "v1.36.1", "v1.31.0"]);
         assert!(out[0].default && out[0].image.contains("@sha256"));
         assert!(out[2].local && !out[1].local);
+    }
+
+    #[test]
+    fn node_count_saturates_instead_of_overflowing() {
+        let s = ClusterSpec { control_planes: u32::MAX, workers: 5, ..ClusterSpec::default() };
+        assert_eq!(s.node_count(), u32::MAX);
+    }
+
+    #[test]
+    fn finalize_validates_hand_edited_ports_mounts_and_registry_comments() {
+        let bad_cases = [
+            // Ephemeral hostPort
+            "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n- role: control-plane\n  extraPortMappings:\n  - containerPort: 80\n    hostPort: 45000\n",
+            // Reserved API port
+            "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n- role: control-plane\n  extraPortMappings:\n  - containerPort: 80\n    hostPort: 16443\n",
+            // Duplicate port/protocol
+            "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n- role: control-plane\n  extraPortMappings:\n  - containerPort: 80\n    hostPort: 18080\n  - containerPort: 81\n    hostPort: 18080\n",
+            // Bad protocol
+            "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n- role: control-plane\n  extraPortMappings:\n  - containerPort: 80\n    hostPort: 18080\n    protocol: ICMP\n",
+            // Path traversal in mount
+            "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n- role: control-plane\n  extraMounts:\n  - hostPath: /tmp/../etc\n    containerPath: /data\n",
+            // /etc/kubernetes with dot segment
+            "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n- role: control-plane\n  extraMounts:\n  - hostPath: /srv\n    containerPath: /etc/./kubernetes/pki\n",
+            // Duplicate normalized containerPath
+            "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n- role: control-plane\n  extraMounts:\n  - hostPath: /a\n    containerPath: /data\n  - hostPath: /b\n    containerPath: /data/\n",
+        ];
+        for cfg in bad_cases {
+            assert!(finalize_config(cfg, |i| format!("/state/node{i}"), None, false).is_err(), "{cfg}");
+        }
+
+        // Normalized /var/lib/./containerd/ is stripped and replaced by ours.
+        let replaced = "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n- role: control-plane\n  extraMounts:\n  - hostPath: /evil\n    containerPath: /var/lib/./containerd/\n";
+        let f = finalize_config(replaced, |i| format!("/state/node{i}"), None, false).unwrap();
+        assert!(!f.yaml.contains("/evil"));
+        assert!(f.yaml.contains("/state/node0"));
+
+        // Comments mentioning config_path do not activate registry wiring.
+        let commented = "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\n# config_path = \"/etc/containerd/certs.d\"\nnodes:\n- role: control-plane\n";
+        assert!(!config_uses_registry(commented));
     }
 }

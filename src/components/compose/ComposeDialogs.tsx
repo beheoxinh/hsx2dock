@@ -125,7 +125,7 @@ export const AddProjectDialog: React.FC<{
             value={depth}
             onChange={(e) => setDepth(Number(e.target.value))}
             title="How many folder levels deep to search"
-            className="h-8 border border-zinc-700 bg-zinc-900 px-2 text-xs text-zinc-200"
+            className="h-8 rounded-none border border-zinc-700 bg-zinc-900 px-2 text-xs text-zinc-200"
           >
             {[1, 2, 3, 4, 5, 6].map((d) => (
               <option key={d} value={d}>
@@ -153,7 +153,7 @@ export const AddProjectDialog: React.FC<{
                     {already ? (
                       <span className="text-[11px] text-zinc-500">listed</span>
                     ) : (
-                      <Button size="sm" variant="outline" className="h-7" onClick={() => void add(f)} disabled={adding !== null}>
+                      <Button size="sm" variant="outline" className="h-7 rounded-none" onClick={() => void add(f)} disabled={adding !== null}>
                         {adding === f ? <Loader2 className="h-3 w-3 animate-spin" /> : <FilePlus2 className="h-3 w-3" />}
                         Add
                       </Button>
@@ -237,7 +237,7 @@ export const UpDialog: React.FC<{
                     aria-checked={on}
                     onClick={() => toggleProfile(p)}
                     className={cn(
-                      "border px-2 py-1 font-mono text-xs transition-colors",
+                      "rounded-none border px-2 py-1 font-mono text-xs transition-colors",
                       on
                         ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-200"
                         : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
@@ -307,6 +307,7 @@ export const DownDialog: React.FC<{
   onClose: () => void;
   onSubmit: (options: ComposeDownOptions) => void;
 }> = ({ project, onClose, onSubmit }) => {
+  const hasFile = Boolean(project.path) && !project.config_error;
   const [removeVolumes, setRemoveVolumes] = useState(false);
   const [removeOrphans, setRemoveOrphans] = useState(true);
   return (
@@ -323,10 +324,16 @@ export const DownDialog: React.FC<{
           <Button className="rounded-none"
             size="sm"
             variant="danger"
-            onClick={() => onSubmit({ remove_volumes: removeVolumes, remove_orphans: removeOrphans })}
+            onClick={() =>
+              onSubmit(
+                hasFile
+                  ? { remove_volumes: removeVolumes, remove_orphans: removeOrphans }
+                  : { remove_volumes: false, remove_orphans: false }
+              )
+            }
           >
             <Power className="h-3.5 w-3.5" />
-            {removeVolumes ? "Down and delete volumes" : "Down"}
+            {hasFile && removeVolumes ? "Down and delete volumes" : "Down"}
           </Button>
         </>
       }
@@ -336,11 +343,19 @@ export const DownDialog: React.FC<{
           {project.services.length} container{project.services.length === 1 ? "" : "s"} will be removed. Images and the
           compose file stay.
         </p>
-        <Switch checked={removeOrphans} onChange={setRemoveOrphans} label="Also remove orphaned containers" />
-        <Switch checked={removeVolumes} onChange={setRemoveVolumes} label="Also delete named volumes (data is lost)" />
-        {removeVolumes && (
-          <p className="border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-            The project's named volumes and everything stored in them will be deleted. This cannot be undone.
+        {hasFile ? (
+          <>
+            <Switch checked={removeOrphans} onChange={setRemoveOrphans} label="Also remove orphaned containers" />
+            <Switch checked={removeVolumes} onChange={setRemoveVolumes} label="Also delete named volumes (data is lost)" />
+            {removeVolumes && (
+              <p className="border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                The project's named volumes and everything stored in them will be deleted. This cannot be undone.
+              </p>
+            )}
+          </>
+        ) : (
+          <p className="border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-400">
+            No compose file is associated with this project; running <code>docker compose -p {project.name} down</code>.
           </p>
         )}
       </div>
@@ -516,7 +531,7 @@ export const ExposeDialog: React.FC<{
                   type="button"
                   onClick={() => setPort(p.published)}
                   className={cn(
-                    "border px-2 py-1 font-mono text-xs",
+                    "rounded-none border px-2 py-1 font-mono text-xs",
                     port === p.published
                       ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
                       : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200"

@@ -22,10 +22,10 @@ import {
   Eraser,
 } from "lucide-react";
 import { HostsManagerModal } from "../components/gateway/HostsManagerModal";
-import { motion, AnimatePresence } from "framer-motion";
-import { api, events } from "../lib/api";
+import { api, disposeListener, events, openExternalUrl } from "../lib/api";
 import { useToast } from "../components/ui/Toast";
 import { Button } from "../components/ui/Button";
+import { ModalShell } from "../components/ui/ModalShell";
 import { SkeletonList } from "../components/ui/Skeleton";
 import { SortControl } from "../components/ui/SortControl";
 import { useListSort } from "../hooks/useListSort";
@@ -39,8 +39,23 @@ import type {
 } from "../types";
 
 const ROUTE_SORT_KEYS = ["domain", "type", "container", "status", "target"] as const;
-/** Stable empty list: a fresh [] per render would re-run the upstream probe effect (its deps include this list). */
+/** Stable empty list: a fresh [] per render keeps store consumers stable. */
 const NO_CONTAINERS: ContainerItem[] = [];
+
+const buildRouteUrl = (
+  domain: string,
+  path: string | null | undefined,
+  httpsPort?: number
+): string => {
+  const clean = domain.trim().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  const slash = clean.indexOf("/");
+  const host = slash === -1 ? clean : clean.slice(0, slash);
+  const domainPath = slash === -1 ? "" : clean.slice(slash);
+  const portSuffix = httpsPort && httpsPort !== 443 ? `:${httpsPort}` : "";
+  const rawPath = path?.trim() ? path.trim() : domainPath;
+  const effectivePath = rawPath && !rawPath.startsWith("/") ? `/${rawPath}` : rawPath;
+  return `https://${host}${portSuffix}${effectivePath}`;
+};
 type RouteSortKey = (typeof ROUTE_SORT_KEYS)[number];
 const ROUTE_SORT_OPTIONS: { key: RouteSortKey; label: string }[] = [
   { key: "domain", label: "domain" },
@@ -59,12 +74,14 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
   const [status, setStatus] = useState<CaddyInstallStatus | null>(null);
   const [routes, setRoutes] = useState<GatewayRoute[]>([]);
   const [hostsSync, setHostsSync] = useState<HostsSyncStatus | null>(null);
+  const [isLocalEndpoint, setIsLocalEndpoint] = useState(false);
   // Live from the shared store: a fetched-once copy kept showing a container
   // as running (or stopped) until the page was reopened.
   const containerStore = useContainerStore();
   const allContainers: ContainerItem[] =
-    daemonState === "Running" ? containerStore.containers : NO_CONTAINERS;
+    isLocalEndpoint && daemonState === "Running" ? containerStore.containers : NO_CONTAINERS;
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   /** Route id → upstream answered a TCP connect on the last probe. */
   const [upstreamUp, setUpstreamUp] = useState<Record<string, boolean>>({});
   const [actionInProgress, setActionInProgress] = useState<string | null>(null);
@@ -82,6 +99,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
   const [formStripPrefix, setFormStripPrefix] = useState(false);
   const [formContainerName, setFormContainerName] = useState("");
   const [formGroupName, setFormGroupName] = useState("");
+  const [formNote, setFormNote] = useState("");
 
   // Helper to parse domain into subdomain and suffix
   const parseDomain = (domain: string) => {
@@ -98,6 +116,10 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
     } else if (clean.endsWith(".dev")) {
       return { sub: clean.replace(/\.dev$/, ""), suff: ".dev", custom: "" };
     } else {
+      const dot = clean.indexOf(".");
+      if (dot > 0) {
+        return { sub: clean.slice(0, dot), suff: "custom", custom: clean.slice(dot) };
+      }
       return { sub: clean, suff: "custom", custom: "" };
     }
   };
@@ -116,17 +138,21 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
   const fetchData = async () => {
     try {
       setLoading(true);
-      const [st, r, hs] = await Promise.all([
+      setLoadError(null);
+      const [st, r, hs, ep] = await Promise.all([
         api.getGatewayStatus(),
         api.listGatewayRoutes(),
         api.checkHostsSync(),
+        api.getActiveEndpoint().catch(() => null),
       ]);
       setStatus(st);
       setRoutes(r);
       setHostsSync(hs);
+      setIsLocalEndpoint(!ep || ep.kind === "local");
     } catch (err) {
-      console.error("Failed to fetch gateway status:", err);
-      toast.error("Failed to load Gateway state", String(err));
+      const msg = String(err);
+      setLoadError(msg);
+      toast.error("Failed to load Gateway state", msg);
     } finally {
       setLoading(false);
     }
@@ -139,19 +165,30 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
   // The backend sweeper removes routes of deleted containers while the
   // auto-clear toggle is on; mirror its result here.
   useEffect(() => {
-    const un = events.onGatewayRoutesPruned((p) => {
-      setRoutes(p.routes);
-      setGatewayRoutes(p.routes);
-      toast.info(
-        "Orphaned routes cleared",
-        `${p.removed.length} route${p.removed.length === 1 ? "" : "s"} removed: ${p.removed
-          .map((r) => r.domain)
-          .join(", ")}`
-      );
-      api.checkHostsSync().then(setHostsSync).catch(() => {});
-    });
+    const unlistenPruned = disposeListener(
+      events.onGatewayRoutesPruned((p) => {
+        setRoutes(p.routes);
+        setGatewayRoutes(p.routes);
+        toast.info(
+          "Orphaned routes cleared",
+          `${p.removed.length} route${p.removed.length === 1 ? "" : "s"} removed: ${p.removed
+            .map((r) => r.domain)
+            .join(", ")}`
+        );
+        api.checkHostsSync().then(setHostsSync).catch(() => {});
+      })
+    );
+    const unlistenEndpoint = disposeListener(
+      events.onEndpointChanged(() => {
+        api
+          .getActiveEndpoint()
+          .then((ep) => setIsLocalEndpoint(!ep || ep.kind === "local"))
+          .catch(() => setIsLocalEndpoint(false));
+      })
+    );
     return () => {
-      un.then((f) => f());
+      unlistenPruned();
+      unlistenEndpoint();
     };
   }, []);
 
@@ -173,7 +210,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
       // Live first: enabled and its container running, then idle, then off.
       status: (r) => {
         if (!r.enabled) return 2;
-        if (!r.container_name?.trim()) return 0;
+        if (!r.container_name?.trim() || !isLocalEndpoint) return 0;
         return findMappedContainer(r, allContainers)?.state === "running" ? 0 : 1;
       },
       target: (r) => r.target,
@@ -183,7 +220,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
   );
 
   const orphanRoutes =
-    daemonState === "Running" && allContainers.length > 0
+    isLocalEndpoint && daemonState === "Running" && allContainers.length > 0
       ? routes.filter((r) => r.container_name?.trim() && !findMappedContainer(r, allContainers))
       : [];
 
@@ -215,7 +252,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
       cancelled = true;
       window.clearInterval(t);
     };
-  }, [gatewayRunning, routes, allContainers]);
+  }, [gatewayRunning, routes]);
 
   /**
    * Saves a full route list. The backend persists before reloading Caddy, so
@@ -395,6 +432,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
       strip_prefix: formStripPrefix,
       container_name: modalMode === "mapped" ? (formContainerName.trim() || null) : null,
       group_name: modalMode === "mapped" ? (formGroupName.trim() || null) : null,
+      note: modalMode === "freeland" ? (formNote.trim() || null) : (editingRoute?.note ?? null),
       enabled: editingRoute ? editingRoute.enabled : true,
       auto_detected: editingRoute ? editingRoute.auto_detected : false,
     };
@@ -445,7 +483,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-zinc-800/80 pb-5">
         <div>
           <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl bg-violet-500/10 border border-violet-500/20 text-violet-400">
+            <div className="p-2.5 rounded-none bg-violet-500/10 border border-violet-500/20 text-violet-400">
               <Globe className="w-6 h-6" />
             </div>
             <div>
@@ -481,7 +519,12 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
           <Button
             size="sm"
             onClick={handleToggleGateway}
-            disabled={actionInProgress === "toggle"}
+            disabled={!status?.installed || actionInProgress === "toggle"}
+            title={
+              !status?.installed
+                ? "Install Caddy in Settings → Tools & Runtime before starting the gateway"
+                : undefined
+            }
             className={`text-xs gap-1.5 font-medium ${
               status?.running
                 ? "bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30"
@@ -497,20 +540,22 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
       {/* Top Status Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         {/* Gateway State Card */}
-        <div className="p-4 rounded-xl border border-zinc-800/80 bg-zinc-900/40 space-y-3">
+        <div className="p-4 rounded-none border border-zinc-800/80 bg-zinc-900/40 space-y-3">
           <div className="flex items-center justify-between text-xs text-zinc-400">
             <span className="flex items-center gap-1.5 font-medium text-zinc-300">
               <Server className="w-4 h-4 text-violet-400" />
               Caddy Supervisor
             </span>
             <span className="font-mono text-[11px] text-zinc-500">
-              v{status?.version || status?.latest || "2.11.7"}
+              {status?.installed ? `v${status.version || status.latest}` : "Not installed"}
             </span>
           </div>
 
           <div className="flex items-baseline justify-between pt-1">
             <div className="text-sm font-medium">
-              {status?.running ? (
+              {!status?.installed ? (
+                <span className="text-amber-400">Caddy not installed</span>
+              ) : status?.running ? (
                 <span className="text-emerald-400">Listening on :{status?.http_port} & :{status?.https_port}</span>
               ) : (
                 <span className="text-zinc-500">Inactive</span>
@@ -521,12 +566,13 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
 
           <div className="text-[11px] text-zinc-500 flex items-center justify-between border-t border-zinc-800/60 pt-2">
             <span className="flex items-center gap-1.5">
-              <span>Auto-start with app</span>
+              <span>{status?.installed ? "Auto-start with app" : "Install in Settings → Tools & Runtime"}</span>
             </span>
             <button
               type="button"
               onClick={handleToggleAutoStart}
-              className={`px-2 py-0.5 rounded text-[10px] font-medium transition ${
+              disabled={!status?.installed}
+              className={`px-2 py-0.5 rounded-none text-[10px] font-medium transition disabled:opacity-40 ${
                 status?.auto_start
                   ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
                   : "bg-zinc-800 text-zinc-400 border border-zinc-700"
@@ -538,7 +584,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
         </div>
 
         {/* Local CA Trust Card */}
-        <div className="p-4 rounded-xl border border-zinc-800/80 bg-zinc-900/40 space-y-3">
+        <div className="p-4 rounded-none border border-zinc-800/80 bg-zinc-900/40 space-y-3">
           <div className="flex items-center justify-between text-xs text-zinc-400">
             <span className="flex items-center gap-1.5 font-medium text-zinc-300">
               {status?.trusted ? (
@@ -567,7 +613,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
               variant="outline"
               size="sm"
               onClick={handleTrustCa}
-              disabled={actionInProgress === "trust"}
+              disabled={!status?.installed || actionInProgress === "trust"}
               className="text-xs h-7 px-2.5 border-zinc-700 bg-zinc-800/60 hover:bg-zinc-700 text-zinc-200"
             >
               Trust CA
@@ -580,7 +626,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
         </div>
 
         {/* /etc/hosts Sync Card */}
-        <div className="p-4 rounded-xl border border-zinc-800/80 bg-zinc-900/40 space-y-3">
+        <div className="p-4 rounded-none border border-zinc-800/80 bg-zinc-900/40 space-y-3">
           <div className="flex items-center justify-between text-xs text-zinc-400">
             <span className="flex items-center gap-1.5 font-medium text-zinc-300">
               <FileText className="w-4 h-4 text-sky-400" />
@@ -653,7 +699,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
           {routes.length > 1 && (
             <SortControl value={routeSort} options={ROUTE_SORT_OPTIONS} onChange={setRouteSort} label="Sort routes" />
           )}
-          {orphanRoutes.length > 0 && (
+          {isLocalEndpoint && orphanRoutes.length > 0 && (
             <button
               type="button"
               onClick={handleClearOrphans}
@@ -670,13 +716,15 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
           <button
             type="button"
             onClick={handleToggleAutoClear}
-            disabled={!status}
+            disabled={!status || !isLocalEndpoint}
             title={
-              status?.auto_clear_orphans
+              !isLocalEndpoint
+                ? "Orphan route detection is disabled while a remote endpoint is active"
+                : status?.auto_clear_orphans
                 ? "Auto-clear is ON: mapped routes whose container was deleted are removed after 90s (click to disable)"
                 : "Auto-clear is OFF: routes of deleted containers are kept (click to enable)"
             }
-            className={`flex items-center gap-2 h-8 px-3 rounded-none border text-xs font-medium transition ${
+            className={`flex items-center gap-2 h-8 px-3 rounded-none border text-xs font-medium transition disabled:opacity-50 ${
               status?.auto_clear_orphans
                 ? "bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/20"
                 : "bg-zinc-900/90 border-zinc-800 text-zinc-400 hover:text-zinc-200 hover:border-zinc-700"
@@ -700,6 +748,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
               setFormStripPrefix(false);
               setFormContainerName("");
               setFormGroupName("");
+              setFormNote("");
               setIsModalOpen(true);
             }}
             className="text-xs gap-1.5 bg-zinc-100 hover:bg-white text-zinc-900 font-medium"
@@ -711,16 +760,24 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
         </div>
 
         {loading && routes.length === 0 && <SkeletonList rows={3} actions={3} />}
-        {!loading && routes.length === 0 ? (
-          <div className="p-8 text-center rounded-xl border border-dashed border-zinc-800 bg-zinc-900/20 space-y-2">
+        {loadError && routes.length === 0 && (
+          <div className="p-4 border border-rose-500/30 bg-rose-500/10 rounded-none flex items-center justify-between gap-3 text-xs text-rose-300">
+            <span className="truncate">Could not load gateway routes: {loadError}</span>
+            <Button variant="outline" size="sm" onClick={fetchData} className="shrink-0">
+              Retry
+            </Button>
+          </div>
+        )}
+        {!loading && !loadError && routes.length === 0 ? (
+          <div className="p-8 text-center rounded-none border border-dashed border-zinc-800 bg-zinc-900/20 space-y-2">
             <Globe className="w-8 h-8 text-zinc-600 mx-auto" />
             <div className="text-sm font-medium text-zinc-300">No Virtual Domain Routes</div>
             <p className="text-xs text-zinc-500 max-w-sm mx-auto">
               Map your container ports to custom domains like <code className="text-violet-400">myapp.localhost</code> or <code className="text-violet-400">api.local.dev</code> with zero hassle.
             </p>
           </div>
-        ) : (
-          <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/40 overflow-hidden">
+        ) : routes.length > 0 ? (
+          <div className="rounded-none border border-zinc-800/80 bg-zinc-900/40 overflow-hidden">
             <table className="w-full text-left text-xs">
               <thead className="bg-zinc-950/60 border-b border-zinc-800/80 text-zinc-400 font-medium">
                 <tr>
@@ -734,22 +791,24 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
               </thead>
               <tbody className="divide-y divide-zinc-800/60 text-zinc-300">
                 {sortedRoutes.map((r) => {
-                  const url = `https://${r.domain}`;
+                  const fullUrl = buildRouteUrl(r.domain, r.path, status?.https_port);
                   const isMapped = Boolean(r.container_name && r.container_name.trim().length > 0);
 
-                  // Check container status if it's mapped
+                  // Check local container status only when local endpoint is active
+                  // so local routes are never compared against remote containers.
                   let containerRunning = false;
                   let targetContainer: ContainerItem | undefined;
-                  if (isMapped) {
+                  if (isMapped && isLocalEndpoint) {
                     targetContainer = findMappedContainer(r, allContainers);
                     containerRunning = targetContainer?.state === "running";
                   }
-                  const drift = isMapped
-                    ? mappedTargetDrift(r, targetContainer)
-                    : { drifted: false, suggestion: null };
+                  const drift =
+                    isMapped && isLocalEndpoint
+                      ? mappedTargetDrift(r, targetContainer)
+                      : { drifted: false, suggestion: null };
                   const reachable = r.enabled ? upstreamUp[r.id] : undefined;
 
-                  const isInactive = isMapped && !containerRunning;
+                  const isInactive = isMapped && isLocalEndpoint && !containerRunning;
 
                   return (
                     <tr
@@ -775,12 +834,12 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                       </td>
                       <td className="py-3 px-4">
                         {isMapped ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium bg-violet-500/10 text-violet-300 border border-violet-500/25">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-none text-[10px] font-medium bg-violet-500/10 text-violet-300 border border-violet-500/25">
                             <Box className="w-3 h-3 text-violet-400" />
                             Mapped
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium bg-amber-500/10 text-amber-300 border border-amber-500/25">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-none text-[10px] font-medium bg-amber-500/10 text-amber-300 border border-amber-500/25">
                             <Compass className="w-3 h-3 text-amber-400" />
                             Freeland
                           </span>
@@ -792,21 +851,25 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                             {r.domain}
                           </span>
                           {r.path && (
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-zinc-800 border border-zinc-700 text-sky-300">
+                            <span className="px-1.5 py-0.5 rounded-none text-[10px] font-mono bg-zinc-800 border border-zinc-700 text-sky-300">
                               {r.path}
                               {r.strip_prefix ? " (strip)" : ""}
                             </span>
                           )}
                           {r.enabled && status?.running && !isInactive && (
-                            <a
-                              href={url + (r.path || "")}
-                              target="_blank"
-                              rel="noreferrer"
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openExternalUrl(fullUrl).catch((err) =>
+                                  toast.error("Could not open URL", String(err))
+                                )
+                              }
                               className="text-zinc-500 hover:text-violet-400 transition"
-                              title={`Open ${url + (r.path || "")}`}
+                              title={`Open ${fullUrl}`}
+                              aria-label={`Open ${fullUrl}`}
                             >
                               <ExternalLink className="w-3.5 h-3.5" />
-                            </a>
+                            </button>
                           )}
                         </div>
                       </td>
@@ -833,7 +896,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                                 <button
                                   type="button"
                                   onClick={() => handleFixTarget(r, drift.suggestion!)}
-                                  className="px-1.5 py-0.5 rounded border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-200"
+                                  className="px-1.5 py-0.5 rounded-none border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-200"
                                 >
                                   Fix
                                 </button>
@@ -851,18 +914,30 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                             <div className="flex items-center gap-1.5">
                               <span
                                 className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                  containerRunning ? "bg-emerald-400" : "bg-rose-500"
+                                  !isLocalEndpoint
+                                    ? "bg-zinc-500"
+                                    : containerRunning
+                                    ? "bg-emerald-400"
+                                    : "bg-rose-500"
                                 }`}
                               />
                               <span className={containerRunning ? "text-zinc-200" : "text-zinc-400"}>
                                 {r.container_name}
                               </span>
-                              {!containerRunning && (
-                                <span className="text-[10px] text-rose-400 font-medium">
-                                  ({targetContainer ? targetContainer.state : allContainers.length > 0 ? "deleted" : "offline"})
+                              {!isLocalEndpoint ? (
+                                <span className="text-[10px] text-zinc-500 font-medium">
+                                  (local)
                                 </span>
+                              ) : (
+                                !containerRunning && (
+                                  <span className="text-[10px] text-rose-400 font-medium">
+                                    ({targetContainer ? targetContainer.state : allContainers.length > 0 ? "deleted" : "offline"})
+                                  </span>
+                                )
                               )}
                             </div>
+                          ) : r.note ? (
+                            <span className="text-zinc-300">{r.note}</span>
                           ) : (
                             <span className="text-zinc-500 italic">Custom Target</span>
                           )}
@@ -889,9 +964,10 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                               setFormStripPrefix(r.strip_prefix || false);
                               setFormContainerName(r.container_name || "");
                               setFormGroupName(r.group_name || "");
+                              setFormNote(r.note || "");
                               setIsModalOpen(true);
                             }}
-                            className="p-1.5 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 rounded transition"
+                            className="p-1.5 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 rounded-none transition"
                             title="Edit Route"
                           >
                             <Edit2 className="w-3.5 h-3.5" />
@@ -899,7 +975,7 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
                           <button
                             type="button"
                             onClick={() => handleDeleteRoute(r.id)}
-                            className="p-1.5 text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 rounded transition"
+                            className="p-1.5 text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 rounded-none transition"
                             title="Delete Route"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -912,11 +988,11 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
               </tbody>
             </table>
           </div>
-        )}
+        ) : null}
       </div>
 
       {/* Information Callout */}
-      <div className="p-4 rounded-xl border border-zinc-800/80 bg-zinc-900/30 flex items-start gap-3 text-xs text-zinc-400">
+      <div className="p-4 rounded-none border border-zinc-800/80 bg-zinc-900/30 flex items-start gap-3 text-xs text-zinc-400">
         <Info className="w-4 h-4 text-violet-400 shrink-0 mt-0.5" />
         <div className="space-y-1">
           <div className="font-medium text-zinc-300">How Local HTTPS Routing Works</div>
@@ -930,365 +1006,364 @@ export const GatewayPage: React.FC<GatewayPageProps> = ({ daemonState }) => {
       </div>
 
       {/* Add / Edit Route Modal */}
-      <AnimatePresence>
-        {isModalOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="w-full max-w-md bg-zinc-900 border border-zinc-800 rounded-xl shadow-2xl overflow-hidden"
-            >
-              <div className="p-4 border-b border-zinc-800 flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-zinc-100 flex items-center gap-2">
-                  <Globe className="w-4 h-4 text-violet-400" />
-                  {editingRoute ? "Edit Virtual Domain Route" : "New Virtual Domain Route"}
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => setIsModalOpen(false)}
-                  className="text-zinc-500 hover:text-zinc-300 text-sm"
-                >
-                  &times;
-                </button>
-              </div>
+      <ModalShell
+        open={isModalOpen}
+        onClose={() => setIsModalOpen(false)}
+        ariaLabel={editingRoute ? "Edit Virtual Domain Route" : "New Virtual Domain Route"}
+        className="w-full max-w-md bg-zinc-900 border border-zinc-800 rounded-none shadow-2xl"
+      >
+        <div className="p-4 border-b border-zinc-800 flex items-center justify-between">
+          <h3 className="text-sm font-semibold text-zinc-100 flex items-center gap-2">
+            <Globe className="w-4 h-4 text-violet-400" />
+            {editingRoute ? "Edit Virtual Domain Route" : "New Virtual Domain Route"}
+          </h3>
+          <button
+            type="button"
+            onClick={() => setIsModalOpen(false)}
+            aria-label="Close"
+            className="text-zinc-500 hover:text-zinc-300 text-sm"
+          >
+            &times;
+          </button>
+        </div>
 
-              {/* Mode Switcher Tabs */}
-              <div className="flex border-b border-zinc-800 bg-zinc-950/70 p-1 gap-1">
-                <button
-                  type="button"
-                  disabled={!!editingRoute}
-                  onClick={() => setModalMode("mapped")}
-                  className={`flex-1 py-1.5 px-3 text-xs font-medium rounded-lg transition flex items-center justify-center gap-2 ${
-                    modalMode === "mapped"
-                      ? "bg-zinc-800 text-violet-300 shadow-sm"
-                      : "text-zinc-400 hover:text-zinc-200"
-                  } ${editingRoute && modalMode !== "mapped" ? "opacity-30 cursor-not-allowed" : ""}`}
-                >
-                  <Box className="w-3.5 h-3.5" />
-                  Map Active Container
-                  {editingRoute && modalMode === "mapped" && (
-                    <span className="text-[10px] text-zinc-500 font-normal">(Locked)</span>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  disabled={!!editingRoute}
-                  onClick={() => {
-                    setModalMode("freeland");
-                    if (!editingRoute) {
-                      setFormContainerName("");
-                      setFormGroupName("");
+        {/* Mode Switcher Tabs */}
+        <div className="flex border-b border-zinc-800 bg-zinc-950/70 p-1 gap-1">
+          <button
+            type="button"
+            disabled={!!editingRoute}
+            onClick={() => setModalMode("mapped")}
+            className={`flex-1 py-1.5 px-3 text-xs font-medium rounded-none transition flex items-center justify-center gap-2 ${
+              modalMode === "mapped"
+                ? "bg-zinc-800 text-violet-300 shadow-sm"
+                : "text-zinc-400 hover:text-zinc-200"
+            } ${editingRoute && modalMode !== "mapped" ? "opacity-30 cursor-not-allowed" : ""}`}
+          >
+            <Box className="w-3.5 h-3.5" />
+            Map Active Container
+            {editingRoute && modalMode === "mapped" && (
+              <span className="text-[10px] text-zinc-500 font-normal">(Locked)</span>
+            )}
+          </button>
+          <button
+            type="button"
+            disabled={!!editingRoute}
+            onClick={() => {
+              setModalMode("freeland");
+              if (!editingRoute) {
+                setFormContainerName("");
+                setFormGroupName("");
+              }
+            }}
+            className={`flex-1 py-1.5 px-3 text-xs font-medium rounded-none transition flex items-center justify-center gap-2 ${
+              modalMode === "freeland"
+                ? "bg-zinc-800 text-amber-300 shadow-sm"
+                : "text-zinc-400 hover:text-zinc-200"
+            } ${editingRoute && modalMode !== "freeland" ? "opacity-30 cursor-not-allowed" : ""}`}
+          >
+            <Compass className="w-3.5 h-3.5" />
+            Freeland / Custom Target
+            {editingRoute && modalMode === "freeland" && (
+              <span className="text-[10px] text-zinc-500 font-normal">(Locked)</span>
+            )}
+          </button>
+        </div>
+
+        <form onSubmit={handleSaveModal} className="p-4 space-y-4">
+          {modalMode === "mapped" ? (
+            <>
+              {/* Active Container Port Picker */}
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1">
+                  Select Running Container Port
+                </label>
+                {openContainerPorts.length > 0 ? (
+                  <select
+                    className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-none text-zinc-200 focus:outline-none focus:border-violet-500"
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!val) return;
+                      const [cId, hostPortStr] = val.split("|");
+                      const c = allContainers.find((x) => x.id === cId);
+                      if (!c) return;
+                      const hp = parseInt(hostPortStr, 10);
+                      setFormTarget(`127.0.0.1:${hp}`);
+                      const safeName = c.name.replace(/^\//, "").toLowerCase().replace(/[^a-z0-9-]/g, "-");
+                      setFormSubdomain(safeName);
+                      setFormSuffix(".localhost");
+                      setFormCustomSuffix("");
+                      setFormContainerName(c.name.replace(/^\//, ""));
+                      setFormGroupName(c.compose_project || "");
+                    }}
+                    defaultValue={
+                      formContainerName && formTarget
+                        ? openContainerPorts.find(
+                            (p) =>
+                              p.container.name.replace(/^\//, "") === formContainerName &&
+                              `127.0.0.1:${p.hostPort}` === formTarget
+                          )
+                          ? `${openContainerPorts.find(
+                              (p) =>
+                                p.container.name.replace(/^\//, "") === formContainerName &&
+                                `127.0.0.1:${p.hostPort}` === formTarget
+                            )?.container.id}|${openContainerPorts.find(
+                              (p) =>
+                                p.container.name.replace(/^\//, "") === formContainerName &&
+                                `127.0.0.1:${p.hostPort}` === formTarget
+                            )?.hostPort}`
+                          : ""
+                        : ""
                     }
-                  }}
-                  className={`flex-1 py-1.5 px-3 text-xs font-medium rounded-lg transition flex items-center justify-center gap-2 ${
-                    modalMode === "freeland"
-                      ? "bg-zinc-800 text-amber-300 shadow-sm"
-                      : "text-zinc-400 hover:text-zinc-200"
-                  } ${editingRoute && modalMode !== "freeland" ? "opacity-30 cursor-not-allowed" : ""}`}
-                >
-                  <Compass className="w-3.5 h-3.5" />
-                  Freeland / Custom Target
-                  {editingRoute && modalMode === "freeland" && (
-                    <span className="text-[10px] text-zinc-500 font-normal">(Locked)</span>
-                  )}
-                </button>
+                  >
+                    <option value="" disabled>-- Select a container port to map --</option>
+                    {openContainerPorts.map((item, idx) => {
+                      const cName = item.container.name.replace(/^\//, "");
+                      return (
+                        <option
+                          key={`${item.container.id}-${item.hostPort}-${idx}`}
+                          value={`${item.container.id}|${item.hostPort}`}
+                        >
+                          {cName} ({item.container.compose_project ? `compose: ${item.container.compose_project}` : "isolated"}) → :{item.hostPort}
+                        </option>
+                      );
+                    })}
+                  </select>
+                ) : (
+                  <div className="p-3 rounded-none border border-zinc-800 bg-zinc-950/60 text-xs text-zinc-400 space-y-1">
+                    <p className="text-amber-400 font-medium flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      {isLocalEndpoint
+                        ? "No running containers with published ports"
+                        : "Remote endpoint active"}
+                    </p>
+                    <p className="text-[11px] text-zinc-500">
+                      {isLocalEndpoint
+                        ? <>Start a container with forwarded host ports, or switch to the <strong>Freeland</strong> tab to proxy any custom target manually.</>
+                        : <>Switch to the <strong>Freeland</strong> tab to proxy a custom host/port target, or switch back to the local engine.</>}
+                    </p>
+                  </div>
+                )}
               </div>
 
-              <form onSubmit={handleSaveModal} className="p-4 space-y-4">
-                {modalMode === "mapped" ? (
-                  <>
-                    {/* Active Container Port Picker */}
-                    <div>
-                      <label className="block text-xs font-medium text-zinc-300 mb-1">
-                        Select Running Container Port
-                      </label>
-                      {openContainerPorts.length > 0 ? (
-                        <select
-                          className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-200 focus:outline-none focus:border-violet-500"
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            if (!val) return;
-                            const [cId, hostPortStr] = val.split("|");
-                            const c = allContainers.find((x) => x.id === cId);
-                            if (!c) return;
-                            const hp = parseInt(hostPortStr, 10);
-                            setFormTarget(`127.0.0.1:${hp}`);
-                            const safeName = c.name.replace(/^\//, "").toLowerCase().replace(/[^a-z0-9-]/g, "-");
-                            setFormSubdomain(safeName);
-                            setFormSuffix(".localhost");
-                            setFormCustomSuffix("");
-                            setFormContainerName(c.name.replace(/^\//, ""));
-                            setFormGroupName(c.compose_project || "");
-                          }}
-                          defaultValue={
-                            formContainerName && formTarget
-                              ? openContainerPorts.find(
-                                  (p) =>
-                                    p.container.name.replace(/^\//, "") === formContainerName &&
-                                    `127.0.0.1:${p.hostPort}` === formTarget
-                                )
-                                ? `${openContainerPorts.find(
-                                    (p) =>
-                                      p.container.name.replace(/^\//, "") === formContainerName &&
-                                      `127.0.0.1:${p.hostPort}` === formTarget
-                                  )?.container.id}|${openContainerPorts.find(
-                                    (p) =>
-                                      p.container.name.replace(/^\//, "") === formContainerName &&
-                                      `127.0.0.1:${p.hostPort}` === formTarget
-                                  )?.hostPort}`
-                                : ""
-                              : ""
-                          }
-                        >
-                          <option value="" disabled>-- Select a container port to map --</option>
-                          {openContainerPorts.map((item, idx) => {
-                            const cName = item.container.name.replace(/^\//, "");
-                            return (
-                              <option
-                                key={`${item.container.id}-${item.hostPort}-${idx}`}
-                                value={`${item.container.id}|${item.hostPort}`}
-                              >
-                                {cName} ({item.container.compose_project ? `compose: ${item.container.compose_project}` : "isolated"}) → :{item.hostPort}
-                              </option>
-                            );
-                          })}
-                        </select>
-                      ) : (
-                        <div className="p-3 rounded-lg border border-zinc-800 bg-zinc-950/60 text-xs text-zinc-400 space-y-1">
-                          <p className="text-amber-400 font-medium flex items-center gap-1.5">
-                            <AlertTriangle className="w-3.5 h-3.5" />
-                            No running containers with published ports
-                          </p>
-                          <p className="text-[11px] text-zinc-500">
-                            Start a container with forwarded host ports, or switch to the <strong>Freeland</strong> tab to proxy any custom target manually.
-                          </p>
-                        </div>
-                      )}
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-zinc-300 mb-1">
-                        Virtual Domain & Suffix
-                      </label>
-                      <div className="flex items-center gap-2">
-                        <div className="flex-1 relative">
-                          <input
-                            type="text"
-                            required
-                            placeholder="e.g. app or api"
-                            value={formSubdomain}
-                            onChange={(e) => setFormSubdomain(e.target.value)}
-                            className="w-full px-3 py-1.5 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 font-mono focus:outline-none focus:border-violet-500"
-                          />
-                        </div>
-                        <div className="flex items-center gap-1">
-                          {[".localhost", ".local", ".internal", ".dev"].map((suff) => (
-                            <button
-                              key={suff}
-                              type="button"
-                              onClick={() => setFormSuffix(suff)}
-                              className={`px-2 py-1 rounded text-xs font-mono transition-colors border ${
-                                formSuffix === suff
-                                  ? "bg-violet-600/25 border-violet-500/60 text-violet-300 font-semibold"
-                                  : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
-                              }`}
-                            >
-                              {suff}
-                            </button>
-                          ))}
-                          <button
-                            type="button"
-                            onClick={() => setFormSuffix("custom")}
-                            className={`px-2 py-1 rounded text-xs font-mono transition-colors border ${
-                              formSuffix === "custom"
-                                ? "bg-violet-600/25 border-violet-500/60 text-violet-300 font-semibold"
-                                : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
-                            }`}
-                          >
-                            custom
-                          </button>
-                        </div>
-                      </div>
-
-                      {formSuffix === "custom" && (
-                        <div className="flex items-center gap-2 pt-1.5">
-                          <span className="text-[11px] text-zinc-400">Custom Suffix:</span>
-                          <input
-                            type="text"
-                            placeholder=".example.com or .orb.local"
-                            value={formCustomSuffix}
-                            onChange={(e) => setFormCustomSuffix(e.target.value)}
-                            className="flex-1 h-7 px-2 rounded bg-zinc-950 border border-zinc-800 text-xs text-white font-mono focus:border-violet-500 focus:outline-none"
-                          />
-                        </div>
-                      )}
-
-                      <div className="flex items-center justify-between text-[11px] text-zinc-500 mt-1">
-                        <span>Full domain: <code className="text-violet-300 font-mono font-medium">{getFullDomain() || "—"}</code></span>
-                        <span>{formSuffix === ".localhost" ? "No /etc/hosts sync needed" : "Requires hosts sync"}</span>
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-zinc-300 mb-1">
-                        Upstream Target (Host & Port)
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        placeholder="e.g. 127.0.0.1:8080"
-                        value={formTarget}
-                        onChange={(e) => setFormTarget(e.target.value)}
-                        className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 font-mono focus:outline-none focus:border-violet-500"
-                      />
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    {/* Freeland / Custom Route Mode */}
-                    <div>
-                      <label className="block text-xs font-medium text-zinc-300 mb-1">
-                        Virtual Domain & Suffix
-                      </label>
-                      <div className="flex items-center gap-2">
-                        <div className="flex-1 relative">
-                          <input
-                            type="text"
-                            required
-                            placeholder="e.g. web or dev-service"
-                            value={formSubdomain}
-                            onChange={(e) => setFormSubdomain(e.target.value)}
-                            className="w-full px-3 py-1.5 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 font-mono focus:outline-none focus:border-violet-500"
-                          />
-                        </div>
-                        <div className="flex items-center gap-1">
-                          {[".localhost", ".local", ".internal", ".dev"].map((suff) => (
-                            <button
-                              key={suff}
-                              type="button"
-                              onClick={() => setFormSuffix(suff)}
-                              className={`px-2 py-1 rounded text-xs font-mono transition-colors border ${
-                                formSuffix === suff
-                                  ? "bg-violet-600/25 border-violet-500/60 text-violet-300 font-semibold"
-                                  : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
-                              }`}
-                            >
-                              {suff}
-                            </button>
-                          ))}
-                          <button
-                            type="button"
-                            onClick={() => setFormSuffix("custom")}
-                            className={`px-2 py-1 rounded text-xs font-mono transition-colors border ${
-                              formSuffix === "custom"
-                                ? "bg-violet-600/25 border-violet-500/60 text-violet-300 font-semibold"
-                                : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
-                            }`}
-                          >
-                            custom
-                          </button>
-                        </div>
-                      </div>
-
-                      {formSuffix === "custom" && (
-                        <div className="flex items-center gap-2 pt-1.5">
-                          <span className="text-[11px] text-zinc-400">Custom Suffix:</span>
-                          <input
-                            type="text"
-                            placeholder=".example.com or .orb.local"
-                            value={formCustomSuffix}
-                            onChange={(e) => setFormCustomSuffix(e.target.value)}
-                            className="flex-1 h-7 px-2 rounded bg-zinc-950 border border-zinc-800 text-xs text-white font-mono focus:border-violet-500 focus:outline-none"
-                          />
-                        </div>
-                      )}
-
-                      <div className="flex items-center justify-between text-[11px] text-zinc-500 mt-1">
-                        <span>Full domain: <code className="text-violet-300 font-mono font-medium">{getFullDomain() || "—"}</code></span>
-                        <span>{formSuffix === ".localhost" ? "No /etc/hosts sync needed" : "Requires hosts sync"}</span>
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-zinc-300 mb-1">
-                        Upstream Target (Host & Port)
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        placeholder="e.g. 127.0.0.1:3000 or 192.168.1.50:8080"
-                        value={formTarget}
-                        onChange={(e) => setFormTarget(e.target.value)}
-                        className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 font-mono focus:outline-none focus:border-violet-500"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-zinc-300 mb-1">
-                        Associated Label / Note (Optional)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="e.g. External service or dev API"
-                        value={formContainerName}
-                        onChange={(e) => setFormContainerName(e.target.value)}
-                        className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 focus:outline-none focus:border-violet-500"
-                      />
-                    </div>
-                  </>
-                )}
-
-                {/* Path Mapping & Strip Prefix Option */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-zinc-800/60">
-                  <div>
-                    <label className="block text-xs font-medium text-zinc-300 mb-1">
-                      Path Prefix (Optional)
-                    </label>
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1">
+                  Virtual Domain & Suffix
+                </label>
+                <div className="flex items-center gap-2">
+                  <div className="flex-1 relative">
                     <input
                       type="text"
-                      placeholder="e.g. /api or /dashboard"
-                      value={formPath}
-                      onChange={(e) => setFormPath(e.target.value)}
-                      className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 font-mono focus:outline-none focus:border-violet-500"
+                      required
+                      placeholder="e.g. app or api"
+                      value={formSubdomain}
+                      onChange={(e) => setFormSubdomain(e.target.value)}
+                      className="w-full px-3 py-1.5 text-xs bg-zinc-950 border border-zinc-800 rounded-none text-zinc-100 font-mono focus:outline-none focus:border-violet-500"
                     />
                   </div>
-                  <div className="flex items-center pt-5">
-                    <label className="flex items-center gap-2 cursor-pointer text-xs text-zinc-300">
-                      <input
-                        type="checkbox"
-                        checked={formStripPrefix}
-                        onChange={(e) => setFormStripPrefix(e.target.checked)}
-                        className="rounded border-zinc-700 bg-zinc-950 text-violet-600 focus:ring-0"
-                      />
-                      <span>Strip path before forwarding</span>
-                    </label>
+                  <div className="flex items-center gap-1">
+                    {[".localhost", ".local", ".internal", ".dev"].map((suff) => (
+                      <button
+                        key={suff}
+                        type="button"
+                        onClick={() => setFormSuffix(suff)}
+                        className={`px-2 py-1 rounded-none text-xs font-mono transition-colors border ${
+                          formSuffix === suff
+                            ? "bg-violet-600/25 border-violet-500/60 text-violet-300 font-semibold"
+                            : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {suff}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setFormSuffix("custom")}
+                      className={`px-2 py-1 rounded-none text-xs font-mono transition-colors border ${
+                        formSuffix === "custom"
+                          ? "bg-violet-600/25 border-violet-500/60 text-violet-300 font-semibold"
+                          : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      custom
+                    </button>
                   </div>
                 </div>
 
-                <div className="pt-2 flex items-center justify-end gap-2 border-t border-zinc-800/80">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setIsModalOpen(false)}
-                    className="text-xs border-zinc-800 text-zinc-400 hover:text-zinc-200"
-                  >
-                    Cancel
-                  </Button>
-                  <Button
-                    type="submit"
-                    size="sm"
-                    className="text-xs bg-violet-600 hover:bg-violet-500 text-white font-medium"
-                  >
-                    {editingRoute ? "Save Changes" : "Create Route"}
-                  </Button>
+                {formSuffix === "custom" && (
+                  <div className="flex items-center gap-2 pt-1.5">
+                    <span className="text-[11px] text-zinc-400">Custom Suffix:</span>
+                    <input
+                      type="text"
+                      placeholder=".example.com or .orb.local"
+                      value={formCustomSuffix}
+                      onChange={(e) => setFormCustomSuffix(e.target.value)}
+                      className="flex-1 h-7 px-2 rounded-none bg-zinc-950 border border-zinc-800 text-xs text-white font-mono focus:border-violet-500 focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between text-[11px] text-zinc-500 mt-1">
+                  <span>Full domain: <code className="text-violet-300 font-mono font-medium">{getFullDomain() || "—"}</code></span>
+                  <span>{formSuffix === ".localhost" ? "No /etc/hosts sync needed" : "Requires hosts sync"}</span>
                 </div>
-              </form>
-            </motion.div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1">
+                  Upstream Target (Host & Port)
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. 127.0.0.1:8080"
+                  value={formTarget}
+                  onChange={(e) => setFormTarget(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-none text-zinc-100 font-mono focus:outline-none focus:border-violet-500"
+                />
+              </div>
+            </>
+          ) : (
+            <>
+              {/* Freeland / Custom Route Mode */}
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1">
+                  Virtual Domain & Suffix
+                </label>
+                <div className="flex items-center gap-2">
+                  <div className="flex-1 relative">
+                    <input
+                      type="text"
+                      required
+                      placeholder="e.g. web or dev-service"
+                      value={formSubdomain}
+                      onChange={(e) => setFormSubdomain(e.target.value)}
+                      className="w-full px-3 py-1.5 text-xs bg-zinc-950 border border-zinc-800 rounded-none text-zinc-100 font-mono focus:outline-none focus:border-violet-500"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {[".localhost", ".local", ".internal", ".dev"].map((suff) => (
+                      <button
+                        key={suff}
+                        type="button"
+                        onClick={() => setFormSuffix(suff)}
+                        className={`px-2 py-1 rounded-none text-xs font-mono transition-colors border ${
+                          formSuffix === suff
+                            ? "bg-violet-600/25 border-violet-500/60 text-violet-300 font-semibold"
+                            : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {suff}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setFormSuffix("custom")}
+                      className={`px-2 py-1 rounded-none text-xs font-mono transition-colors border ${
+                        formSuffix === "custom"
+                          ? "bg-violet-600/25 border-violet-500/60 text-violet-300 font-semibold"
+                          : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      custom
+                    </button>
+                  </div>
+                </div>
+
+                {formSuffix === "custom" && (
+                  <div className="flex items-center gap-2 pt-1.5">
+                    <span className="text-[11px] text-zinc-400">Custom Suffix:</span>
+                    <input
+                      type="text"
+                      placeholder=".example.com or .orb.local"
+                      value={formCustomSuffix}
+                      onChange={(e) => setFormCustomSuffix(e.target.value)}
+                      className="flex-1 h-7 px-2 rounded-none bg-zinc-950 border border-zinc-800 text-xs text-white font-mono focus:border-violet-500 focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between text-[11px] text-zinc-500 mt-1">
+                  <span>Full domain: <code className="text-violet-300 font-mono font-medium">{getFullDomain() || "—"}</code></span>
+                  <span>{formSuffix === ".localhost" ? "No /etc/hosts sync needed" : "Requires hosts sync"}</span>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1">
+                  Upstream Target (Host & Port)
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. 127.0.0.1:3000 or 192.168.1.50:8080"
+                  value={formTarget}
+                  onChange={(e) => setFormTarget(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-none text-zinc-100 font-mono focus:outline-none focus:border-violet-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1">
+                  Associated Label / Note (Optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. External service or dev API"
+                  value={formNote}
+                  onChange={(e) => setFormNote(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-none text-zinc-100 focus:outline-none focus:border-violet-500"
+                />
+              </div>
+            </>
+          )}
+
+          {/* Path Mapping & Strip Prefix Option */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-zinc-800/60">
+            <div>
+              <label className="block text-xs font-medium text-zinc-300 mb-1">
+                Path Prefix (Optional)
+              </label>
+              <input
+                type="text"
+                placeholder="e.g. /api or /dashboard"
+                value={formPath}
+                onChange={(e) => setFormPath(e.target.value)}
+                className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-none text-zinc-100 font-mono focus:outline-none focus:border-violet-500"
+              />
+            </div>
+            <div className="flex items-center pt-5">
+              <label className="flex items-center gap-2 cursor-pointer text-xs text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={formStripPrefix}
+                  onChange={(e) => setFormStripPrefix(e.target.checked)}
+                  className="rounded-none border-zinc-700 bg-zinc-950 text-violet-600 focus:ring-0"
+                />
+                <span>Strip path before forwarding</span>
+              </label>
+            </div>
           </div>
-        )}
-      </AnimatePresence>
+
+          <div className="pt-2 flex items-center justify-end gap-2 border-t border-zinc-800/80">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setIsModalOpen(false)}
+              className="text-xs border-zinc-800 text-zinc-400 hover:text-zinc-200"
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              className="text-xs bg-violet-600 hover:bg-violet-500 text-white font-medium"
+            >
+              {editingRoute ? "Save Changes" : "Create Route"}
+            </Button>
+          </div>
+        </form>
+      </ModalShell>
 
       {/* Advanced /etc/hosts Manager Modal */}
       <HostsManagerModal

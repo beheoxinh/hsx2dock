@@ -228,9 +228,10 @@ export function startContainerOpsSync() {
   // overwritten by it (a "done" followed by a stale "running" stuck the
   // spinner forever).
   const fresh = new Set<string>();
+  let snapshotSettled = false;
   events
     .onContainerOp((ev) => {
-      fresh.add(ev.id);
+      if (!snapshotSettled) fresh.add(ev.id);
       applyContainerOp(ev);
     })
     .catch(() => {
@@ -238,7 +239,7 @@ export function startContainerOpsSync() {
     });
   events
     .onGroupOp((ev) => {
-      fresh.add(`group:${ev.group}`);
+      if (!snapshotSettled) fresh.add(`group:${ev.group}`);
       applyGroupOp(ev);
     })
     .catch(() => undefined);
@@ -253,7 +254,11 @@ export function startContainerOpsSync() {
       for (const op of snap.containers) if (!fresh.has(op.id)) applyContainerOp(op);
       for (const g of snap.groups) if (!fresh.has(`group:${g.group}`)) applyGroupOp(g);
     })
-    .catch(() => undefined);
+    .catch(() => undefined)
+    .finally(() => {
+      snapshotSettled = true;
+      fresh.clear();
+    });
 }
 
 const AUTOSTART_PASS = "__autostart__";

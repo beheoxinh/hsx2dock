@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { Button } from "../ui/Button";
+import { ModalShell } from "../ui/ModalShell";
 import { Switch } from "../ui/Switch";
 import { useModal } from "../ui/ModalContext";
 import { useToast } from "../ui/Toast";
@@ -36,6 +37,7 @@ import {
   validateCidr,
   validateFeatureGate,
   validateHostPort,
+  validateImage,
   validateMount,
   validatePresetName,
   validateSpec,
@@ -134,6 +136,7 @@ export function CreateClusterWizard({
   const [preview, setPreview] = useState<ClusterConfigPreview | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewPending, setPreviewPending] = useState(true);
+  const [confirmOpen, setConfirmOpen] = useState(false);
 
   useEffect(() => {
     api
@@ -184,15 +187,6 @@ export function CreateClusterWizard({
     };
   }, [spec, configForPreview]);
 
-  // Escape closes, but never while a create is running.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busy) onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [busy, onClose]);
-
   const nameIssue = validateClusterName(name);
   const nameTaken = nameIssue === null && existingNames.includes(name.trim());
   const specProblems = yamlEdited ? [] : validateSpec(spec);
@@ -242,17 +236,31 @@ export function CreateClusterWizard({
   };
 
   const removePreset = async (preset: ClusterPreset) => {
-    const ok = await modal.showConfirm(
-      `Delete preset '${preset.name}'? Clusters already created from it are not affected.`,
-      "Delete Preset",
-      "danger"
-    );
+    setConfirmOpen(true);
+    let ok = false;
+    try {
+      ok = await modal.showConfirm(
+        `Delete preset '${preset.name}'? Clusters already created from it are not affected.`,
+        "Delete Preset",
+        "danger"
+      );
+    } finally {
+      setConfirmOpen(false);
+    }
     if (!ok) return;
     try {
       setPresets(await api.deleteClusterPreset(preset.name));
     } catch (e) {
       toast.error("Delete failed", String(e));
     }
+  };
+
+  const selectPreset = (p: ClusterPreset) => {
+    const next = applyPreset(p);
+    setSpec(next);
+    setCustomImage(
+      nodeImages !== null && next.image !== null && !nodeImages.some((o) => o.image === next.image)
+    );
   };
 
   const nodeTotal = totalNodes(spec);
@@ -305,7 +313,7 @@ export function CreateClusterWizard({
                   type="button"
                   disabled={busy}
                   aria-pressed={selected}
-                  onClick={() => setSpec(applyPreset(p))}
+                  onClick={() => selectPreset(p)}
                   className="min-w-0 flex-1 text-left"
                 >
                   <span className="flex items-center gap-2 text-xs font-medium text-white">
@@ -389,14 +397,17 @@ export function CreateClusterWizard({
             <option>Loading versions…</option>
           </select>
         ) : nodeImages === null ? (
-          <input
-            type="text"
-            value={spec.image ?? ""}
-            onChange={(e) => patch({ image: e.target.value.trim() || null })}
-            placeholder="kind's bundled default"
-            disabled={busy}
-            className={INPUT}
-          />
+          <>
+            <input
+              type="text"
+              value={spec.image ?? ""}
+              onChange={(e) => patch({ image: e.target.value.trim() || null })}
+              placeholder="kind's bundled default"
+              disabled={busy}
+              className={INPUT}
+            />
+            <Issue message={validateImage(spec.image)} />
+          </>
         ) : (
           <>
             <select
@@ -423,15 +434,18 @@ export function CreateClusterWizard({
               <option value={CUSTOM_IMAGE}>Custom image…</option>
             </select>
             {customImage && (
-              <input
-                type="text"
-                aria-label="Custom node image"
-                value={spec.image ?? ""}
-                onChange={(e) => patch({ image: e.target.value.trim() || null })}
-                placeholder="kindest/node:v1.31.0"
-                disabled={busy}
-                className={`${INPUT} mt-2 font-mono`}
-              />
+              <>
+                <input
+                  type="text"
+                  aria-label="Custom node image"
+                  value={spec.image ?? ""}
+                  onChange={(e) => patch({ image: e.target.value.trim() || null })}
+                  placeholder="kindest/node:v1.31.0"
+                  disabled={busy}
+                  className={`${INPUT} mt-2 font-mono`}
+                />
+                <Issue message={validateImage(spec.image)} />
+              </>
             )}
           </>
         )}
@@ -690,7 +704,7 @@ export function CreateClusterWizard({
             </thead>
             <tbody>
               {spec.mounts.map((m, i) => {
-                const issue = m.hostPath || m.containerPath ? validateMount(m) : null;
+                const issue = validateMount(m);
                 return (
                   <tr key={i} className="align-top">
                     <td className="pr-2 pb-2">
@@ -774,7 +788,7 @@ export function CreateClusterWizard({
                 onChange={(e) => patchGate(i, e.target.value)}
                 className={`${INPUT} font-mono`}
               />
-              <Issue message={g.trim() ? validateFeatureGate(g) : null} />
+              <Issue message={validateFeatureGate(g)} />
             </div>
             <Button
               variant="ghost"
@@ -892,18 +906,16 @@ export function CreateClusterWizard({
   const bodies = [renderBasics, renderTopology, renderNetworking, renderStorage, renderReview];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6 backdrop-blur-sm">
-      <div
-        className="absolute inset-0"
-        onClick={() => !busy && onClose()}
-        aria-hidden="true"
-      />
+    <ModalShell
+      open
+      onClose={onClose}
+      busy={busy || confirmOpen}
+      ariaLabel="Create kind cluster"
+      className="flex h-[min(680px,90vh)] w-[min(960px,96vw)] flex-col overflow-hidden rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
+    >
       <form
         onSubmit={onFormSubmit}
-        role="dialog"
-        aria-modal="true"
-        aria-label="Create kind cluster"
-        className="relative flex h-[min(680px,90vh)] w-[min(960px,96vw)] flex-col overflow-hidden border border-zinc-800 bg-zinc-900 shadow-2xl sm:flex-row"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden sm:flex-row"
       >
         <nav aria-label="Steps" className="flex shrink-0 gap-1 overflow-x-auto border-b border-zinc-800 bg-zinc-950 p-2 sm:w-48 sm:flex-col sm:border-b-0 sm:border-r sm:p-3">
           <div className="hidden items-center gap-2 px-2 pb-3 sm:flex">
@@ -984,7 +996,7 @@ export function CreateClusterWizard({
                 Back
               </Button>
               {step < LAST_STEP ? (
-                <Button variant="primary" size="sm" className="rounded-none" disabled={busy} onClick={() => goto(step + 1)}>
+                <Button type="submit" variant="primary" size="sm" className="rounded-none" disabled={busy}>
                   Next
                 </Button>
               ) : (
@@ -1004,6 +1016,6 @@ export function CreateClusterWizard({
           </div>
         </div>
       </form>
-    </div>
+    </ModalShell>
   );
 }

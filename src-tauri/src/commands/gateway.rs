@@ -5,9 +5,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::docker::caddy::{
     check_caddy_update as check_caddy_update_core, clear_app_hosts_entries,
-    inspect_hosts_sync, install_caddy_version, parse_hosts_file, save_raw_hosts_content,
-    update_hosts_file, CaddyInstallStatus, CaddyUpdateInfo, GatewayRoute, HostsFileModel,
-    HostsSyncStatus, CADDY_UPDATE_STEPS, CADDY_VERSION,
+    inspect_hosts_sync, install_caddy_version, is_root_ca_trusted, parse_hosts_file,
+    save_raw_hosts_content, update_hosts_file, CaddyInstallStatus, CaddyUpdateInfo, GatewayRoute,
+    HostsFileModel, HostsSyncStatus, CADDY_UPDATE_STEPS, CADDY_VERSION,
 };
 use crate::state::AppState;
 
@@ -20,8 +20,7 @@ pub async fn get_gateway_status(
     let installed = paths.is_installed();
     let running = supervisor.is_running().await;
 
-    // Copy out and drop the lock before touching /etc/hosts: the file read
-    // ran on an async worker with the config read lock held.
+    // Copy out and drop the lock before touching /etc/hosts or the CA store.
     let (http_port, https_port, routes, auto_start, auto_clear_orphans) = {
         let config = state.config.read().await;
         (
@@ -32,18 +31,24 @@ pub async fn get_gateway_status(
             config.gateway_auto_clear_orphans,
         )
     };
-    let hosts_status = tokio::task::spawn_blocking(move || inspect_hosts_sync(&routes))
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let version = if installed {
-        std::fs::read_to_string(paths.version_dir(&paths.active_version()).join("VERSION"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .or(Some(paths.active_version()))
-    } else {
-        None
-    };
+    let active_version = paths.active_version();
+    let version_file = paths.version_dir(&active_version).join("VERSION");
+    let (hosts_status, trusted, version) = tokio::task::spawn_blocking(move || {
+        let hosts_status = inspect_hosts_sync(&routes);
+        let trusted = is_root_ca_trusted(installed);
+        let version = if installed {
+            std::fs::read_to_string(&version_file)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or(Some(active_version))
+        } else {
+            None
+        };
+        (hosts_status, trusted, version)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     Ok(CaddyInstallStatus {
         installed,
@@ -54,7 +59,7 @@ pub async fn get_gateway_status(
         admin_url: "http://127.0.0.1:2019".to_string(),
         http_port,
         https_port,
-        trusted: true,
+        trusted,
         hosts_synced: hosts_status.synced,
         auto_start,
         auto_clear_orphans,
@@ -139,6 +144,7 @@ pub async fn toggle_gateway(
     state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<bool, String> {
+    let _serial = ROUTES_SERIAL.lock().await;
     // Copy what Caddy needs and release the lock: start polls for up to 3s,
     // and a held read lock stalls every config writer (and, behind it, every
     // reader) for that long.
@@ -182,8 +188,10 @@ pub async fn trust_gateway_ca(state: State<'_, Arc<AppState>>) -> Result<(), Str
 
 #[tauri::command]
 pub async fn check_hosts_sync(state: State<'_, Arc<AppState>>) -> Result<HostsSyncStatus, String> {
-    let config = state.config.read().await;
-    Ok(inspect_hosts_sync(&config.gateway_routes))
+    let routes = state.config.read().await.gateway_routes.clone();
+    tokio::task::spawn_blocking(move || inspect_hosts_sync(&routes))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -224,8 +232,10 @@ pub async fn probe_gateway_upstreams(
 pub async fn get_hosts_file_model(
     state: State<'_, Arc<AppState>>,
 ) -> Result<HostsFileModel, String> {
-    let config = state.config.read().await;
-    Ok(parse_hosts_file(&config.gateway_routes))
+    let routes = state.config.read().await.gateway_routes.clone();
+    tokio::task::spawn_blocking(move || parse_hosts_file(&routes))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -311,6 +321,17 @@ pub async fn set_gateway_ports(
     if http_port == https_port {
         return Err("HTTP and HTTPS ports must be distinct".into());
     }
+    let _serial = ROUTES_SERIAL.lock().await;
+    let running = state.caddy.is_running().await;
+    let granted_cap = if running {
+        state
+            .caddy
+            .ensure_ports_capability(http_port, https_port)
+            .await
+            .map_err(|e| format!("{e:#}"))?
+    } else {
+        false
+    };
     let routes = {
         let mut config = state.config.write().await;
         let mut next = config.clone();
@@ -320,12 +341,27 @@ pub async fn set_gateway_ports(
         *config = next;
         config.gateway_routes.clone()
     };
-    if state.caddy.is_running().await {
-        state
-            .caddy
-            .apply_routes(http_port, https_port, &routes)
-            .await
-            .map_err(|e| format!("Ports saved, but reloading the gateway failed: {e}"))?;
+    if running {
+        if granted_cap {
+            // A running process does not inherit file capabilities granted on
+            // disk until re-exec'd; restart Caddy so it binds the privileged port.
+            state
+                .caddy
+                .stop()
+                .await
+                .map_err(|e| format!("Ports saved, but stopping the gateway failed: {e}"))?;
+            state
+                .caddy
+                .start(http_port, https_port, &routes)
+                .await
+                .map_err(|e| format!("Ports saved, but restarting the gateway failed: {e}"))?;
+        } else {
+            state
+                .caddy
+                .apply_routes(http_port, https_port, &routes)
+                .await
+                .map_err(|e| format!("Ports saved, but reloading the gateway failed: {e}"))?;
+        }
     }
     Ok(())
 }
@@ -426,6 +462,7 @@ async fn remove_routes(state: &AppState, ids: &HashSet<String>) -> Result<Pruned
 pub async fn clear_orphan_gateway_routes(
     state: State<'_, Arc<AppState>>,
 ) -> Result<PrunedRoutes, String> {
+    state.engine_control_guard().await?;
     let client = state.get_client().await?;
     let containers = client.list_containers(true).await.map_err(|e| e.to_string())?;
     let routes = state.config.read().await.gateway_routes.clone();
@@ -504,11 +541,16 @@ pub fn spawn_orphan_route_sweeper(app: AppHandle) {
             let Some(state) = app.try_state::<Arc<AppState>>().map(|s| s.inner().clone()) else {
                 continue;
             };
+            let lock = || missing_since().lock().unwrap_or_else(|e| e.into_inner());
+            // Gateway routes are local; never compare them against a remote endpoint's containers.
+            if state.engine_control_guard().await.is_err() {
+                lock().clear();
+                continue;
+            }
             let (enabled, routes) = {
                 let cfg = state.config.read().await;
                 (cfg.gateway_auto_clear_orphans, cfg.gateway_routes.clone())
             };
-            let lock = || missing_since().lock().unwrap_or_else(|e| e.into_inner());
             if !enabled || routes.iter().all(|r| r.container_name.as_deref().unwrap_or("").trim().is_empty()) {
                 lock().clear();
                 continue;
@@ -570,6 +612,7 @@ mod orphan_tests {
             strip_prefix: None,
             container_name: container.map(Into::into),
             group_name: None,
+            note: None,
             enabled: true,
             auto_detected: false,
         }

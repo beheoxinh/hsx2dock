@@ -1,8 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-shell";
 import { ChevronDown, ChevronUp, Copy } from "lucide-react";
-import { api, disposeListener } from "../../lib/api";
+import { api, disposeListener, openExternalUrl } from "../../lib/api";
 import {
   DASHBOARD_ADDON_ID,
   addonPollIntervalMs,
@@ -28,9 +27,15 @@ function withoutKey<T>(record: Record<string, T>, key: string): Record<string, T
   return next;
 }
 
-export const AddonsPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
+export const AddonsPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
+  cluster,
+  refreshKey,
+}) => {
   const toast = useToast();
   const modal = useModal();
+
+  const activeClusterRef = useRef(cluster);
+  activeClusterRef.current = cluster;
 
   const [addons, setAddons] = useState<AddonStatus[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -46,21 +51,27 @@ export const AddonsPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
   const loadingRef = useRef(false);
 
   const load = useCallback(async () => {
+    const target = cluster;
     loadingRef.current = true;
     try {
-      const list = await api.listClusterAddons(cluster);
+      const list = await api.listClusterAddons(target);
+      if (activeClusterRef.current !== target) return;
       setAddons(list);
       setLoadError(null);
       setPollMs(addonPollIntervalMs(list));
     } catch (e) {
+      if (activeClusterRef.current !== target) return;
       setLoadError(String(e));
     } finally {
-      loadingRef.current = false;
+      if (activeClusterRef.current === target) {
+        loadingRef.current = false;
+      }
     }
   }, [cluster]);
 
   // Switching cluster drops everything that belonged to the previous one.
   useEffect(() => {
+    loadingRef.current = false;
     setAddons(null);
     setLoadError(null);
     setLastLine({});
@@ -69,7 +80,13 @@ export const AddonsPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
     setErrors({});
     setOpBusy({});
     setToken(null);
+    setTokenBusy(false);
+    setOpening(false);
   }, [cluster]);
+
+  useEffect(() => {
+    if (refreshKey) void load();
+  }, [refreshKey, load]);
 
   // Poll with a setTimeout chain; the delay follows the busy state.
   useEffect(() => {
@@ -119,38 +136,49 @@ export const AddonsPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
   );
 
   const runOp = async (a: AddonStatus, install: boolean) => {
+    const target = cluster;
     setOpBusy((prev) => ({ ...prev, [a.id]: true }));
     setErrors((prev) => withoutKey(prev, a.id));
     setLogs((prev) => ({ ...prev, [a.id]: [] }));
     setLastLine((prev) => withoutKey(prev, a.id));
     try {
-      if (install) await api.installClusterAddon(cluster, a.id);
-      else await api.uninstallClusterAddon(cluster, a.id);
+      if (install) await api.installClusterAddon(target, a.id);
+      else await api.uninstallClusterAddon(target, a.id);
+      if (activeClusterRef.current !== target) return;
       await load();
     } catch (e) {
-      toast.error(`${install ? "Install" : "Uninstall"} ${a.name} failed`, String(e));
+      if (activeClusterRef.current === target) {
+        toast.error(`${install ? "Install" : "Uninstall"} ${a.name} failed`, String(e));
+      }
     } finally {
-      setOpBusy((prev) => ({ ...prev, [a.id]: false }));
+      if (activeClusterRef.current === target) {
+        setOpBusy((prev) => ({ ...prev, [a.id]: false }));
+      }
     }
   };
 
   const uninstall = async (a: AddonStatus) => {
+    const target = cluster;
     const ok = await modal.showConfirm(
-      `Uninstall ${a.name} from cluster ${cluster}?`,
+      `Uninstall ${a.name} from cluster ${target}?`,
       "Uninstall addon",
       "danger"
     );
-    if (ok) await runOp(a, false);
+    if (ok && activeClusterRef.current === target) await runOp(a, false);
   };
 
   const getToken = async () => {
+    const target = cluster;
     setTokenBusy(true);
     try {
-      setToken(await api.dashboardToken(cluster));
+      const t = await api.dashboardToken(target);
+      if (activeClusterRef.current === target) setToken(t);
     } catch (e) {
-      toast.error("Could not get the dashboard token", String(e));
+      if (activeClusterRef.current === target) {
+        toast.error("Could not get the dashboard token", String(e));
+      }
     } finally {
-      setTokenBusy(false);
+      if (activeClusterRef.current === target) setTokenBusy(false);
     }
   };
 
@@ -165,20 +193,23 @@ export const AddonsPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
   };
 
   const openDashboard = async () => {
+    const target = cluster;
     setOpening(true);
     try {
-      const forwards = await api.listPortForwards(cluster);
+      const forwards = await api.listPortForwards(target);
+      if (activeClusterRef.current !== target) return;
       const existing = forwards.find(
         (f) =>
           f.kind === "svc" &&
           f.name === DASHBOARD_SERVICE &&
           f.namespace === DASHBOARD_NAMESPACE &&
+          (f.status === "active" || f.status === "starting" || f.status === "reconnecting") &&
           f.url
       );
       const info =
         existing ??
         (await api.startPortForward({
-          cluster,
+          cluster: target,
           namespace: DASHBOARD_NAMESPACE,
           kind: "svc",
           name: DASHBOARD_SERVICE,
@@ -186,11 +217,14 @@ export const AddonsPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
           localPort: 0,
           autoStart: false,
         }));
-      await open(toHttpsUrl(info.url));
+      if (activeClusterRef.current !== target) return;
+      await openExternalUrl(toHttpsUrl(info.url));
     } catch (e) {
-      toast.error("Could not open the dashboard", String(e));
+      if (activeClusterRef.current === target) {
+        toast.error("Could not open the dashboard", String(e));
+      }
     } finally {
-      setOpening(false);
+      if (activeClusterRef.current === target) setOpening(false);
     }
   };
 

@@ -52,7 +52,11 @@ fn quote_exec(path: &Path) -> String {
     if !raw.contains([' ', '\t', '"', '\'', '\\', '$', '`']) {
         return raw.into_owned();
     }
-    let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = raw
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('`', "\\`");
     format!("\"{escaped}\"")
 }
 
@@ -60,6 +64,8 @@ fn quote_exec(path: &Path) -> String {
 /// call on every save and on every launch (a restored/cleaned config dir
 /// must not silently lose the login entry).
 pub fn apply(enabled: bool, start_minimized: bool) -> std::io::Result<()> {
+    use std::io::Write;
+
     let Some(path) = entry_path() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -80,7 +86,23 @@ pub fn apply(enabled: bool, start_minimized: bool) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let exec = std::env::current_exe()?;
-    std::fs::write(&path, entry_contents(&exec, start_minimized))
+    let body = entry_contents(&exec, start_minimized);
+    let tmp = path.with_extension(format!("desktop.{}.tmp", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// `apply` for a loaded config; keeps the two call sites (save + launch) in
@@ -115,5 +137,14 @@ mod tests {
     fn exec_path_with_spaces_is_quoted() {
         let exec = Path::new("/home/u/My Apps/hsx2dock");
         assert!(entry_contents(exec, false).contains("Exec=\"/home/u/My Apps/hsx2dock\"\n"));
+    }
+
+    #[test]
+    fn exec_path_escapes_dollar_and_backtick() {
+        let exec = Path::new("/home/u/$dir/`bin`/hsx2dock");
+        assert_eq!(
+            quote_exec(exec),
+            "\"/home/u/\\$dir/\\`bin\\`/hsx2dock\""
+        );
     }
 }

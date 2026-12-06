@@ -117,7 +117,10 @@ static MCP_LISTENER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(crate) async fn apply_mcp_enabled(state: &Arc<AppState>, enabled: bool) -> Result<(), String> {
     let _listener = MCP_LISTENER.lock().await;
     if !enabled {
-        *state.mcp_server.write().await = None;
+        let prev = state.mcp_server.write().await.take();
+        if let Some(server) = prev {
+            server.stop().await;
+        }
         return Ok(());
     }
 
@@ -130,7 +133,10 @@ pub(crate) async fn apply_mcp_enabled(state: &Arc<AppState>, enabled: bool) -> R
             return Ok(());
         }
     }
-    *state.mcp_server.write().await = None;
+    let prev = state.mcp_server.write().await.take();
+    if let Some(server) = prev {
+        server.stop().await;
+    }
     let server = http::start(Arc::clone(state), token, port).await?;
     tracing::info!("MCP HTTP listening on {}", server.url());
     *state.mcp_server.write().await = Some(server);
@@ -148,8 +154,9 @@ pub(crate) async fn reconcile_http_server(state: &Arc<AppState>) -> Result<(), S
     };
 
     if !enabled {
-        let mut server = state.mcp_server.write().await;
-        if server.take().is_some() {
+        let server = state.mcp_server.write().await.take();
+        if let Some(server) = server {
+            server.stop().await;
             tracing::info!("MCP HTTP server stopped: disabled in config");
         }
         return Ok(());
@@ -180,10 +187,13 @@ pub(crate) async fn save_mcp_settings(
     // swaps in (keeping autostart, the shim and engine caps in step). A failed
     // save leaves memory, the file and the listener as they were — nothing to
     // roll back.
-    let mut next = state.config.read().await.clone();
-    next.mcp_enabled = enabled;
-    next.mcp_port = port;
-    crate::commands::system::save_app_config_core(state, next).await?;
+    state
+        .update_config(|next| {
+            next.mcp_enabled = enabled;
+            next.mcp_port = port;
+            Ok(())
+        })
+        .await?;
     apply_mcp_enabled(state, enabled).await
 }
 
@@ -225,20 +235,45 @@ pub async fn mcp_set_read_only(
 #[tauri::command]
 pub async fn mcp_rotate_token(state: State<'_, Arc<AppState>>) -> Result<McpStatus, String> {
     let _listener = MCP_LISTENER.lock().await;
-    let was_running = state.mcp_server.read().await.is_some();
-    *state.mcp_server.write().await = None;
+    let prev_token = http::read_token().await.ok().flatten();
+    let port = state.config.read().await.mcp_port;
+    let prev_server = state.mcp_server.write().await.take();
+    let was_running = prev_server.is_some();
+    if let Some(server) = prev_server {
+        server.stop().await;
+    }
 
     let token = http::generate_token();
     let path = AppConfig::config_dir()
         .ok_or("Could not locate the app config directory")?
         .join("mcp.json");
-    http::write_token(&path, &token).await?;
+    if let Err(e) = http::write_token(&path, &token).await {
+        if was_running {
+            if let Some(old_tok) = prev_token {
+                if let Ok(restored) = http::start(state.inner().clone(), old_tok, port).await {
+                    *state.mcp_server.write().await = Some(restored);
+                }
+            }
+        }
+        return Err(e);
+    }
 
     if was_running {
-        let port = state.config.read().await.mcp_port;
-        let server = http::start(state.inner().clone(), token, port).await?;
-        tracing::info!("MCP HTTP restarted on {}", server.url());
-        *state.mcp_server.write().await = Some(server);
+        match http::start(state.inner().clone(), token, port).await {
+            Ok(server) => {
+                tracing::info!("MCP HTTP restarted on {}", server.url());
+                *state.mcp_server.write().await = Some(server);
+            }
+            Err(e) => {
+                if let Some(old_tok) = prev_token {
+                    let _ = http::write_token(&path, &old_tok).await;
+                    if let Ok(restored) = http::start(state.inner().clone(), old_tok, port).await {
+                        *state.mcp_server.write().await = Some(restored);
+                    }
+                }
+                return Err(e);
+            }
+        }
     }
 
     let config = state.config.read().await.clone();
@@ -302,7 +337,7 @@ pub struct McpPromptArgInfo {
 #[tauri::command]
 pub async fn mcp_catalogue() -> Result<Vec<McpToolInfo>, String> {
     Ok(crate::mcp::tools::catalogue()
-        .into_iter()
+        .iter()
         .map(|t| McpToolInfo {
             name: t.name,
             title: t.title,

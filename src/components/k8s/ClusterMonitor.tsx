@@ -32,6 +32,7 @@ import {
   X,
 } from "lucide-react";
 import { Button } from "../ui/Button";
+import { ModalShell } from "../ui/ModalShell";
 import { useModal } from "../ui/ModalContext";
 import { useToast } from "../ui/Toast";
 import { InteractiveTerminal } from "../terminal/InteractiveTerminal";
@@ -67,7 +68,7 @@ import type {
   MetricsServerStatus,
 } from "../../types";
 
-type MonitorTab =
+export type MonitorTab =
   | "overview"
   | "nodes"
   | "podlist"
@@ -164,7 +165,7 @@ function StatTile({
     indigo: "text-indigo-300",
   } as const;
   return (
-    <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 px-4 py-3">
+    <div className="rounded-none border border-zinc-800/80 bg-zinc-900/60 px-4 py-3">
       <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-zinc-500">
         <Icon className="h-3 w-3" />
         {label}
@@ -188,7 +189,9 @@ export const ClusterMonitor: React.FC<{
    * just because metrics-server has not answered yet.
    */
   clusterStats?: KindCluster | null;
-}> = ({ cluster, clusterStats }) => {
+  initialTab?: MonitorTab;
+  onClusterChanged?: () => void;
+}> = ({ cluster, clusterStats, initialTab, onClusterChanged }) => {
   const toast = useToast();
   // Ad-hoc refreshes (after an action, "Refresh now") resolve whenever kubectl
   // answers; by then the user may have switched clusters. `forCluster` drops a
@@ -203,7 +206,8 @@ export const ClusterMonitor: React.FC<{
       };
     };
   const logsSeq = useRef(0);
-  const [tab, setTab] = useState<MonitorTab>("overview");
+  const [tab, setTab] = useState<MonitorTab>(initialTab ?? "overview");
+  const [childRefreshKey, setChildRefreshKey] = useState(0);
   const [summary, setSummary] = useState<K8sClusterSummary | null>(null);
   const [nodes, setNodes] = useState<K8sNodeInfo[]>([]);
   const [pods, setPods] = useState<K8sPodInfo[]>([]);
@@ -262,7 +266,7 @@ export const ClusterMonitor: React.FC<{
   const [scaleFor, setScaleFor] = useState<
     { kind: string; ns: string; name: string; current: number } | null
   >(null);
-  const [scaleValue, setScaleValue] = useState(1);
+  const [scaleValue, setScaleValue] = useState("1");
 
   // Resource YAML / events viewers + pod terminal.
   const [yamlFor, setYamlFor] = useState<
@@ -305,7 +309,15 @@ export const ClusterMonitor: React.FC<{
   const [podForwardBusy, setPodForwardBusy] = useState<string | null>(null);
 
   useEffect(() => {
-    setTab("overview");
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    logsSeq.current += 1;
+    workloadOpsRef.current.clear();
+    setWorkloadOps(new Set());
+    setTab(initialTab ?? "overview");
+    setChildRefreshKey(0);
     setSummary(null);
     setNodes([]);
     setPods([]);
@@ -319,21 +331,36 @@ export const ClusterMonitor: React.FC<{
     setNamespaceList([]);
     setLogsFor(null);
     setLogsText("");
+    setLogsLoading(false);
+    setLogsError(null);
     setScaleFor(null);
+    setScaleValue("1");
     setMetrics(null);
     setMonitorError(null);
     setNsFilter("all");
     setPodSearch("");
+    setInstallingMs(false);
     setYamlFor(null);
+    setYamlText("");
+    setYamlLoading(false);
+    setYamlError(null);
+    setYamlReload(0);
     setEventsFor(null);
+    setEventsList([]);
+    setEventsLoading(false);
+    setEventsError(null);
     setTerminalFor(null);
+    setTerminalBusy(null);
     setMsStatus(null);
     setNodeBusy(null);
+    setAddingWorker(false);
+    setWorkerLine(null);
     setApplyFor(null);
     setSelectorLogsFor(null);
     setKubeShellOpen(false);
     setForwardFor(null);
     setPodForwardBusy(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cluster]);
 
   // A stopped cluster has nothing to query: every tick would spend three
@@ -579,14 +606,16 @@ export const ClusterMonitor: React.FC<{
   }, [nodes]);
 
   const installMetricsServer = async () => {
+    const owner = cluster;
     try {
       setInstallingMs(true);
       // The command applies the manifest, patches --kubelet-insecure-tls,
       // waits for the rollout and for `kubectl top` — up to ~4 minutes.
-      const status = await api.installMetricsServer(cluster);
+      const status = await api.installMetricsServer(owner);
+      if (clusterRef.current !== owner) return;
       setMsStatus(status);
       // Fresh usage numbers as soon as the API answers.
-      api.getClusterMetrics(cluster).then(forCluster(setMetrics)).catch(() => {});
+      api.getClusterMetrics(owner).then(forCluster(setMetrics)).catch(() => {});
       if (status.top_works) {
         toast.success(
           "metrics-server ready",
@@ -602,9 +631,13 @@ export const ClusterMonitor: React.FC<{
         toast.error("Install incomplete", status.message ?? "Check the pod list in kube-system.");
       }
     } catch (e) {
-      toast.error("Install failed", String(e));
+      if (clusterRef.current === owner) {
+        toast.error("Install failed", String(e));
+      }
     } finally {
-      setInstallingMs(false);
+      if (clusterRef.current === owner) {
+        setInstallingMs(false);
+      }
     }
   };
 
@@ -664,9 +697,11 @@ export const ClusterMonitor: React.FC<{
    */
   const openPodTerminal = async (ns: string, name: string) => {
     if (terminalBusy) return;
+    const owner = cluster;
     try {
       setTerminalBusy(`${ns}/${name}`);
-      const shell = await api.detectPodShell(cluster, ns, name);
+      const shell = await api.detectPodShell(owner, ns, name);
+      if (clusterRef.current !== owner) return;
       if (shell) {
         setTerminalFor({ ns, name, shell, mode: "shell" });
         return;
@@ -676,11 +711,16 @@ export const ClusterMonitor: React.FC<{
         "No shell in this image",
         "info"
       );
+      if (clusterRef.current !== owner) return;
       if (useDebug) setTerminalFor({ ns, name, shell: "/bin/sh", mode: "debug" });
     } catch (e) {
-      toast.error("Terminal unavailable", String(e));
+      if (clusterRef.current === owner) {
+        toast.error("Terminal unavailable", String(e));
+      }
     } finally {
-      setTerminalBusy(null);
+      if (clusterRef.current === owner) {
+        setTerminalBusy(null);
+      }
     }
   };
 
@@ -732,6 +772,7 @@ export const ClusterMonitor: React.FC<{
 
   /** Opens a port-forward on one service port; asks first when there are several. */
   const forwardService = async (s: K8sServiceInfo) => {
+    const owner = cluster;
     const ports = servicePorts(s.ports);
     if (ports.length === 0) {
       toast.info("No ports", `${s.namespace}/${s.name} exposes no ports.`);
@@ -745,26 +786,35 @@ export const ClusterMonitor: React.FC<{
         "Forward service",
         "info"
       );
-      if (pick === null) return;
+      if (clusterRef.current !== owner || pick === null) return;
       port = Number(pick);
     }
-    setForwardFor({ kind: "svc", ns: s.namespace, name: s.name, port });
+    if (clusterRef.current === owner) {
+      setForwardFor({ kind: "svc", ns: s.namespace, name: s.name, port });
+    }
   };
 
   /** Reads the pod's container ports from its YAML, then opens a port-forward. */
   const forwardPod = async (p: K8sPodInfo) => {
     if (podForwardBusy) return;
+    const owner = cluster;
     setPodForwardBusy(`${p.namespace}/${p.name}`);
     let ports: ContainerPort[] = [];
     try {
-      const yaml = await api.getResourceYaml(cluster, "pod", p.namespace, p.name);
+      const yaml = await api.getResourceYaml(owner, "pod", p.namespace, p.name);
+      if (clusterRef.current !== owner) return;
       ports = parsePodContainerPorts(yaml);
     } catch (e) {
-      toast.error("Forward failed", String(e));
+      if (clusterRef.current === owner) {
+        toast.error("Forward failed", String(e));
+      }
       return;
     } finally {
-      setPodForwardBusy(null);
+      if (clusterRef.current === owner) {
+        setPodForwardBusy(null);
+      }
     }
+    if (clusterRef.current !== owner) return;
     if (ports.length === 0) {
       toast.info("No container ports", `${p.name} declares no containerPort.`);
       return;
@@ -780,25 +830,31 @@ export const ClusterMonitor: React.FC<{
         "Forward pod",
         "info"
       );
-      if (pick === null) return;
+      if (clusterRef.current !== owner || pick === null) return;
       chosen = ports[Number(pick)];
     }
-    setForwardFor({ kind: "pod", ns: p.namespace, name: p.name, port: chosen.port });
+    if (clusterRef.current === owner) {
+      setForwardFor({ kind: "pod", ns: p.namespace, name: p.name, port: chosen.port });
+    }
   };
 
   const handleDeletePod = async (p: K8sPodInfo) => {
+    const owner = cluster;
     const ok = await modal.showConfirm(
       `Delete pod '${p.name}' in ${p.namespace}? Its controller will recreate it.`,
       "Delete Pod",
       "danger"
     );
-    if (!ok) return;
+    if (!ok || clusterRef.current !== owner) return;
     try {
-      await api.deletePod(cluster, p.namespace, p.name);
+      await api.deletePod(owner, p.namespace, p.name);
+      if (clusterRef.current !== owner) return;
       toast.success("Pod deleted", `${p.namespace}/${p.name}`);
-      api.getClusterPods(cluster).then(forCluster(setPods)).catch(() => {});
+      api.getClusterPods(owner).then(forCluster(setPods)).catch(() => {});
     } catch (e) {
-      toast.error("Delete failed", String(e));
+      if (clusterRef.current === owner) {
+        toast.error("Delete failed", String(e));
+      }
     }
   };
 
@@ -808,98 +864,130 @@ export const ClusterMonitor: React.FC<{
     name: string,
     label: string
   ) => {
+    const owner = cluster;
     const target = ns ? `${ns}/${name}` : name;
     const ok = await modal.showConfirm(
       `Delete ${label} '${target}'?`,
       `Delete ${label}`,
       "danger"
     );
-    if (!ok) return;
+    if (!ok || clusterRef.current !== owner) return;
     try {
-      await api.deleteK8sResource(cluster, kind, ns, name);
+      await api.deleteK8sResource(owner, kind, ns, name);
+      if (clusterRef.current !== owner) return;
       toast.success(`${label} deleted`, target);
       slowRefresh();
     } catch (e) {
-      toast.error("Delete failed", String(e));
+      if (clusterRef.current === owner) {
+        toast.error("Delete failed", String(e));
+      }
     }
   };
 
   const handleRestart = async (w: K8sWorkloadInfo) => {
+    const owner = cluster;
     const key = workloadKey(w.kind, w.namespace, w.name);
     if (!claimWorkload(key)) return;
     try {
-      await api.restartWorkload(cluster, w.kind.toLowerCase(), w.namespace, w.name);
-      toast.success("Rolling restart started", `${w.kind} ${w.namespace}/${w.name}`);
+      await api.restartWorkload(owner, w.kind.toLowerCase(), w.namespace, w.name);
+      if (clusterRef.current === owner) {
+        toast.success("Rolling restart started", `${w.kind} ${w.namespace}/${w.name}`);
+      }
     } catch (e) {
-      toast.error("Restart failed", String(e));
+      if (clusterRef.current === owner) {
+        toast.error("Restart failed", String(e));
+      }
     } finally {
-      releaseWorkload(key);
+      if (clusterRef.current === owner) {
+        releaseWorkload(key);
+      }
     }
   };
 
   const handleScaleSubmit = async () => {
     if (!scaleFor) return;
-    const key = workloadKey(scaleFor.kind, scaleFor.ns, scaleFor.name);
+    const parsed = Number(scaleValue);
+    if (scaleValue.trim() === "" || !Number.isInteger(parsed) || parsed < 0) {
+      toast.error("Invalid replica count", "Enter a non-negative whole number.");
+      return;
+    }
+    const owner = cluster;
+    const target = scaleFor;
+    const key = workloadKey(target.kind, target.ns, target.name);
     if (!claimWorkload(key)) return;
     try {
       await api.scaleWorkload(
-        cluster,
-        scaleFor.kind.toLowerCase(),
-        scaleFor.ns,
-        scaleFor.name,
-        Math.max(0, scaleValue)
+        owner,
+        target.kind.toLowerCase(),
+        target.ns,
+        target.name,
+        parsed
       );
-      toast.success(
-        "Scaled",
-        `${scaleFor.name} → ${Math.max(0, scaleValue)} replica(s)`
-      );
+      if (clusterRef.current !== owner) return;
+      toast.success("Scaled", `${target.name} → ${parsed} replica(s)`);
       setScaleFor(null);
-      api.getClusterWorkloads(cluster).then(forCluster(setWorkloads)).catch(() => {});
+      api.getClusterWorkloads(owner).then(forCluster(setWorkloads)).catch(() => {});
     } catch (e) {
-      toast.error("Scale failed", String(e));
+      if (clusterRef.current === owner) {
+        toast.error("Scale failed", String(e));
+      }
     } finally {
-      releaseWorkload(key);
+      if (clusterRef.current === owner) {
+        releaseWorkload(key);
+      }
     }
   };
 
   // Kubernetes spells this `spec.unschedulable`; the UI uses the familiar
   // Cordon/Uncordon wording so it matches what `kubectl cordon` reports.
   const handleToggleCordon = async (n: K8sNodeInfo) => {
-    if (nodeBusy) return;
+    if (nodeBusy || addingWorker) return;
+    const owner = cluster;
     const cordon = !n.unschedulable;
     setNodeBusy(n.name);
     try {
-      await api.setNodeSchedulable(cluster, n.name, !cordon);
+      await api.setNodeSchedulable(owner, n.name, !cordon);
+      if (clusterRef.current !== owner) return;
       toast.success(cordon ? "Node cordoned" : "Node uncordoned", n.name);
-      api.getClusterNodes(cluster).then(forCluster(setNodes)).catch(() => {});
+      api.getClusterNodes(owner).then(forCluster(setNodes)).catch(() => {});
     } catch (e) {
-      toast.error(cordon ? "Cordon failed" : "Uncordon failed", String(e));
+      if (clusterRef.current === owner) {
+        toast.error(cordon ? "Cordon failed" : "Uncordon failed", String(e));
+      }
     } finally {
-      setNodeBusy(null);
+      if (clusterRef.current === owner) {
+        setNodeBusy(null);
+      }
     }
   };
 
   const handleDrain = async (n: K8sNodeInfo) => {
-    if (nodeBusy) return;
+    if (nodeBusy || addingWorker) return;
+    const owner = cluster;
     const ok = await modal.showConfirm(
       `Drain '${n.name}'? Its pods are evicted, then the node is cordoned so nothing new is scheduled.`,
       "Drain Node",
       "danger"
     );
-    if (!ok) return;
+    if (!ok || clusterRef.current !== owner) return;
     setNodeBusy(n.name);
     try {
-      const out = await api.drainNode(cluster, n.name);
+      const out = await api.drainNode(owner, n.name);
+      if (clusterRef.current !== owner) return;
       toast.success("Node drained", n.name);
       // kubectl warns about unmanaged pods on stderr; keep that visible in the
       // dev console without turning a completed drain into an error toast.
       if (out.trim()) console.info("drain:", out.trim());
-      api.getClusterNodes(cluster).then(forCluster(setNodes)).catch(() => {});
-      api.getClusterPods(cluster).then(forCluster(setPods)).catch(() => {});
+      api.getClusterNodes(owner).then(forCluster(setNodes)).catch(() => {});
+      api.getClusterPods(owner).then(forCluster(setPods)).catch(() => {});
     } catch (e) {
-      toast.error("Drain failed", String(e));
+      if (clusterRef.current === owner) {
+        toast.error("Drain failed", String(e));
+      }
     } finally {
-      setNodeBusy(null);
+      if (clusterRef.current === owner) {
+        setNodeBusy(null);
+      }
     }
   };
 
@@ -920,63 +1008,82 @@ export const ClusterMonitor: React.FC<{
 
   const handleAddWorker = async () => {
     if (addingWorker || nodeBusy) return;
+    const owner = cluster;
     setAddingWorker(true);
-    setWorkerLine(`Adding a worker to ${cluster}…`);
+    setWorkerLine(`Adding a worker to ${owner}…`);
     try {
-      const node = await api.addClusterWorker(cluster);
+      const node = await api.addClusterWorker(owner);
+      if (clusterRef.current !== owner) return;
       toast.success("Worker added", node);
       refreshNodes();
+      onClusterChanged?.();
     } catch (e) {
-      toast.error("Add worker failed", String(e));
+      if (clusterRef.current === owner) {
+        toast.error("Add worker failed", String(e));
+      }
     } finally {
-      setAddingWorker(false);
-      setWorkerLine(null);
+      if (clusterRef.current === owner) {
+        setAddingWorker(false);
+        setWorkerLine(null);
+      }
     }
   };
 
   const handleRemoveNode = async (n: K8sNodeInfo) => {
     if (nodeBusy || addingWorker) return;
+    const owner = cluster;
     const ok = await modal.showConfirm(
       `Remove worker '${n.name}'? Its pods are evicted and rescheduled onto the other nodes, then the node container is deleted.`,
       "Remove Worker Node",
       "danger"
     );
-    if (!ok) return;
+    if (!ok || clusterRef.current !== owner) return;
     setNodeBusy(n.name);
     try {
-      await api.removeClusterNode(cluster, n.name);
+      await api.removeClusterNode(owner, n.name);
+      if (clusterRef.current !== owner) return;
       toast.success("Worker removed", n.name);
       refreshNodes();
-      api.getClusterPods(cluster).then(forCluster(setPods)).catch(() => {});
+      api.getClusterPods(owner).then(forCluster(setPods)).catch(() => {});
+      onClusterChanged?.();
     } catch (e) {
-      toast.error("Remove failed", String(e));
+      if (clusterRef.current === owner) {
+        toast.error("Remove failed", String(e));
+      }
     } finally {
-      setNodeBusy(null);
+      if (clusterRef.current === owner) {
+        setNodeBusy(null);
+      }
     }
   };
 
   const handleCreateNamespace = async () => {
+    const owner = cluster;
     const input = await modal.showPrompt(
       "Namespace name (DNS-1123 label: lowercase letters, digits and dashes)",
       "",
       "Create Namespace"
     );
-    if (input === null) return;
+    if (input === null || clusterRef.current !== owner) return;
     const name = input.trim();
     if (!/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(name) || name.length > 63) {
       toast.error("Invalid name", "Use lowercase letters, digits and dashes.");
       return;
     }
     try {
-      await api.createNamespace(cluster, name);
+      await api.createNamespace(owner, name);
+      if (clusterRef.current !== owner) return;
       toast.success("Namespace created", name);
-      api.getClusterNamespaces(cluster).then(forCluster(setNamespaceList)).catch(() => {});
+      api.getClusterNamespaces(owner).then(forCluster(setNamespaceList)).catch(() => {});
     } catch (e) {
-      toast.error("Create failed", String(e));
+      if (clusterRef.current === owner) {
+        toast.error("Create failed", String(e));
+      }
     }
   };
 
   const handleDeleteNamespace = async (n: K8sNamespaceInfo) => {
+    const owner = cluster;
     // Deleting a namespace cascades to everything inside it, so this prompt
     // spells that out instead of reusing the generic resource wording.
     const ok = await modal.showConfirm(
@@ -984,28 +1091,64 @@ export const ClusterMonitor: React.FC<{
       "Delete Namespace",
       "danger"
     );
-    if (!ok) return;
+    if (!ok || clusterRef.current !== owner) return;
     try {
-      await api.deleteK8sResource(cluster, "namespace", null, n.name);
+      await api.deleteK8sResource(owner, "namespace", null, n.name);
+      if (clusterRef.current !== owner) return;
       toast.success("Namespace deleted", n.name);
+      if (nsFilter === n.name) setNsFilter("all");
       slowRefresh();
     } catch (e) {
-      toast.error("Delete failed", String(e));
+      if (clusterRef.current === owner) {
+        toast.error("Delete failed", String(e));
+      }
+    }
+  };
+
+  const refreshActiveTabData = (activeTab: MonitorTab, includePods = true) => {
+    if (activeTab === "overview") {
+      api.getClusterNodes(cluster).then(forCluster(setNodes)).catch(() => {});
+      api.getClusterEvents(cluster).then(forCluster(setEvents)).catch(() => {});
+    } else if (activeTab === "nodes") {
+      api.getClusterNodes(cluster).then(forCluster(setNodes)).catch(() => {});
+    } else if (activeTab === "podlist") {
+      if (includePods) api.getClusterPods(cluster).then(forCluster(setPods)).catch(() => {});
+    } else if (activeTab === "workloads") {
+      api.getClusterWorkloads(cluster).then(forCluster(setWorkloads)).catch(() => {});
+    } else if (activeTab === "services") {
+      api.getClusterServices(cluster).then(forCluster(setServices)).catch(() => {});
+      api.getClusterIngresses(cluster).then(forCluster(setIngresses)).catch(() => {});
+      setChildRefreshKey((k) => k + 1);
+    } else if (activeTab === "config") {
+      api.getClusterConfigResources(cluster).then(forCluster(setConfigs)).catch(() => {});
+    } else if (activeTab === "pvcs") {
+      api.getClusterPvcs(cluster).then(forCluster(setPvcs)).catch(() => {});
+      api.getClusterPvs(cluster).then(forCluster(setPvs)).catch(() => {});
+    } else if (activeTab === "namespaces") {
+      api.getClusterNamespaces(cluster).then(forCluster(setNamespaceList)).catch(() => {});
+    } else if (activeTab === "events") {
+      api.getClusterEvents(cluster).then(forCluster(setEvents)).catch(() => {});
+    } else {
+      setChildRefreshKey((k) => k + 1);
     }
   };
 
   const slowRefresh = () => {
-    api.getClusterNodes(cluster).then(forCluster(setNodes)).catch(() => {});
-    api.getClusterEvents(cluster).then(forCluster(setEvents)).catch(() => {});
-    api.getClusterWorkloads(cluster).then(forCluster(setWorkloads)).catch(() => {});
-    api.getClusterServices(cluster).then(forCluster(setServices)).catch(() => {});
-    api.getClusterConfigResources(cluster).then(forCluster(setConfigs)).catch(() => {});
-    api.getClusterPvcs(cluster).then(forCluster(setPvcs)).catch(() => {});
-    api.getClusterIngresses(cluster).then(forCluster(setIngresses)).catch(() => {});
-    api.getClusterPvs(cluster).then(forCluster(setPvs)).catch(() => {});
-    api.getClusterNamespaces(cluster).then(forCluster(setNamespaceList)).catch(() => {});
-    api.getClusterPods(cluster).then(forCluster(setPods)).catch(() => {});
+    refreshActiveTabData(tab, true);
     api.getClusterSummary(cluster).then(forCluster(setSummary)).catch(() => {});
+  };
+
+  const refreshNow = () => {
+    api
+      .getClusterSummary(cluster)
+      .then(forCluster((s) => {
+        setSummary(s);
+        setMonitorError(null);
+      }))
+      .catch(forCluster((e) => setMonitorError(String(e))));
+    api.getClusterPods(cluster).then(forCluster(setPods)).catch(() => {});
+    api.getClusterMetrics(cluster).then(forCluster(setMetrics)).catch(() => {});
+    refreshActiveTabData(tab, false);
   };
 
   const cpuPct = totalCpuCap > 0 ? (totalCpuUsed / totalCpuCap) * 100 : 0;
@@ -1033,7 +1176,7 @@ export const ClusterMonitor: React.FC<{
       : null;
 
   return (
-    <section className="rounded-2xl border border-zinc-800/80 bg-zinc-900/40 overflow-hidden">
+    <section className="rounded-none border border-zinc-800/80 bg-zinc-900/40 overflow-hidden">
       {/* Header: title + live chip + refresh info */}
       <div className="flex items-center gap-3 px-5 py-3 border-b border-zinc-800/80">
         <Hexagon className="h-4 w-4 text-indigo-400" />
@@ -1055,7 +1198,7 @@ export const ClusterMonitor: React.FC<{
               variant="outline"
               size="sm"
               title="Apply a YAML manifest to this cluster"
-              className="h-7 gap-1.5 px-2.5 text-[11px]"
+              className="h-7 gap-1.5 rounded-none px-2.5 text-[11px]"
               onClick={() => setApplyFor({ tab: "yaml" })}
             >
               <FileCode2 className="h-3.5 w-3.5" />
@@ -1065,7 +1208,7 @@ export const ClusterMonitor: React.FC<{
               variant="outline"
               size="sm"
               title="Generate a Deployment and Service and apply them"
-              className="h-7 gap-1.5 px-2.5 text-[11px]"
+              className="h-7 gap-1.5 rounded-none px-2.5 text-[11px]"
               onClick={() => setApplyFor({ tab: "quick" })}
             >
               <Plus className="h-3.5 w-3.5" />
@@ -1075,25 +1218,25 @@ export const ClusterMonitor: React.FC<{
               variant="outline"
               size="sm"
               title="Open a shell in the control-plane node with kubectl ready"
-              className="h-7 gap-1.5 px-2.5 text-[11px]"
+              className="h-7 gap-1.5 rounded-none px-2.5 text-[11px]"
               onClick={() => setKubeShellOpen(true)}
             >
               <Terminal className="h-3.5 w-3.5" />
               kubectl shell
             </Button>
           </div>
-          <span>auto-refresh 6s</span>
+          <span>auto-refresh 12s</span>
         </div>
       </div>
 
       {monitorError && (
-        <div className="mx-5 mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+        <div className="mx-5 mt-3 rounded-none border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
           Cannot reach the cluster API: {monitorError}
         </div>
       )}
 
       {summary?.errors && summary.errors.length > 0 && (
-        <div className="mx-5 mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+        <div className="mx-5 mt-3 rounded-none border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
           <span className="font-semibold">Partial data:</span>{" "}
           {summary.errors.join(" · ")}
         </div>
@@ -1105,7 +1248,7 @@ export const ClusterMonitor: React.FC<{
           <button
             key={id}
             onClick={() => setTab(id)}
-            className={`flex shrink-0 whitespace-nowrap items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-t-lg transition-colors ${
+            className={`flex shrink-0 whitespace-nowrap items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-none transition-colors ${
               tab === id
                 ? "text-white border-b-2 border-indigo-400 bg-zinc-800/40"
                 : "text-zinc-400 hover:text-zinc-200"
@@ -1131,7 +1274,7 @@ export const ClusterMonitor: React.FC<{
             onChange={(e) => setNsFilter(e.target.value)}
             title="Filter by namespace"
             aria-label="Filter by namespace"
-            className="ml-auto mb-1 h-7 max-w-52 rounded-lg bg-zinc-950 border border-zinc-800 px-2 text-[11px] text-zinc-200 focus:outline-none focus:border-indigo-500"
+            className="ml-auto mb-1 h-7 max-w-52 rounded-none bg-zinc-950 border border-zinc-800 px-2 text-[11px] text-zinc-200 focus:outline-none focus:border-indigo-500"
           >
             <option value="all">All namespaces ({pods.length} pods)</option>
             {namespaces.map((ns) => (
@@ -1183,7 +1326,7 @@ export const ClusterMonitor: React.FC<{
             </div>
 
             {/* Pod phase breakdown */}
-            <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-4">
+            <div className="rounded-none border border-zinc-800/80 bg-zinc-900/60 p-4">
               <div className="flex items-center justify-between mb-3">
                 <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
                   Pod phases
@@ -1214,7 +1357,7 @@ export const ClusterMonitor: React.FC<{
                       onClick={installMetricsServer}
                       disabled={installingMs}
                       title={msStatus.message ?? undefined}
-                      className="flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-300 hover:bg-indigo-500/20 disabled:opacity-60"
+                      className="flex items-center gap-1.5 rounded-none border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-300 hover:bg-indigo-500/20 disabled:opacity-60"
                     >
                       {installingMs ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
@@ -1241,7 +1384,7 @@ export const ClusterMonitor: React.FC<{
                     ["Succeeded", phaseCounts?.Succeeded ?? summary?.podSucceeded, "text-sky-300"],
                   ] as const
                 ).map(([label, count, tone]) => (
-                  <div key={label} className="rounded-lg bg-zinc-950/60 border border-zinc-800/60 px-3 py-2">
+                  <div key={label} className="rounded-none bg-zinc-950/60 border border-zinc-800/60 px-3 py-2">
                     <div className="text-[10px] uppercase tracking-wider text-zinc-500">
                       {label}
                     </div>
@@ -1317,7 +1460,7 @@ export const ClusterMonitor: React.FC<{
                   return (
                 <div
                   key={label}
-                  className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 px-4 py-3"
+                  className="rounded-none border border-zinc-800/80 bg-zinc-900/60 px-4 py-3"
                 >
                   <div className="flex items-center justify-between text-xs">
                     <span className="flex items-center gap-1.5 font-semibold uppercase tracking-wider text-zinc-400">
@@ -1382,7 +1525,7 @@ export const ClusterMonitor: React.FC<{
             </div>
 
             {/* Recent warnings */}
-            <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-4">
+            <div className="rounded-none border border-zinc-800/80 bg-zinc-900/60 p-4">
               <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
                 Recent warnings
               </span>
@@ -1430,7 +1573,7 @@ export const ClusterMonitor: React.FC<{
               Add worker
             </Button>
           </div>
-          <div className="overflow-x-auto rounded-xl border border-zinc-800/80 select-text">
+          <div className="overflow-x-auto rounded-none border border-zinc-800/80 select-text">
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
@@ -1457,7 +1600,7 @@ export const ClusterMonitor: React.FC<{
                       <td className="px-3 py-2 font-mono text-zinc-200">{n.name}</td>
                       <td className="px-3 py-2">
                         <span
-                          className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] ${
+                          className={`inline-flex items-center gap-1 rounded-none border px-1.5 py-0.5 text-[10px] ${
                             n.ready
                               ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                               : "border-rose-500/30 bg-rose-500/10 text-rose-300"
@@ -1508,7 +1651,7 @@ export const ClusterMonitor: React.FC<{
                       <td className="px-3 py-2">
                         <div className="flex items-center justify-end gap-1">
                           {n.unschedulable && (
-                            <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300">
+                            <span className="rounded-none border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300">
                               Cordoned
                             </span>
                           )}
@@ -1516,8 +1659,9 @@ export const ClusterMonitor: React.FC<{
                             variant="ghost"
                             size="icon"
                             title={n.unschedulable ? "Uncordon node" : "Cordon node"}
-                            disabled={nodeBusy === n.name}
+                            disabled={nodeBusy !== null || addingWorker}
                             onClick={() => void handleToggleCordon(n)}
+                            className="rounded-none"
                           >
                             {nodeBusy === n.name ? (
                               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1529,8 +1673,9 @@ export const ClusterMonitor: React.FC<{
                             variant="ghost"
                             size="icon"
                             title="Drain node"
-                            disabled={nodeBusy === n.name}
+                            disabled={nodeBusy !== null || addingWorker}
                             onClick={() => void handleDrain(n)}
+                            className="rounded-none"
                           >
                             <ArrowDownToLine className="h-3.5 w-3.5" />
                           </Button>
@@ -1539,9 +1684,9 @@ export const ClusterMonitor: React.FC<{
                               variant="ghost"
                               size="icon"
                               title="Remove worker node (its pods are evicted first)"
-                              disabled={nodeBusy === n.name || addingWorker}
+                              disabled={nodeBusy !== null || addingWorker}
                               onClick={() => void handleRemoveNode(n)}
-                              className="hover:text-rose-400"
+                              className="rounded-none hover:text-rose-400"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </Button>
@@ -1574,7 +1719,7 @@ export const ClusterMonitor: React.FC<{
                   value={podSearch}
                   onChange={(e) => setPodSearch(e.target.value)}
                   placeholder="Search pods, images, nodes…"
-                  className="h-8 w-64 rounded-lg bg-zinc-950 border border-zinc-800 pl-8 pr-3 text-xs text-white placeholder-zinc-600 focus:outline-none focus:border-indigo-500"
+                  className="h-8 w-64 rounded-none bg-zinc-950 border border-zinc-800 pl-8 pr-3 text-xs text-white placeholder-zinc-600 focus:outline-none focus:border-indigo-500"
                 />
               </div>
               <span className="ml-auto text-[11px] text-zinc-500">
@@ -1582,7 +1727,7 @@ export const ClusterMonitor: React.FC<{
               </span>
             </div>
 
-            <div className="overflow-x-auto rounded-xl border border-zinc-800/80 select-text">
+            <div className="overflow-x-auto rounded-none border border-zinc-800/80 select-text">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
@@ -1615,7 +1760,7 @@ export const ClusterMonitor: React.FC<{
                         </td>
                         <td className="px-3 py-2">
                           <span
-                            className={`inline-flex rounded-md border px-1.5 py-0.5 text-[10px] ${
+                            className={`inline-flex rounded-none border px-1.5 py-0.5 text-[10px] ${
                               phaseBadge[p.phase] ?? "border-zinc-700 text-zinc-400"
                             }`}
                           >
@@ -1739,7 +1884,7 @@ export const ClusterMonitor: React.FC<{
 
         {/* ============ WORKLOADS ============ */}
         {tab === "workloads" && (
-          <div className="overflow-x-auto rounded-xl border border-zinc-800/80 select-text">
+          <div className="overflow-x-auto rounded-none border border-zinc-800/80 select-text">
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
@@ -1782,15 +1927,17 @@ export const ClusterMonitor: React.FC<{
                               variant="ghost"
                               size="icon"
                               title="Scale"
-                              onClick={() =>
+                              disabled={workloadOps.has(workloadKey(w.kind, w.namespace, w.name))}
+                              onClick={() => {
+                                setScaleValue(String(w.desired));
                                 setScaleFor({
                                   kind: w.kind,
                                   ns: w.namespace,
                                   name: w.name,
                                   current: w.desired,
-                                })
-                              }
-                              className="h-6 w-6 text-zinc-400 hover:text-white"
+                                });
+                              }}
+                              className="h-6 w-6 rounded-none text-zinc-400 hover:text-white"
                             >
                               <Activity className="h-3.5 w-3.5" />
                             </Button>
@@ -1895,7 +2042,7 @@ export const ClusterMonitor: React.FC<{
 
         {/* ============ EVENTS ============ */}
         {tab === "events" && (
-          <div className="overflow-x-auto rounded-xl border border-zinc-800/80 select-text">
+          <div className="overflow-x-auto rounded-none border border-zinc-800/80 select-text">
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
@@ -1916,7 +2063,7 @@ export const ClusterMonitor: React.FC<{
                   >
                     <td className="px-3 py-2">
                       <span
-                        className={`inline-flex rounded-md border px-1.5 py-0.5 text-[10px] ${
+                        className={`inline-flex rounded-none border px-1.5 py-0.5 text-[10px] ${
                           e.type === "Warning"
                             ? "border-rose-500/30 bg-rose-500/10 text-rose-300"
                             : "border-zinc-700 text-zinc-400"
@@ -1950,39 +2097,38 @@ export const ClusterMonitor: React.FC<{
         )}
         {/* ============ ADDONS ============ */}
         {tab === "addons" && (
-          <AddonsPanel cluster={cluster} />
+          <AddonsPanel cluster={cluster} refreshKey={childRefreshKey} />
         )}
 
         {/* ============ INGRESS CONTROLLERS ============ */}
         {tab === "ingress" && (
-          <IngressPanel cluster={cluster} onOpenAddons={() => setTab("addons")} />
+          <IngressPanel cluster={cluster} onOpenAddons={() => setTab("addons")} refreshKey={childRefreshKey} />
         )}
 
         {/* ============ HELM ============ */}
         {tab === "helm" && (
-          <HelmPanel key={cluster} cluster={cluster} />
+          <HelmPanel key={cluster} cluster={cluster} refreshKey={childRefreshKey} />
         )}
 
         {/* ============ PORT-FORWARDS ============ */}
         {tab === "forwards" && (
-          <PortForwardPanel cluster={cluster} />
+          <PortForwardPanel cluster={cluster} refreshKey={childRefreshKey} />
         )}
 
         {/* ============ HISTORY ============ */}
         {tab === "history" && (
-          <HistoryPanel cluster={cluster} />
+          <HistoryPanel cluster={cluster} refreshKey={childRefreshKey} />
         )}
 
         {/* ============ ALERTS ============ */}
         {tab === "alerts" && (
-          <AlertsPanel cluster={cluster} />
+          <AlertsPanel cluster={cluster} refreshKey={childRefreshKey} />
         )}
-      </div>
 
         {/* ============ SERVICES ============ */}
         {tab === "services" && (
           <div className="space-y-5">
-          <div className="overflow-x-auto rounded-xl border border-zinc-800/80 select-text">
+          <div className="overflow-x-auto rounded-none border border-zinc-800/80 select-text">
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
@@ -2093,7 +2239,7 @@ export const ClusterMonitor: React.FC<{
               <h3 className="text-xs font-semibold text-zinc-300">Ingresses</h3>
               <span className="text-[11px] text-zinc-500">{filteredIngresses.length}</span>
             </div>
-            <div className="overflow-x-auto rounded-xl border border-zinc-800/80 select-text">
+            <div className="overflow-x-auto rounded-none border border-zinc-800/80 select-text">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
@@ -2125,7 +2271,7 @@ export const ClusterMonitor: React.FC<{
                       <td className="px-3 py-2 font-mono text-zinc-400">{i.address || "—"}</td>
                       <td className="px-3 py-2">
                         <span
-                          className={`inline-flex rounded-md border px-1.5 py-0.5 text-[10px] ${
+                          className={`inline-flex rounded-none border px-1.5 py-0.5 text-[10px] ${
                             i.tls
                               ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                               : "border-zinc-700 text-zinc-500"
@@ -2179,12 +2325,12 @@ export const ClusterMonitor: React.FC<{
 
           <div>
             <h3 className="mb-2 px-1 text-xs font-semibold text-zinc-300">Links</h3>
-            <ServiceLinksPanel cluster={cluster} />
+            <ServiceLinksPanel cluster={cluster} refreshKey={childRefreshKey} />
           </div>
           </div>
         )}
         {tab === "config" && (
-          <div className="overflow-x-auto rounded-xl border border-zinc-800/80 select-text">
+          <div className="overflow-x-auto rounded-none border border-zinc-800/80 select-text">
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
@@ -2206,7 +2352,7 @@ export const ClusterMonitor: React.FC<{
                     <td className="px-3 py-2 font-mono text-zinc-200">{c.name}</td>
                     <td className="px-3 py-2">
                       <span
-                        className={`inline-flex rounded-md border px-1.5 py-0.5 text-[10px] ${
+                        className={`inline-flex rounded-none border px-1.5 py-0.5 text-[10px] ${
                           c.resourceKind === "Secret"
                             ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
                             : "border-zinc-700 text-zinc-400"
@@ -2292,7 +2438,7 @@ export const ClusterMonitor: React.FC<{
         {/* ============ PVCs ============ */}
         {tab === "pvcs" && (
           <div className="space-y-5">
-          <div className="overflow-x-auto rounded-xl border border-zinc-800/80 select-text">
+          <div className="overflow-x-auto rounded-none border border-zinc-800/80 select-text">
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
@@ -2316,7 +2462,7 @@ export const ClusterMonitor: React.FC<{
                     <td className="px-3 py-2 font-mono text-zinc-200">{p.name}</td>
                     <td className="px-3 py-2">
                       <span
-                        className={`inline-flex rounded-md border px-1.5 py-0.5 text-[10px] ${
+                        className={`inline-flex rounded-none border px-1.5 py-0.5 text-[10px] ${
                           p.status === "Bound"
                             ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                             : p.status === "Pending"
@@ -2383,7 +2529,7 @@ export const ClusterMonitor: React.FC<{
               <span className="text-[11px] text-zinc-500">{pvs.length}</span>
               <span className="text-[10px] text-zinc-600">cluster-scoped</span>
             </div>
-            <div className="overflow-x-auto rounded-xl border border-zinc-800/80 select-text">
+            <div className="overflow-x-auto rounded-none border border-zinc-800/80 select-text">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
@@ -2410,7 +2556,7 @@ export const ClusterMonitor: React.FC<{
                       <td className="px-3 py-2 text-zinc-400">{v.reclaimPolicy}</td>
                       <td className="px-3 py-2">
                         <span
-                          className={`inline-flex rounded-md border px-1.5 py-0.5 text-[10px] ${
+                          className={`inline-flex rounded-none border px-1.5 py-0.5 text-[10px] ${
                             v.status === "Bound"
                               ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                               : v.status === "Available"
@@ -2485,7 +2631,7 @@ export const ClusterMonitor: React.FC<{
                 Create namespace
               </Button>
             </div>
-            <div className="overflow-x-auto rounded-xl border border-zinc-800/80 select-text">
+            <div className="overflow-x-auto rounded-none border border-zinc-800/80 select-text">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="border-b border-zinc-800 bg-zinc-900/80 text-left text-[10px] uppercase tracking-wider text-zinc-500">
@@ -2508,7 +2654,7 @@ export const ClusterMonitor: React.FC<{
                         <td className="px-3 py-2 font-mono text-zinc-200">{n.name}</td>
                         <td className="px-3 py-2">
                           <span
-                            className={`inline-flex rounded-md border px-1.5 py-0.5 text-[10px] ${
+                            className={`inline-flex rounded-none border px-1.5 py-0.5 text-[10px] ${
                               n.status === "Active"
                                 ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                                 : "border-amber-500/30 bg-amber-500/10 text-amber-300"
@@ -2563,10 +2709,21 @@ export const ClusterMonitor: React.FC<{
             </div>
           </div>
         )}
+      </div>
+
       {/* Pod logs modal */}
-      {logsFor && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="flex w-[80vw] h-[90vh] flex-col rounded-2xl border border-zinc-800 bg-zinc-900 shadow-2xl">
+      <ModalShell
+        open={logsFor !== null}
+        onClose={() => setLogsFor(null)}
+        ariaLabel={
+          logsFor
+            ? `${logsFor.workloadKind ? `${logsFor.workloadKind}/` : ""}${logsFor.ns}/${logsFor.name} logs`
+            : "Pod logs"
+        }
+        className="flex w-[80vw] h-[90vh] flex-col rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
+      >
+        {logsFor && (
+          <>
             <div className="flex items-center gap-2 border-b border-zinc-800 px-4 py-3">
               <FileText className="h-4 w-4 text-zinc-400" />
               <span className="text-sm font-semibold text-white">
@@ -2582,7 +2739,7 @@ export const ClusterMonitor: React.FC<{
                   onClick={() =>
                     loadLogs(logsFor.ns, logsFor.name, 300, logsFor.workloadKind)
                   }
-                  className="h-7 w-7 text-zinc-400 hover:text-white"
+                  className="h-7 w-7 rounded-none text-zinc-400 hover:text-white"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${logsLoading ? "animate-spin" : ""}`} />
                 </Button>
@@ -2591,7 +2748,7 @@ export const ClusterMonitor: React.FC<{
                   size="icon"
                   title="Copy logs"
                   onClick={() => navigator.clipboard.writeText(logsText).catch(() => {})}
-                  className="h-7 w-7 text-zinc-400 hover:text-white"
+                  className="h-7 w-7 rounded-none text-zinc-400 hover:text-white"
                 >
                   <Copy className="h-3.5 w-3.5" />
                 </Button>
@@ -2600,7 +2757,7 @@ export const ClusterMonitor: React.FC<{
                   size="icon"
                   title="Close"
                   onClick={() => setLogsFor(null)}
-                  className="h-7 w-7 text-zinc-400 hover:text-white"
+                  className="h-7 w-7 rounded-none text-zinc-400 hover:text-white"
                 >
                   <X className="h-4 w-4" />
                 </Button>
@@ -2617,14 +2774,19 @@ export const ClusterMonitor: React.FC<{
                 </pre>
               )}
             </div>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </ModalShell>
 
       {/* Resource YAML modal */}
-      {yamlFor && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6">
-          <div className="w-[80vw] h-[90vh] flex flex-col rounded-xl border border-zinc-800 bg-zinc-900 shadow-2xl">
+      <ModalShell
+        open={yamlFor !== null}
+        onClose={() => setYamlFor(null)}
+        ariaLabel={yamlFor ? `${yamlFor.kind} ${yamlFor.name} YAML` : "Resource YAML"}
+        className="w-[80vw] h-[90vh] flex flex-col rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
+      >
+        {yamlFor && (
+          <>
             <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800">
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-white truncate">
@@ -2647,7 +2809,7 @@ export const ClusterMonitor: React.FC<{
                       title: `Edit ${yamlFor.kind}/${yamlFor.name}`,
                     })
                   }
-                  className="mr-1 h-7 px-2.5 text-[11px]"
+                  className="mr-1 h-7 rounded-none px-2.5 text-[11px]"
                 >
                   Edit
                 </Button>
@@ -2665,7 +2827,7 @@ export const ClusterMonitor: React.FC<{
                       toast.error("Copy failed", String(e));
                     }
                   }}
-                  className="h-7 w-7 text-zinc-400"
+                  className="h-7 w-7 rounded-none text-zinc-400"
                 >
                   <Copy className="h-3.5 w-3.5" />
                 </Button>
@@ -2675,7 +2837,7 @@ export const ClusterMonitor: React.FC<{
                   title="Close"
                   aria-label="Close YAML viewer"
                   onClick={() => setYamlFor(null)}
-                  className="h-7 w-7 text-zinc-400"
+                  className="h-7 w-7 rounded-none text-zinc-400"
                 >
                   <X className="h-4 w-4" />
                 </Button>
@@ -2694,14 +2856,19 @@ export const ClusterMonitor: React.FC<{
                 </pre>
               )}
             </div>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </ModalShell>
 
       {/* Resource events modal */}
-      {eventsFor && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6">
-          <div className="w-[80vw] h-[90vh] flex flex-col rounded-xl border border-zinc-800 bg-zinc-900 shadow-2xl">
+      <ModalShell
+        open={eventsFor !== null}
+        onClose={() => setEventsFor(null)}
+        ariaLabel={eventsFor ? `Events ${eventsFor.kind} ${eventsFor.name}` : "Resource events"}
+        className="w-[80vw] h-[90vh] flex flex-col rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
+      >
+        {eventsFor && (
+          <>
             <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800">
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-white truncate">
@@ -2732,7 +2899,7 @@ export const ClusterMonitor: React.FC<{
                       toast.error("Copy failed", String(err));
                     }
                   }}
-                  className="h-7 w-7 text-zinc-400"
+                  className="h-7 w-7 rounded-none text-zinc-400"
                 >
                   <Copy className="h-3.5 w-3.5" />
                 </Button>
@@ -2742,7 +2909,7 @@ export const ClusterMonitor: React.FC<{
                   title="Close"
                   aria-label="Close events viewer"
                   onClick={() => setEventsFor(null)}
-                  className="h-7 w-7 text-zinc-400"
+                  className="h-7 w-7 rounded-none text-zinc-400"
                 >
                   <X className="h-4 w-4" />
                 </Button>
@@ -2776,7 +2943,7 @@ export const ClusterMonitor: React.FC<{
                       <tr key={i} className="hover:bg-zinc-800/30">
                         <td className="px-3 py-2">
                           <span
-                            className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                            className={`text-[10px] px-1.5 py-0.5 rounded-none border ${
                               ev.type === "Warning"
                                 ? "bg-rose-500/10 text-rose-300 border-rose-500/30"
                                 : "bg-zinc-800 text-zinc-400 border-zinc-700"
@@ -2803,9 +2970,9 @@ export const ClusterMonitor: React.FC<{
                 </table>
               )}
             </div>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </ModalShell>
 
       {/* YAML apply / quick deploy */}
       {applyFor && (
@@ -2840,9 +3007,14 @@ export const ClusterMonitor: React.FC<{
       )}
 
       {/* Pod terminal modal */}
-      {terminalFor && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6">
-          <div className="w-[80vw] h-[90vh] flex flex-col rounded-xl border border-zinc-800 bg-zinc-950 shadow-2xl">
+      <ModalShell
+        open={terminalFor !== null}
+        onClose={() => setTerminalFor(null)}
+        ariaLabel={terminalFor ? `Terminal ${terminalFor.name}` : "Pod terminal"}
+        className="w-[80vw] h-[90vh] flex flex-col rounded-none border border-zinc-800 bg-zinc-950 shadow-2xl"
+      >
+        {terminalFor && (
+          <>
             <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800">
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-white truncate">
@@ -2861,7 +3033,7 @@ export const ClusterMonitor: React.FC<{
                 title="Close terminal"
                 aria-label="Close terminal"
                 onClick={() => setTerminalFor(null)}
-                className="h-7 w-7 text-zinc-400"
+                className="h-7 w-7 rounded-none text-zinc-400"
               >
                 <X className="h-4 w-4" />
               </Button>
@@ -2899,14 +3071,28 @@ export const ClusterMonitor: React.FC<{
                 }
               />
             </div>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </ModalShell>
 
       {/* Scale modal */}
-      {scaleFor && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-sm rounded-2xl border border-zinc-800 bg-zinc-900 shadow-2xl">
+      <ModalShell
+        open={scaleFor !== null}
+        onClose={() => setScaleFor(null)}
+        busy={
+          !!scaleFor &&
+          workloadOps.has(workloadKey(scaleFor.kind, scaleFor.ns, scaleFor.name))
+        }
+        ariaLabel={scaleFor ? `Scale ${scaleFor.kind} ${scaleFor.name}` : "Scale workload"}
+        className="w-full max-w-sm rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
+      >
+        {scaleFor && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleScaleSubmit();
+            }}
+          >
             <div className="border-b border-zinc-800 px-4 py-3">
               <span className="text-sm font-semibold text-white">
                 Scale {scaleFor.kind}: {scaleFor.name}
@@ -2916,39 +3102,48 @@ export const ClusterMonitor: React.FC<{
               </p>
             </div>
             <div className="px-4 py-4">
-              <label className="block text-xs text-zinc-400 mb-1">Replicas</label>
+              <label htmlFor="scale-replicas-input" className="block text-xs text-zinc-400 mb-1">
+                Replicas
+              </label>
               <input
-                type="number"
-                min={0}
+                id="scale-replicas-input"
+                type="text"
+                inputMode="numeric"
                 value={scaleValue}
-                onChange={(e) => setScaleValue(Math.max(0, Number(e.target.value) || 0))}
-                className="h-9 w-full px-3 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white focus:outline-none focus:border-indigo-500"
+                disabled={workloadOps.has(workloadKey(scaleFor.kind, scaleFor.ns, scaleFor.name))}
+                onChange={(e) => setScaleValue(e.target.value)}
+                className="h-9 w-full px-3 rounded-none bg-zinc-950 border border-zinc-800 text-sm text-white focus:outline-none focus:border-indigo-500 disabled:opacity-50"
                 autoFocus
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") handleScaleSubmit();
-                  if (e.key === "Escape") setScaleFor(null);
-                }}
               />
             </div>
             <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3">
-              <Button variant="ghost" size="sm" onClick={() => setScaleFor(null)}>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="rounded-none"
+                disabled={workloadOps.has(workloadKey(scaleFor.kind, scaleFor.ns, scaleFor.name))}
+                onClick={() => setScaleFor(null)}
+              >
                 Cancel
               </Button>
               <Button
+                type="submit"
                 variant="primary"
                 size="sm"
-                onClick={handleScaleSubmit}
+                className="rounded-none"
                 disabled={
-                  !!scaleFor &&
+                  scaleValue.trim() === "" ||
+                  !Number.isInteger(Number(scaleValue)) ||
+                  Number(scaleValue) < 0 ||
                   workloadOps.has(workloadKey(scaleFor.kind, scaleFor.ns, scaleFor.name))
                 }
               >
                 Scale
               </Button>
             </div>
-          </div>
-        </div>
-      )}
+          </form>
+        )}
+      </ModalShell>
 
       {/* Port-forward dialog for a service or pod port */}
       {forwardFor && (
@@ -2968,18 +3163,8 @@ export const ClusterMonitor: React.FC<{
         <Button
           variant="ghost"
           size="sm"
-          className="gap-1.5 text-xs text-zinc-400 hover:text-white"
-          onClick={() => {
-            api
-              .getClusterSummary(cluster)
-              .then(forCluster(setSummary))
-              .catch((e) => setMonitorError(String(e)));
-            api.getClusterNodes(cluster).then(forCluster(setNodes)).catch(() => {});
-            api.getClusterPods(cluster).then(forCluster(setPods)).catch(() => {});
-            api.getClusterEvents(cluster).then(forCluster(setEvents)).catch(() => {});
-            api.getClusterWorkloads(cluster).then(forCluster(setWorkloads)).catch(() => {});
-            api.getClusterMetrics(cluster).then(forCluster(setMetrics)).catch(() => {});
-          }}
+          className="gap-1.5 rounded-none text-xs text-zinc-400 hover:text-white"
+          onClick={refreshNow}
         >
           <RefreshCw className="h-3.5 w-3.5" />
           Refresh now

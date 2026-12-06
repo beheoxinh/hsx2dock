@@ -242,6 +242,7 @@ export const ContainerDragProvider: React.FC<{ children: React.ReactNode }> = ({
       pending.current = null;
       active.current = null;
       reorderRef.current = null;
+      document.body.style.userSelect = "";
       setPayload(null);
       setOverGroupId(null);
       setOverIsolated(false);
@@ -280,6 +281,8 @@ export const ContainerDragProvider: React.FC<{ children: React.ReactNode }> = ({
         if (!moved) return;
         // The press became a drag: from here the gesture belongs to the layer.
         active.current = p.payload;
+        document.body.style.userSelect = "none";
+        window.getSelection()?.removeAllRanges();
         suppressClickUntil.current = performance.now() + CLICK_SUPPRESS_MS;
         setPayload(p.payload);
         return;
@@ -344,6 +347,7 @@ export const ContainerDragProvider: React.FC<{ children: React.ReactNode }> = ({
     window.addEventListener("click", onClickCapture, true);
     return () => {
       if (frame) cancelAnimationFrame(frame);
+      document.body.style.userSelect = "";
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);

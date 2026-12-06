@@ -28,7 +28,7 @@
 
       .splash-mark {
         display: flex; align-items: center; justify-content: center;
-        width: 56px; height: 56px; border-radius: 16px;
+        width: 56px; height: 56px; border-radius: 0;
         background: linear-gradient(160deg, #10b981, #059669);
         box-shadow: 0 10px 30px -8px rgba(16, 185, 129, 0.55);
         animation: splash-breathe 2s ease-in-out infinite;
@@ -39,7 +39,7 @@
 
       .splash-bar {
         width: 168px; height: 3px; margin-top: 6px;
-        border-radius: 999px; overflow: hidden;
+        border-radius: 0; overflow: hidden;
         background: rgba(255, 255, 255, 0.1);
       }
       html.light .splash-bar { background: rgba(0, 0, 0, 0.08); }
@@ -70,21 +70,17 @@
         .splash-bar > span { width: 100%; opacity: 0.5; }
       }
     </style>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <script>
       (function() {
         try {
-          var t = localStorage.getItem('theme');
-          var isDark = t === 'dark' || (!t && window.matchMedia('(prefers-color-scheme: dark)').matches);
-          if (isDark) {
-            document.documentElement.classList.add('dark');
-            document.documentElement.classList.remove('light');
-          } else {
-            document.documentElement.classList.remove('dark');
-            document.documentElement.classList.add('light');
-          }
+          var t = localStorage.getItem('hsx2dock-theme') || localStorage.getItem('theme');
+          var isDark = t === 'light'
+            ? false
+            : t === 'system'
+              ? window.matchMedia('(prefers-color-scheme: dark)').matches
+              : true;
+          document.documentElement.classList.toggle('dark', isDark);
+          document.documentElement.classList.toggle('light', !isDark);
         } catch (e) {}
       })();
     </script>

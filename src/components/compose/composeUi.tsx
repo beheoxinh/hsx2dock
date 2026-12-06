@@ -1,7 +1,8 @@
-import React, { useEffect } from "react";
+import React from "react";
 import { X } from "lucide-react";
-import { open as openExternal } from "@tauri-apps/plugin-shell";
 import { Button } from "../ui/Button";
+import { ModalShell } from "../ui/ModalShell";
+import { openExternalUrl } from "../../lib/api";
 import { cn } from "../../lib/utils";
 import type { ComposeProjectStatus, HostPort } from "../../lib/composeProject";
 
@@ -110,7 +111,7 @@ export const InfoCell: React.FC<{
 
 /** Open a URL in the desktop browser; failures are logged, never thrown. */
 export function openUrl(url: string): void {
-  openExternal(url).catch((err) => console.warn(`Could not open ${url}:`, err));
+  openExternalUrl(url).catch((err) => console.warn(`Could not open ${url}:`, err));
 }
 
 /** A published port as a link to http://localhost:PORT (tcp) or a plain chip. */
@@ -160,7 +161,7 @@ export const PortChip: React.FC<{ port: HostPort; small?: boolean }> = ({ port, 
   );
 };
 
-/** Centered dialog with a title bar; Escape and the backdrop close it. */
+/** Centered dialog with a title bar backed by ModalShell (focus trap + Escape). */
 export const DialogShell: React.FC<{
   title: string;
   subtitle?: string;
@@ -169,53 +170,40 @@ export const DialogShell: React.FC<{
   footer?: React.ReactNode;
   className?: string;
   children: React.ReactNode;
-}> = ({ title, subtitle, icon, onClose, footer, className, children }) => {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
-  return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4" onClick={onClose}>
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        onClick={(e) => e.stopPropagation()}
-        className={cn("flex max-h-[85vh] w-full max-w-lg flex-col border border-zinc-800 bg-zinc-950 shadow-2xl", className)}
-      >
-        <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3">
-          {icon && (
-            <span className="flex h-8 w-8 shrink-0 items-center justify-center border border-zinc-700 bg-zinc-900 text-zinc-300">
-              {icon}
-            </span>
-          )}
-          <div className="min-w-0 flex-1">
-            <h2 className="truncate text-sm font-semibold text-white">{title}</h2>
-            {subtitle && <p className="truncate text-xs text-zinc-500">{subtitle}</p>}
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close"
-            className="p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-        <div className="min-h-0 flex-1 overflow-y-auto p-4">{children}</div>
-        {footer && (
-          <div className="flex items-center justify-end gap-2 border-t border-zinc-800 px-4 py-3">{footer}</div>
-        )}
+}> = ({ title, subtitle, icon, onClose, footer, className, children }) => (
+  <ModalShell
+    open
+    onClose={onClose}
+    ariaLabel={title}
+    zIndexClass="z-[60]"
+    backdropClassName="bg-black/70"
+    className={cn("flex max-h-[85vh] w-full max-w-lg flex-col rounded-none border border-zinc-800 bg-zinc-950 shadow-2xl", className)}
+  >
+    <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3">
+      {icon && (
+        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-none border border-zinc-700 bg-zinc-900 text-zinc-300">
+          {icon}
+        </span>
+      )}
+      <div className="min-w-0 flex-1">
+        <h2 className="truncate text-sm font-semibold text-white">{title}</h2>
+        {subtitle && <p className="truncate text-xs text-zinc-500">{subtitle}</p>}
       </div>
+      <button
+        type="button"
+        onClick={onClose}
+        aria-label="Close"
+        className="rounded-none p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+      >
+        <X className="h-4 w-4" />
+      </button>
     </div>
-  );
-};
+    <div className="min-h-0 flex-1 overflow-y-auto p-4">{children}</div>
+    {footer && (
+      <div className="flex items-center justify-end gap-2 border-t border-zinc-800 px-4 py-3">{footer}</div>
+    )}
+  </ModalShell>
+);
 
 export const inputClass =
-  "h-8 w-full border border-zinc-700 bg-zinc-900 px-2.5 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-blue-500";
+  "h-8 w-full rounded-none border border-zinc-700 bg-zinc-900 px-2.5 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-blue-500";

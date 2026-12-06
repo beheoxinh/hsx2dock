@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  CheckCircle2,
   Combine,
   Database,
   FileCode2,
@@ -17,7 +16,6 @@ import {
   Square,
   TerminalSquare,
   X,
-  XCircle,
 } from "lucide-react";
 import { useModal } from "../ui/ModalContext";
 import { useToast } from "../ui/Toast";
@@ -33,6 +31,7 @@ import { useDrawerOps } from "./useDrawerOps";
 import { ExposeDialog, ScaleDialog } from "./ComposeDialogs";
 import { IconAction, InfoCell, STATUS_STYLE } from "./composeUi";
 import { api } from "../../lib/api";
+import { clearProjectEditorDrafts } from "../../lib/composeStore";
 import { projectUsage } from "../../lib/composeStats";
 import { isRunning, projectCounts, projectStatus, serviceRows, type ComposeServiceRow } from "../../lib/composeProject";
 import { cn, formatBytes } from "../../lib/utils";
@@ -112,14 +111,12 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
   const [exposeRow, setExposeRow] = useState<ComposeServiceRow | null>(null);
   // Which file the Compose file tab edits: the base file or the override file.
   const [cfgFile, setCfgFile] = useState<"base" | "override">("base");
-  const [hiddenOpId, setHiddenOpId] = useState<string | null>(null);
   const toast = useToast();
-  // Pull, build and volume operations run from the drawer (see useDrawerOps).
-  const ops = useDrawerOps();
+  // Pull, build and volume operations run through the shared composeStore (see useDrawerOps).
+  const ops = useDrawerOps(p.name);
   const anyBusy = busy || ops.busy;
   const activeCfg: "base" | "override" = p.override_file && cfgFile === "override" ? "override" : "base";
   const configPath = activeCfg === "override" && p.override_file ? p.override_file : p.path;
-  const shownOp = ops.latest && ops.latest.id !== hiddenOpId ? ops.latest : null;
 
   const rows = useMemo(() => serviceRows(p), [p]);
   const status = projectStatus(p);
@@ -142,9 +139,20 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
         "warning"
       );
       if (!ok) return;
+      clearProjectEditorDrafts(p.path, p.override_file);
     }
     onClose();
-  }, [dirty, modal, onClose]);
+  }, [dirty, modal, onClose, p.path, p.override_file]);
+
+  useEffect(() => {
+    if (!dirty.config && !dirty.env) return;
+    const onUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onUnload);
+    return () => window.removeEventListener("beforeunload", onUnload);
+  }, [dirty.config, dirty.env]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -213,7 +221,7 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
               title={`${style.label} — ${running}/${total} services running`}
               className={cn("flex h-9 w-9 shrink-0 items-center justify-center border", style.box)}
             >
-              {busy ? (
+              {anyBusy ? (
                 <Loader2 className={cn("h-4 w-4 animate-spin", style.icon)} aria-hidden="true" />
               ) : (
                 <Layers className={cn("h-4 w-4", style.icon)} aria-hidden="true" />
@@ -227,25 +235,31 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
             </div>
             <div className="flex shrink-0 items-center gap-1">
               {anyRunning ? (
-                <IconAction title="Restart all services" onClick={props.onRestart} disabled={busy}>
+                <IconAction title="Restart all services" onClick={props.onRestart} disabled={anyBusy}>
                   <RotateCw className="h-4 w-4" />
                 </IconAction>
               ) : null}
               <IconAction
-                title={hasFile ? "Up (create and start everything)" : "Needs a readable compose file"}
+                title={
+                  hasFile
+                    ? "Up (create and start everything)"
+                    : p.services.length > 0
+                      ? "Start existing services (by project name)"
+                      : "Needs a readable compose file"
+                }
                 onClick={props.onUp}
-                disabled={busy || !hasFile}
+                disabled={anyBusy || (!hasFile && p.services.length === 0)}
                 className="text-emerald-300"
               >
                 <Play className="h-4 w-4" />
               </IconAction>
-              <IconAction title="Up with options…" onClick={props.onUpOptions} disabled={busy || !hasFile}>
+              <IconAction title="Up with options…" onClick={props.onUpOptions} disabled={anyBusy || !hasFile}>
                 <SlidersHorizontal className="h-4 w-4" />
               </IconAction>
-              <IconAction title="Stop all services" onClick={props.onStop} disabled={busy || !anyRunning}>
+              <IconAction title="Stop all services" onClick={props.onStop} disabled={anyBusy || !anyRunning}>
                 <Square className="h-4 w-4" />
               </IconAction>
-              <IconAction title="Down (remove containers and networks)…" onClick={props.onDown} disabled={busy} danger>
+              <IconAction title="Down (remove containers and networks)…" onClick={props.onDown} disabled={anyBusy || p.services.length === 0} danger>
                 <Power className="h-4 w-4" />
               </IconAction>
               <span className="mx-1 h-6 w-px bg-zinc-800" aria-hidden="true" />
@@ -287,7 +301,7 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
                 title={disabled ? "This project has no known compose file" : undefined}
                 onClick={() => open(t.key)}
                 className={cn(
-                  "flex items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-xs",
+                  "flex items-center gap-1.5 whitespace-nowrap rounded-none border-b-2 px-3 py-2 text-xs",
                   tab === t.key ? "border-indigo-500 text-white" : "border-transparent text-zinc-400 hover:text-zinc-200",
                   disabled && "cursor-not-allowed opacity-40"
                 )}
@@ -299,31 +313,6 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
             );
           })}
         </div>
-
-        {/* Output of the last drawer operation (pull, build, volume backup/restore). */}
-        {shownOp && (
-          <div className="mx-4 mt-3 shrink-0 border border-zinc-800 bg-zinc-900/60">
-            <div className="flex items-center gap-2 px-3 py-1.5 text-xs">
-              {shownOp.status === "running" ? (
-                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-300" aria-label="Running" />
-              ) : shownOp.status === "ok" ? (
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" aria-label="Done" />
-              ) : (
-                <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" aria-label="Failed" />
-              )}
-              <span className="min-w-0 flex-1 truncate text-zinc-200">{shownOp.title}</span>
-              <IconAction title="Hide output" onClick={() => setHiddenOpId(shownOp.id)}>
-                <X className="h-4 w-4" />
-              </IconAction>
-            </div>
-            {(shownOp.lines.length > 0 || shownOp.error) && (
-              <pre className="max-h-40 overflow-auto whitespace-pre-wrap border-t border-zinc-800 p-2 font-mono text-[11px] text-zinc-400">
-                {shownOp.lines.slice(-200).join("\n")}
-                {shownOp.error && <span className="text-rose-300">{`\n${shownOp.error}`}</span>}
-              </pre>
-            )}
-          </div>
-        )}
 
         {/* Body */}
         <div className="min-h-0 flex-1 overflow-hidden p-4">
@@ -443,7 +432,7 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
                 <ConfigTab
                   key={configPath}
                   filePath={configPath}
-                  busy={busy}
+                  busy={anyBusy}
                   onSaved={props.onRefresh}
                   onApply={props.onUp}
                   onDirtyChange={setConfigDirty}
@@ -457,10 +446,11 @@ export const ComposeDrawer: React.FC<ComposeDrawerProps> = (props) => {
             <div className={cn("h-full", tab !== "env" && "hidden")}>
               <EnvTab
                 filePath={p.path}
-                busy={busy}
+                busy={anyBusy}
                 onSaved={props.onRefresh}
                 onApply={props.onUp}
                 onDirtyChange={setEnvDirty}
+                active={tab === "env"}
               />
             </div>
           )}

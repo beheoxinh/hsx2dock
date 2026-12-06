@@ -63,13 +63,18 @@ export function detailsToPrune(
 
 /**
  * Run ids to forget so the summary map stays within `max`. Only finished runs
- * are dropped, oldest first; active runs are never removed.
+ * that are not currently being viewed are dropped, oldest first; active runs
+ * are never removed.
  */
-export function runsToEvict(runs: readonly BuildRun[], max: number = MAX_STORED_RUNS): string[] {
+export function runsToEvict(
+  runs: readonly BuildRun[],
+  max: number = MAX_STORED_RUNS,
+  viewing: ReadonlySet<string> = new Set()
+): string[] {
   const excess = runs.length - max;
   if (excess <= 0) return [];
   return runs
-    .filter(isFinished)
+    .filter((r) => isFinished(r) && !viewing.has(r.id))
     .sort((a, b) => a.queued_at - b.queued_at)
     .slice(0, excess)
     .map((r) => r.id);

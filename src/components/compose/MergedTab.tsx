@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { AlertCircle, Copy, Loader2, RefreshCw } from "lucide-react";
 import { useToast } from "../ui/Toast";
 import { api } from "../../lib/api";
 import { IconAction } from "./composeUi";
+import { YamlEditor } from "./YamlEditor";
 
 /**
  * Read-only `compose config` output: what the project really runs, with the
@@ -29,8 +30,6 @@ export const MergedTab: React.FC<{ filePath: string }> = ({ filePath }) => {
   useEffect(() => {
     void load();
   }, [load]);
-
-  const lines = useMemo(() => (text ?? "").split("\n"), [text]);
 
   const copy = async () => {
     try {
@@ -63,15 +62,8 @@ export const MergedTab: React.FC<{ filePath: string }> = ({ filePath }) => {
       )}
 
       {text !== null && (
-        <div className="min-h-0 flex-1 overflow-auto border border-zinc-800 bg-zinc-950 py-2 font-mono text-xs">
-          {lines.map((line, i) => (
-            <div key={i} className="flex">
-              <span className="w-12 shrink-0 select-none pr-3 text-right text-zinc-600" aria-hidden="true">
-                {i + 1}
-              </span>
-              <span className="whitespace-pre pr-4 text-zinc-200">{line || " "}</span>
-            </div>
-          ))}
+        <div className="relative min-h-0 flex-1 border border-zinc-800 bg-zinc-950">
+          <YamlEditor value={text} readOnly ariaLabel="Merged compose config" />
         </div>
       )}
     </div>

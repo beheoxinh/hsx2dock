@@ -54,7 +54,7 @@ const OpRow: React.FC<{ op: ComposeOp; open: boolean; onToggle: () => void; onDi
           onClick={onToggle}
           title={open ? "Hide output" : "Show output"}
           aria-label={open ? "Hide output" : "Show output"}
-          className="p-1 text-zinc-500 hover:text-zinc-200"
+          className="rounded-none p-1 text-zinc-500 hover:text-zinc-200"
         >
           {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
         </button>
@@ -64,7 +64,7 @@ const OpRow: React.FC<{ op: ComposeOp; open: boolean; onToggle: () => void; onDi
             onClick={onDismiss}
             title="Dismiss"
             aria-label="Dismiss"
-            className="p-1 text-zinc-500 hover:text-zinc-200"
+            className="rounded-none p-1 text-zinc-500 hover:text-zinc-200"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -104,7 +104,7 @@ export const ComposeProgressPanel: React.FC<{
   const failed = ops.filter((o) => o.status === "error").length;
 
   return (
-    <div className="fixed bottom-4 right-4 z-40 w-[26rem] max-w-[calc(100vw-2rem)] border border-zinc-700 bg-zinc-900 shadow-2xl">
+    <div className="fixed bottom-4 right-4 z-[55] w-[26rem] max-w-[calc(100vw-2rem)] rounded-none border border-zinc-700 bg-zinc-900 shadow-2xl">
       <div className="flex items-center gap-2 border-b border-zinc-800 bg-zinc-900/80 px-3 py-1.5">
         {running ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" aria-hidden="true" />
@@ -118,7 +118,7 @@ export const ComposeProgressPanel: React.FC<{
           {running > 0 && <span className="ml-1 normal-case text-sky-300">· {running} running</span>}
         </span>
         {ops.some((o) => o.status !== "running") && (
-          <button type="button" onClick={onClear} className="text-[11px] text-zinc-500 hover:text-zinc-200">
+          <button type="button" onClick={onClear} className="rounded-none text-[11px] text-zinc-500 hover:text-zinc-200">
             Clear finished
           </button>
         )}
@@ -127,7 +127,7 @@ export const ComposeProgressPanel: React.FC<{
           onClick={() => setCollapsed((v) => !v)}
           title={collapsed ? "Expand" : "Collapse"}
           aria-label={collapsed ? "Expand" : "Collapse"}
-          className="p-1 text-zinc-500 hover:text-zinc-200"
+          className="rounded-none p-1 text-zinc-500 hover:text-zinc-200"
         >
           {collapsed ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
         </button>

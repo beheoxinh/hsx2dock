@@ -287,7 +287,7 @@ const NewBuilderDialog: React.FC<NewBuilderDialogProps> = ({ creating, onClose, 
 
         <label className="block">
           <span className={sectionLabel}>Driver</span>
-          <select className={inputClass} value={driver} onChange={(e) => setDriver(e.target.value)} disabled={creating}>
+          <select className={cn(inputClass, "rounded-none")} value={driver} onChange={(e) => setDriver(e.target.value)} disabled={creating}>
             {DRIVERS.map((d) => (
               <option key={d.value} value={d.value}>
                 {d.label}

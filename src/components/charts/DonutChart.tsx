@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { formatBytes } from "../../lib/utils";
 
 interface Segment {
   label: string;
@@ -26,10 +27,11 @@ const DonutChartImpl: React.FC<DonutChartProps> = ({
     const el = ref.current;
     if (!el) return;
     const measure = () => {
+      const w = el.clientWidth;
       const h = el.clientHeight;
-      if (h > 0) {
-        const s = Math.min(h, 150);
-        setSize(s);
+      if (w > 0 && h > 0) {
+        const s = Math.max(STROKE_W + 4, Math.min(w, h, 150));
+        setSize((prev) => (prev === s ? prev : s));
       }
     };
     const ro = new ResizeObserver(measure);
@@ -42,17 +44,14 @@ const DonutChartImpl: React.FC<DonutChartProps> = ({
   const C = 2 * Math.PI * r;
   let acc = 0;
 
-  const filtered = segments.filter((s) => s.value > 0);
-  const hasData = filtered.length > 0 && total > 0;
-
-  const formatBytesForDisplay = (bytes: number) => {
-    if (!bytes || bytes <= 0) return "0 B";
-    const k = 1024;
-    const sizes = ["B", "KB", "MB", "GB", "TB"];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    const v = bytes / Math.pow(k, i);
-    return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${sizes[i]}`;
-  };
+  const safeTotal = Number.isFinite(total) && total > 0 ? total : 0;
+  const filtered = segments
+    .map((s) => ({
+      ...s,
+      value: Number.isFinite(s.value) && s.value > 0 ? s.value : 0,
+    }))
+    .filter((s) => s.value > 0);
+  const hasData = filtered.length > 0 && safeTotal > 0;
 
   return (
     <div ref={ref} className="flex h-full min-h-0 items-center gap-3">
@@ -68,8 +67,9 @@ const DonutChartImpl: React.FC<DonutChartProps> = ({
           />
           {hasData &&
             filtered.map((s, i) => {
-              const len = (s.value / total) * C;
-              const dash = `${len} ${C - len}`;
+              const fraction = Math.min(1, Math.max(0, s.value / safeTotal));
+              const len = fraction * C;
+              const dash = `${len} ${Math.max(0, C - len)}`;
               const el = (
                 <circle
                   key={i}
@@ -96,7 +96,7 @@ const DonutChartImpl: React.FC<DonutChartProps> = ({
           fontSize={centerLabel ? "13" : "15"}
           className="fill-zinc-100 font-semibold tabular-nums"
         >
-          {hasData ? formatBytesForDisplay(total) : "0 B"}
+          {hasData ? formatBytes(safeTotal) : "0 B"}
         </text>
         {centerLabel && (
           <text
@@ -112,18 +112,24 @@ const DonutChartImpl: React.FC<DonutChartProps> = ({
         )}
       </svg>
       <div className="flex-1 space-y-1.5">
-        {filtered.map((s) => (
-          <div key={s.label} className="flex items-center justify-between text-xs">
-            <div className="flex items-center gap-2">
-              <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: s.color }} />
-              <span className="text-zinc-400">{s.label}</span>
-            </div>
-            <span className="tabular-nums text-zinc-200">
-              {Math.round((s.value / Math.max(1, total)) * 100)}% / {formatBytesForDisplay(s.value)}
-            </span>
-          </div>
-        ))}
-        {!hasData && <div className="text-xs text-zinc-600">No data</div>}
+        {hasData ? (
+          filtered.map((s) => {
+            const pct = Math.min(100, Math.max(0, Math.round((s.value / safeTotal) * 100)));
+            return (
+              <div key={s.label} className="flex items-center justify-between text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: s.color }} />
+                  <span className="text-zinc-400">{s.label}</span>
+                </div>
+                <span className="tabular-nums text-zinc-200">
+                  {pct}% / {formatBytes(s.value)}
+                </span>
+              </div>
+            );
+          })
+        ) : (
+          <div className="text-xs text-zinc-600">No data</div>
+        )}
       </div>
     </div>
   );

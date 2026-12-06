@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Copy, FileText, Loader2, RefreshCw, X } from "lucide-react";
 import { Button } from "../ui/Button";
+import { ModalShell } from "../ui/ModalShell";
 import { useToast } from "../ui/Toast";
 import { api } from "../../lib/api";
 import { mergeLogChunk, nextSince } from "../../lib/logMerge";
@@ -30,7 +31,7 @@ interface Query {
 }
 
 const pill = (on: boolean) =>
-  `h-7 rounded-lg border px-2.5 text-[11px] transition-colors ${
+  `h-7 rounded-none border px-2.5 text-[11px] transition-colors ${
     on
       ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-200"
       : "border-zinc-800 bg-zinc-950 text-zinc-500 hover:text-zinc-300"
@@ -148,15 +149,6 @@ export function SelectorLogsModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [follow, cluster, namespace, query, tail]);
 
-  // Escape closes the modal.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
   const rows = useMemo(
     () =>
       (buffer?.lines ?? []).map((raw, i) => ({ i, raw, ...parseSelectorLogLine(raw) })),
@@ -227,216 +219,214 @@ export function SelectorLogsModal({
   const total = buffer?.lines.length ?? 0;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={heading}
-        className="flex h-[88vh] w-[min(1400px,94vw)] flex-col rounded-2xl border border-zinc-800 bg-zinc-900 shadow-2xl"
-      >
-        <div className="flex items-center gap-2 border-b border-zinc-800 px-4 py-3">
-          <FileText className="h-4 w-4 shrink-0 text-zinc-400" />
-          <div className="min-w-0">
-            <p className="truncate text-sm font-semibold text-white">{heading}</p>
-            <p className="truncate text-[11px] text-zinc-500">
-              {cluster} · namespace {namespace}
-              {resolved && (
-                <>
-                  {" · selector "}
-                  <span className="font-mono text-zinc-400">{resolved}</span>
-                </>
-              )}
-            </p>
-          </div>
-          <div className="ml-auto flex items-center gap-1">
-            <Button
-              variant="ghost"
-              size="icon"
-              title="Refresh now"
-              aria-label="Refresh now"
-              onClick={() => load(true)}
-              className="h-7 w-7 text-zinc-400 hover:text-white"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              title="Copy all lines"
-              aria-label="Copy all lines"
-              onClick={copyAll}
-              disabled={total === 0}
-              className="h-7 w-7 text-zinc-400 hover:text-white"
-            >
-              <Copy className="h-3.5 w-3.5" />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              title="Close"
-              aria-label="Close logs"
-              onClick={onClose}
-              className="h-7 w-7 text-zinc-400 hover:text-white"
-            >
-              <X className="h-4 w-4" />
-            </Button>
-          </div>
-        </div>
-
-        <div className="space-y-2 border-b border-zinc-800/80 px-4 py-2.5">
-          <div className="flex flex-wrap items-center gap-2">
-            {editable && (
-              <form
-                className="flex items-center gap-1.5"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  applySelector();
-                }}
-              >
-                <input
-                  value={selectorDraft}
-                  onChange={(e) => setSelectorDraft(e.target.value)}
-                  placeholder="label selector, e.g. app=web"
-                  aria-label="Label selector"
-                  spellCheck={false}
-                  className="h-7 w-64 rounded-lg border border-zinc-800 bg-zinc-950 px-2 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-indigo-500"
-                />
-                <Button type="submit" variant="outline" size="sm" className="h-7 px-2.5 text-[11px]">
-                  Load
-                </Button>
-              </form>
+    <ModalShell
+      open
+      onClose={onClose}
+      ariaLabel={heading}
+      className="flex h-[88vh] w-[min(1400px,94vw)] flex-col rounded-none border border-zinc-800 bg-zinc-900 shadow-2xl"
+    >
+      <div className="flex items-center gap-2 border-b border-zinc-800 px-4 py-3">
+        <FileText className="h-4 w-4 shrink-0 text-zinc-400" />
+        <div className="min-w-0">
+          <p className="truncate text-sm font-semibold text-white">{heading}</p>
+          <p className="truncate text-[11px] text-zinc-500">
+            {cluster} · namespace {namespace}
+            {resolved && (
+              <>
+                {" · selector "}
+                <span className="font-mono text-zinc-400">{resolved}</span>
+              </>
             )}
-            <label className="flex items-center gap-1.5 text-[11px] text-zinc-500">
-              Tail
-              <select
-                value={tail}
-                onChange={(e) => setTail(Number(e.target.value))}
-                aria-label="Tail lines"
-                className="h-7 rounded-lg border border-zinc-800 bg-zinc-950 px-2 text-[11px] text-zinc-200 focus:outline-none focus:border-indigo-500"
-              >
-                {TAIL_OPTIONS.map((n) => (
-                  <option key={n} value={n}>
-                    {n}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button
-              type="button"
-              aria-pressed={follow}
-              onClick={toggleFollow}
-              className={pill(follow)}
-            >
-              {follow ? "Following" : "Paused"}
-            </button>
-            <button
-              type="button"
-              aria-pressed={showTs}
-              onClick={() => setShowTs((v) => !v)}
-              className={pill(showTs)}
-            >
-              Timestamps
-            </button>
-            <button
-              type="button"
-              aria-pressed={wrap}
-              onClick={() => setWrap((v) => !v)}
-              className={pill(wrap)}
-            >
-              Wrap
-            </button>
-            <input
-              value={textFilter}
-              onChange={(e) => setTextFilter(e.target.value)}
-              placeholder="Filter text…"
-              aria-label="Filter text"
-              className="ml-auto h-7 w-56 rounded-lg border border-zinc-800 bg-zinc-950 px-2 text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-indigo-500"
-            />
-            <span className="text-[11px] tabular-nums text-zinc-500">
-              {visible.length} / {total} lines
-            </span>
-            {loading && <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-500" />}
-          </div>
-
-          {pods.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[10px] uppercase tracking-wider text-zinc-500">Pods</span>
-              {pods.map((pod) => {
-                const color = PALETTE[podColorIndex(pod, PALETTE.length)];
-                const on = !hiddenPods.has(pod);
-                return (
-                  <button
-                    key={pod}
-                    type="button"
-                    aria-pressed={on}
-                    onClick={() => togglePod(pod)}
-                    title={on ? `Hide ${pod}` : `Show ${pod}`}
-                    className={`inline-flex max-w-72 items-center gap-1.5 rounded-none border px-2 py-0.5 font-mono text-[10px] transition-opacity ${
-                      on ? color.chip : "border-zinc-800 text-zinc-600 opacity-50 line-through"
-                    }`}
-                  >
-                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${color.dot}`} />
-                    <span className="truncate">{pod}</span>
-                  </button>
-                );
-              })}
-              {hiddenPods.size > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setHiddenPods(new Set())}
-                  className="text-[11px] text-indigo-300 hover:text-indigo-200"
-                >
-                  show all
-                </button>
-              )}
-            </div>
-          )}
+          </p>
         </div>
-
-        {error && (
-          <div
-            role="alert"
-            className="mx-4 mt-3 whitespace-pre-wrap break-words rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-300"
+        <div className="ml-auto flex items-center gap-1">
+          <Button
+            variant="ghost"
+            size="icon"
+            title="Refresh now"
+            aria-label="Refresh now"
+            onClick={() => load(true)}
+            className="h-7 w-7 rounded-none text-zinc-400 hover:text-white"
           >
-            {error}
-          </div>
-        )}
-
-        <div
-          ref={scrollRef}
-          onScroll={onScroll}
-          className="min-h-0 flex-1 overflow-auto bg-zinc-950/60 px-4 py-3 font-mono text-[11px] leading-relaxed select-text"
-        >
-          {buffer === undefined && loading ? (
-            <p className="text-zinc-500">Loading logs…</p>
-          ) : total === 0 ? (
-            <p className="text-zinc-500">(no log lines)</p>
-          ) : visible.length === 0 ? (
-            <p className="text-zinc-500">No lines match the current filter.</p>
-          ) : (
-            visible.map((r) => {
-              const color = r.pod ? PALETTE[podColorIndex(r.pod, PALETTE.length)] : null;
-              return (
-                <div
-                  key={r.i}
-                  className={`flex gap-2 ${wrap ? "whitespace-pre-wrap break-all" : "whitespace-pre"}`}
-                >
-                  {r.pod && (
-                    <span
-                      className={`shrink-0 ${color?.text ?? ""}`}
-                      title={r.container ? `${r.pod} / ${r.container}` : r.pod}
-                    >
-                      {r.pod}
-                    </span>
-                  )}
-                  {showTs && r.ts && <span className="shrink-0 text-zinc-600">{r.ts}</span>}
-                  <span className="min-w-0 text-zinc-300">{r.message}</span>
-                </div>
-              );
-            })
-          )}
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            title="Copy all lines"
+            aria-label="Copy all lines"
+            onClick={copyAll}
+            disabled={total === 0}
+            className="h-7 w-7 rounded-none text-zinc-400 hover:text-white"
+          >
+            <Copy className="h-3.5 w-3.5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            title="Close"
+            aria-label="Close logs"
+            onClick={onClose}
+            className="h-7 w-7 rounded-none text-zinc-400 hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </Button>
         </div>
       </div>
-    </div>
+
+      <div className="space-y-2 border-b border-zinc-800/80 px-4 py-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          {editable && (
+            <form
+              className="flex items-center gap-1.5"
+              onSubmit={(e) => {
+                e.preventDefault();
+                applySelector();
+              }}
+            >
+              <input
+                value={selectorDraft}
+                onChange={(e) => setSelectorDraft(e.target.value)}
+                placeholder="label selector, e.g. app=web"
+                aria-label="Label selector"
+                spellCheck={false}
+                className="h-7 w-64 rounded-none border border-zinc-800 bg-zinc-950 px-2 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-indigo-500"
+              />
+              <Button type="submit" variant="outline" size="sm" className="h-7 rounded-none px-2.5 text-[11px]">
+                Load
+              </Button>
+            </form>
+          )}
+          <label className="flex items-center gap-1.5 text-[11px] text-zinc-500">
+            Tail
+            <select
+              value={tail}
+              onChange={(e) => setTail(Number(e.target.value))}
+              aria-label="Tail lines"
+              className="h-7 rounded-none border border-zinc-800 bg-zinc-950 px-2 text-[11px] text-zinc-200 focus:outline-none focus:border-indigo-500"
+            >
+              {TAIL_OPTIONS.map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            aria-pressed={follow}
+            onClick={toggleFollow}
+            className={pill(follow)}
+          >
+            {follow ? "Following" : "Paused"}
+          </button>
+          <button
+            type="button"
+            aria-pressed={showTs}
+            onClick={() => setShowTs((v) => !v)}
+            className={pill(showTs)}
+          >
+            Timestamps
+          </button>
+          <button
+            type="button"
+            aria-pressed={wrap}
+            onClick={() => setWrap((v) => !v)}
+            className={pill(wrap)}
+          >
+            Wrap
+          </button>
+          <input
+            value={textFilter}
+            onChange={(e) => setTextFilter(e.target.value)}
+            placeholder="Filter text…"
+            aria-label="Filter text"
+            className="ml-auto h-7 w-56 rounded-none border border-zinc-800 bg-zinc-950 px-2 text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-indigo-500"
+          />
+          <span className="text-[11px] tabular-nums text-zinc-500">
+            {visible.length} / {total} lines
+          </span>
+          {loading && <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-500" />}
+        </div>
+
+        {pods.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[10px] uppercase tracking-wider text-zinc-500">Pods</span>
+            {pods.map((pod) => {
+              const color = PALETTE[podColorIndex(pod, PALETTE.length)];
+              const on = !hiddenPods.has(pod);
+              return (
+                <button
+                  key={pod}
+                  type="button"
+                  aria-pressed={on}
+                  onClick={() => togglePod(pod)}
+                  title={on ? `Hide ${pod}` : `Show ${pod}`}
+                  className={`inline-flex max-w-72 items-center gap-1.5 rounded-none border px-2 py-0.5 font-mono text-[10px] transition-opacity ${
+                    on ? color.chip : "border-zinc-800 text-zinc-600 opacity-50 line-through"
+                  }`}
+                >
+                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${color.dot}`} />
+                  <span className="truncate">{pod}</span>
+                </button>
+              );
+            })}
+            {hiddenPods.size > 0 && (
+              <button
+                type="button"
+                onClick={() => setHiddenPods(new Set())}
+                className="text-[11px] text-indigo-300 hover:text-indigo-200"
+              >
+                show all
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {error && (
+        <div
+          role="alert"
+          className="mx-4 mt-3 whitespace-pre-wrap break-words rounded-none border border-rose-500/30 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-300"
+        >
+          {error}
+        </div>
+      )}
+
+      <div
+        ref={scrollRef}
+        onScroll={onScroll}
+        className="min-h-0 flex-1 overflow-auto bg-zinc-950/60 px-4 py-3 font-mono text-[11px] leading-relaxed select-text"
+      >
+        {buffer === undefined && loading ? (
+          <p className="text-zinc-500">Loading logs…</p>
+        ) : total === 0 ? (
+          <p className="text-zinc-500">(no log lines)</p>
+        ) : visible.length === 0 ? (
+          <p className="text-zinc-500">No lines match the current filter.</p>
+        ) : (
+          visible.map((r) => {
+            const color = r.pod ? PALETTE[podColorIndex(r.pod, PALETTE.length)] : null;
+            return (
+              <div
+                key={r.i}
+                className={`flex gap-2 ${wrap ? "whitespace-pre-wrap break-all" : "whitespace-pre"}`}
+              >
+                {r.pod && (
+                  <span
+                    className={`shrink-0 ${color?.text ?? ""}`}
+                    title={r.container ? `${r.pod} / ${r.container}` : r.pod}
+                  >
+                    {r.pod}
+                  </span>
+                )}
+                {showTs && r.ts && <span className="shrink-0 text-zinc-600">{r.ts}</span>}
+                <span className="min-w-0 text-zinc-300">{r.message}</span>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </ModalShell>
   );
 }

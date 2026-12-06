@@ -19,11 +19,11 @@ use crate::state::AppState;
 // Running buildx
 // ---------------------------------------------------------------------------
 
-fn host(state: &AppState) -> String {
-    format!("unix://{}", state.engine.socket().display())
+async fn host(state: &AppState) -> Result<String, String> {
+    state.active_docker_host().await
 }
 
-/// Run the bundled buildx with the engine's socket and shared buildx state.
+/// Run the bundled buildx with the active Docker host and shared buildx state.
 /// Returns stdout; a non-zero exit becomes the last `ERROR:` line (or the
 /// stderr tail).
 pub(crate) async fn buildx_run(
@@ -32,6 +32,7 @@ pub(crate) async fn buildx_run(
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Result<String, String> {
+    let docker_host = host(state).await?;
     let paths = state.engine.paths();
     let bin = crate::docker::engine::buildx_plugin(&paths);
     if !bin.is_file() {
@@ -39,7 +40,7 @@ pub(crate) async fn buildx_run(
     }
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.args(args)
-        .env("DOCKER_HOST", host(state))
+        .env("DOCKER_HOST", docker_host)
         .env("DOCKER_CONFIG", paths.current_dir.join("docker-config"))
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -130,9 +131,7 @@ pub(crate) async fn instance_create_core(state: &AppState, o: CreateInstance) ->
     let mut args: Vec<String> = vec!["create".into(), "--name".into(), o.name.trim().into(), "--driver".into(), driver.into()];
     let platforms: Vec<&str> = o.platforms.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
     for p in &platforms {
-        if !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_') {
-            return Err(format!("Invalid platform '{p}'"));
-        }
+        buildx::validate_platform(p)?;
     }
     if !platforms.is_empty() {
         args.push("--platform".into());
@@ -271,11 +270,18 @@ pub(crate) fn binfmt_status_from(dir: &Path) -> BinfmtStatus {
     BinfmtStatus { native, emulators, platforms }
 }
 
-#[tauri::command]
-pub async fn builder_binfmt_status() -> Result<BinfmtStatus, String> {
+pub(crate) async fn binfmt_status_core(state: &AppState) -> Result<BinfmtStatus, String> {
+    if state.remote_endpoint_active().await {
+        return Err("Host QEMU/binfmt_misc emulation status is only available for the local engine".to_string());
+    }
     tokio::task::spawn_blocking(|| binfmt_status_from(Path::new("/proc/sys/fs/binfmt_misc")))
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn builder_binfmt_status(state: State<'_, Arc<AppState>>) -> Result<BinfmtStatus, String> {
+    binfmt_status_core(&state).await
 }
 
 // ---------------------------------------------------------------------------
@@ -338,13 +344,13 @@ pub(crate) async fn cache_prune_core(state: &AppState, o: PruneOptions) -> Resul
         args.push("--filter".into());
         args.push(f.to_string());
     }
-    let keep = o.max_used_space.trim();
+    let keep: String = o.max_used_space.chars().filter(|c| !c.is_whitespace()).collect();
     if !keep.is_empty() {
         if !keep.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') {
             return Err(format!("Invalid size '{keep}' (e.g. 5GB)"));
         }
         args.push("--max-used-space".into());
-        args.push(keep.to_string());
+        args.push(keep);
     }
     let out = buildx_run(state, &args, None, Duration::from_secs(900)).await?;
     Ok(buildx::parse_prune_total(&out))
@@ -365,10 +371,25 @@ pub async fn builder_bake_plan(
     if !dir.is_absolute() || !dir.is_dir() {
         return Err(format!("'{context_dir}' is not a directory"));
     }
+    let canon_dir = dir.canonicalize().map_err(|e| format!("'{context_dir}': {e}"))?;
     let mut file_args = Vec::new();
     for f in files.iter().map(|f| f.trim()).filter(|f| !f.is_empty()) {
-        if f.contains("..") || f.starts_with('/') {
+        let fp = Path::new(f);
+        if fp.is_absolute()
+            || fp
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+        {
             return Err(format!("Bake file '{f}' must be inside the directory"));
+        }
+        let candidate = dir.join(fp);
+        if candidate.exists() || candidate.is_symlink() {
+            let canon_file = candidate
+                .canonicalize()
+                .map_err(|e| format!("Bake file '{f}': {e}"))?;
+            if !canon_file.starts_with(&canon_dir) {
+                return Err(format!("Bake file '{f}' escapes the directory"));
+            }
         }
         file_args.push("--file".to_string());
         file_args.push(f.to_string());
@@ -382,9 +403,15 @@ pub async fn builder_bake_plan(
         .filter(|v| !v.get("group").and_then(|g| g.as_bool()).unwrap_or(false))
         .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string))
         .collect();
+    for n in &names {
+        buildx::validate_bake_target(n)?;
+    }
     let mut print_args: Vec<String> = vec!["bake".into(), "--print".into()];
     print_args.extend(file_args.iter().cloned());
-    print_args.extend(names);
+    if !names.is_empty() {
+        print_args.push("--".into());
+        print_args.extend(names);
+    }
     let printed = buildx_run(&state, &print_args, Some(&dir), Duration::from_secs(60)).await?;
     let mut plan = buildx::parse_bake_print(&printed)?;
     // `--print` with explicit targets reports them as the default group;
@@ -522,19 +549,20 @@ fn scan_file(image: &str) -> PathBuf {
 /// Images being scanned right now (one scan per image at a time).
 static SCANNING: LazyLock<Mutex<HashMap<String, ()>>> = LazyLock::new(Default::default);
 
-fn trivy_cmd(state: &AppState) -> Result<tokio::process::Command, String> {
+async fn trivy_cmd(state: &AppState) -> Result<(tokio::process::Command, String), String> {
+    let docker_host = host(state).await?;
     let paths = state.engine.paths();
     let bin = crate::docker::engine::trivy_bin(&paths);
     if !bin.is_file() {
         return Err("Trivy is not installed — install it under Settings › Updates".to_string());
     }
     let mut cmd = tokio::process::Command::new(bin);
-    cmd.env("DOCKER_HOST", host(state))
+    cmd.env("DOCKER_HOST", &docker_host)
         .env("TRIVY_CACHE_DIR", crate::docker::engine::trivy_cache_dir(&paths))
         .env("TRIVY_NO_PROGRESS", "true")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    Ok(cmd)
+    Ok((cmd, docker_host))
 }
 
 fn check_image(image: &str) -> Result<String, String> {
@@ -579,10 +607,10 @@ pub(crate) async fn scan_core(
     }
     let _done = Done(image.clone());
 
-    let mut cmd = trivy_cmd(state)?;
+    let (mut cmd, docker_host) = trivy_cmd(state).await?;
     // Trivy's own 5 min default is too short for the first DB download on a slow link.
     cmd.args(["image", "--timeout", "25m", "--format", "json", "--scanners", "vuln", "--image-src", "docker", "--docker-host"])
-        .arg(host(state));
+        .arg(&docker_host);
     let sev: Vec<String> = severities
         .iter()
         .map(|s| s.trim().to_uppercase())
@@ -697,9 +725,9 @@ pub(crate) async fn sbom_core(state: &AppState, image: &str, format: &str, dest:
     if !dest_path.is_absolute() || !dest_path.parent().is_some_and(|p| p.is_dir()) {
         return Err("Pick an absolute path in an existing folder".to_string());
     }
-    let mut cmd = trivy_cmd(state)?;
+    let (mut cmd, docker_host) = trivy_cmd(state).await?;
     cmd.args(["image", "--timeout", "25m", "--format", format, "--image-src", "docker", "--docker-host"])
-        .arg(host(state))
+        .arg(&docker_host)
         .arg("--output")
         .arg(&dest_path)
         .arg(&image)

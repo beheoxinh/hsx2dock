@@ -1,12 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Copy, ExternalLink, Square } from "lucide-react";
-import { open } from "@tauri-apps/plugin-shell";
 import { Button } from "../ui/Button";
 import { Skeleton } from "../ui/Skeleton";
 import { StatusBadge } from "../ui/StatusBadge";
 import { useToast } from "../ui/Toast";
 import { useModal, type ModalChoice } from "../ui/ModalContext";
-import { api } from "../../lib/api";
+import { api, openExternalUrl } from "../../lib/api";
 import type { PortForwardInfo } from "../../types";
 import { forwardStatusTone } from "../../lib/portForward";
 
@@ -17,7 +16,10 @@ const errorText = (e: unknown): string => (e instanceof Error ? e.message : Stri
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 /** Lists the port-forwards of one cluster, with copy, open and stop actions. */
-export const PortForwardPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
+export const PortForwardPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
+  cluster,
+  refreshKey,
+}) => {
   const toast = useToast();
   const modal = useModal();
   const [items, setItems] = useState<PortForwardInfo[] | null>(null);
@@ -77,6 +79,10 @@ export const PortForwardPanel: React.FC<{ cluster: string }> = ({ cluster }) => 
     };
   }, [load]);
 
+  useEffect(() => {
+    if (refreshKey) void load();
+  }, [refreshKey, load]);
+
   const copyUrl = async (info: PortForwardInfo) => {
     try {
       await navigator.clipboard.writeText(info.url);
@@ -88,7 +94,7 @@ export const PortForwardPanel: React.FC<{ cluster: string }> = ({ cluster }) => 
 
   const openUrl = async (info: PortForwardInfo) => {
     try {
-      await open(info.url);
+      await openExternalUrl(info.url);
     } catch (e) {
       toast.error("Could not open URL", errorText(e));
     }

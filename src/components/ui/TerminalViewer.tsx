@@ -2,27 +2,65 @@ import React, { useEffect, useRef } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
+import { useTerminalFontSize } from "../../lib/terminalSettings";
 
 interface TerminalViewerProps {
   logs: string;
+}
+
+const MIN_OVERLAP_CHARS = 64;
+const PROBE_CHARS = 256;
+const MAX_PROBE_ATTEMPTS = 16;
+
+/**
+ * Computes the un-written tail of `next` relative to `prev`.
+ * Handles normal monotonic appends as well as sliding-window buffers where old
+ * lines are evicted from the front at the 5,000-line cap, returning `null`
+ * only when the buffer was replaced or cleared so a full reset is needed.
+ */
+function findIncrementalTail(prev: string, next: string): string | null {
+  if (!prev) return null;
+  if (next === prev) return "";
+  if (next.startsWith(prev)) return next.slice(prev.length);
+
+  if (next.length < MIN_OVERLAP_CHARS || prev.length < MIN_OVERLAP_CHARS) {
+    return null;
+  }
+
+  const probe = next.slice(0, Math.min(PROBE_CHARS, next.length));
+  let idx = prev.indexOf(probe);
+  let attempts = 0;
+
+  while (idx > 0 && attempts < MAX_PROBE_ATTEMPTS) {
+    attempts += 1;
+    const overlapLen = prev.length - idx;
+    if (overlapLen < MIN_OVERLAP_CHARS) break;
+    if (overlapLen <= next.length && next.startsWith(prev.slice(idx))) {
+      return next.slice(overlapLen);
+    }
+    idx = prev.indexOf(probe, idx + 1);
+  }
+
+  return null;
 }
 
 export const TerminalViewer: React.FC<TerminalViewerProps> = ({ logs }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
-  // What the terminal currently shows. Streaming logs only ever grow, so the
-  // new tail is appended; clearing and re-parsing the whole buffer on every
-  // change made long logs slower with each line.
+  const fontSize = useTerminalFontSize();
+  // What the terminal currently shows. Streaming logs only ever grow (or evict
+  // from the front at 5,000 lines), so only the new tail is appended.
   const writtenRef = useRef("");
 
   useEffect(() => {
-    if (!containerRef.current) return;
+    const el = containerRef.current;
+    if (!el) return;
 
     const term = new Terminal({
       cursorBlink: false,
       disableStdin: true,
-      fontSize: 12,
+      fontSize,
       fontFamily: "'JetBrains Mono', 'Fira Code', Menlo, Consolas, monospace",
       theme: {
         background: "#09090b",
@@ -51,8 +89,17 @@ export const TerminalViewer: React.FC<TerminalViewerProps> = ({ logs }) => {
 
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
-    term.open(containerRef.current);
-    fitAddon.fit();
+    term.open(el);
+
+    const safeFit = () => {
+      if (el.clientWidth === 0 || el.clientHeight === 0) return;
+      try {
+        fitAddon.fit();
+      } catch {
+        // ignore resize error on unmounted
+      }
+    };
+    safeFit();
 
     // Support keyboard copy (Ctrl+C / Ctrl+Shift+C / Cmd+C) when text is selected
     term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
@@ -71,33 +118,58 @@ export const TerminalViewer: React.FC<TerminalViewerProps> = ({ logs }) => {
     // A fresh terminal is empty, whatever an earlier instance had written.
     writtenRef.current = "";
 
-    const handleResize = () => {
-      try {
-        fitAddon.fit();
-      } catch (e) {
-        // ignore resize error on unmounted
-      }
-    };
-    window.addEventListener("resize", handleResize);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(safeFit) : null;
+    ro?.observe(el);
+    window.addEventListener("resize", safeFit);
 
     return () => {
-      window.removeEventListener("resize", handleResize);
+      ro?.disconnect();
+      window.removeEventListener("resize", safeFit);
+      termRef.current = null;
+      fitAddonRef.current = null;
       term.dispose();
     };
+    // fontSize updates are applied dynamically in the effect below without recreating the terminal.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     const term = termRef.current;
     if (!term) return;
+    if (term.options.fontSize !== fontSize) {
+      term.options.fontSize = fontSize;
+      const el = containerRef.current;
+      if (el && el.clientWidth > 0 && el.clientHeight > 0) {
+        try {
+          fitAddonRef.current?.fit();
+        } catch {
+          // ignore fit error
+        }
+      }
+    }
+  }, [fontSize]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
     const prev = writtenRef.current;
-    if (prev && logs.startsWith(prev)) {
-      const tail = logs.slice(prev.length);
+    if (prev === logs) return;
+
+    const tail = findIncrementalTail(prev, logs);
+    if (tail !== null) {
       if (tail) term.write(tail);
     } else {
-      // Replaced or trimmed content: start over.
+      // Replaced, cleared, or initial load: reset and write full buffer.
       term.reset();
-      term.write(logs);
-      fitAddonRef.current?.fit();
+      if (logs) term.write(logs);
+      const el = containerRef.current;
+      if (el && el.clientWidth > 0 && el.clientHeight > 0) {
+        try {
+          fitAddonRef.current?.fit();
+        } catch {
+          // ignore fit error
+        }
+      }
     }
     writtenRef.current = logs;
   }, [logs]);

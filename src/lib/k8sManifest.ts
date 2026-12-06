@@ -55,11 +55,14 @@ export function parseEnvLines(text: string): { pairs: [string, string][]; errors
 /** Problems with the form, empty when it can be generated. */
 export function validateQuickDeploy(input: QuickDeployInput): string[] {
   const errors: string[] = [];
-  if (!DNS_LABEL.test(input.name) || input.name.length > 63)
+  const name = input.name.trim();
+  const namespace = input.namespace.trim();
+  if (!DNS_LABEL.test(name) || name.length > 63)
     errors.push("Name must be a DNS label: lowercase letters, digits and '-' (max 63)");
   if (!input.image.trim() || /\s/.test(input.image.trim()))
     errors.push("Image is required and cannot contain spaces");
-  if (!DNS_LABEL.test(input.namespace)) errors.push("Namespace must be a DNS label");
+  if (!DNS_LABEL.test(namespace) || namespace.length > 63)
+    errors.push("Namespace must be a DNS label (max 63)");
   if (!Number.isInteger(input.replicas) || input.replicas < 0 || input.replicas > 50)
     errors.push("Replicas must be 0–50");
   if (!Number.isInteger(input.containerPort) || input.containerPort < 0 || input.containerPort > 65535)
@@ -80,7 +83,8 @@ function q(s: string): string {
 
 /** Deployment (+ Service) manifest for the quick-deploy form. */
 export function buildQuickDeploy(input: QuickDeployInput): string {
-  const { name, namespace } = input;
+  const name = input.name.trim();
+  const namespace = input.namespace.trim();
   const image = input.image.trim();
   const env = parseEnvLines(input.env).pairs;
   const lines: string[] = [

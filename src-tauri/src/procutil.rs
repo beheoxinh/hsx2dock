@@ -82,6 +82,11 @@ pub const PROBE: Duration = Duration::from_secs(10);
 /// How long the pipe readers get to reach EOF once the child has exited.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
+/// Maximum bytes kept in memory per stream (`stdout` / `stderr`) by
+/// [`output_with_timeout`]. Output beyond this limit is still drained to EOF
+/// so the child never blocks on a full pipe, without risking OOM.
+const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+
 /// `Command::output` with a deadline. On timeout the child is killed *and*
 /// reaped (no zombie left behind) and an error naming `label` is returned.
 /// Both pipes are drained on their own threads, so a chatty process cannot
@@ -112,7 +117,11 @@ pub fn output_with_timeout(
                 if n == 0 {
                     break;
                 }
-                writer.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
+                let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+                let remaining = MAX_CAPTURE_BYTES.saturating_sub(guard.len());
+                if remaining > 0 {
+                    guard.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
             }
         });
         (sink, handle)

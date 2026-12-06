@@ -266,6 +266,13 @@ pub fn validate_endpoint(kind: &str, uri: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("Address is required".to_string());
     }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '\'' | '"' | ';' | '`' | '$' | '|' | '&' | '<' | '>' | '\\')
+    }) {
+        return Err("Address contains invalid characters or whitespace".to_string());
+    }
     match kind {
         "tcp" => {
             if trimmed.starts_with("ssh://") || trimmed.starts_with("unix://") {
@@ -354,6 +361,9 @@ impl BuildOptions {
             return Err("Tag is required".to_string());
         }
         let context = std::path::PathBuf::from(raw_context);
+        if !context.is_absolute() {
+            return Err("Build context must be an absolute path".to_string());
+        }
         if !context.exists() {
             return Err(format!(
                 "Build context does not exist: {}",
@@ -520,6 +530,8 @@ pub struct ContainerDetails {
     pub stdin_open: bool,
     pub auto_remove: bool,
     pub read_only_rootfs: bool,
+    pub ip_address: String,
+    pub raw_json: String,
     /// Current resource limits, prefilled from the engine for editing.
     pub limits: ResourceLimits,
 }
@@ -1585,6 +1597,7 @@ pub struct ImageHistoryEntry {
     pub short_id: String,
     pub created: i64,
     pub created_by: String,
+    pub comment: String,
     pub tags: Vec<String>,
     pub size: i64,
 }

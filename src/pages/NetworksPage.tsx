@@ -6,6 +6,7 @@ import { Network, Plus, Trash2, Search, X } from "lucide-react";
 import { Card } from "../components/ui/Card";
 import { SkeletonList } from "../components/ui/Skeleton";
 import { Button } from "../components/ui/Button";
+import { ModalShell } from "../components/ui/ModalShell";
 import { api } from "../lib/api";
 import { truncateId } from "../lib/utils";
 import type { NetworkItem, DaemonState } from "../types";
@@ -43,20 +44,26 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
   const [networks, setNetworks] = useState<NetworkItem[]>([]);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [name, setName] = useState("");
   const [driver, setDriver] = useState("bridge");
   const [subnet, setSubnet] = useState("");
   const [gateway, setGateway] = useState("");
+  const [internal, setInternal] = useState(false);
+  const [attachable, setAttachable] = useState(true);
   const [creating, setCreating] = useState(false);
 
   const loadNetworks = async () => {
     try {
       setLoading(true);
+      setLoadError(null);
       const list = await api.listNetworks();
       setNetworks(list);
     } catch (e) {
-      console.error(e);
+      const msg = String(e);
+      setLoadError(msg);
+      toast.error("Failed to load networks", msg);
     } finally {
       setLoading(false);
     }
@@ -66,9 +73,25 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
     loadNetworks();
   }, [refreshKey]);
 
+  const resetForm = () => {
+    setName("");
+    setDriver("bridge");
+    setSubnet("");
+    setGateway("");
+    setInternal(false);
+    setAttachable(true);
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
+    if (gateway.trim() && !subnet.trim()) {
+      toast.error(
+        "Validation Error",
+        "A subnet (e.g. 172.28.0.0/16) is required when specifying a gateway."
+      );
+      return;
+    }
 
     try {
       setCreating(true);
@@ -76,12 +99,12 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
         name.trim(),
         driver,
         subnet.trim() || undefined,
-        gateway.trim() || undefined
+        gateway.trim() || undefined,
+        internal,
+        attachable
       );
       setModalOpen(false);
-      setName("");
-      setSubnet("");
-      setGateway("");
+      resetForm();
       await loadNetworks();
     } catch (err) {
       toast.error("Create Network Failed", String(err));
@@ -157,7 +180,7 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
               placeholder="Search networks..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="w-full h-9 pl-9 pr-4 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder-zinc-400 focus:outline-none focus:border-blue-500"
+              className="w-full h-9 pl-9 pr-4 rounded-none bg-zinc-900 border border-zinc-800 text-sm text-white placeholder-zinc-400 focus:outline-none focus:border-blue-500"
             />
           </div>
 
@@ -171,7 +194,10 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
           <Button
             variant="primary"
             size="sm"
-            onClick={() => setModalOpen(true)}
+            onClick={() => {
+              resetForm();
+              setModalOpen(true);
+            }}
             className="gap-2"
           >
             <Plus className="w-4 h-4" />
@@ -183,6 +209,14 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
       {/* Networks List */}
       <div className="flex-1 overflow-y-auto space-y-3 pb-8">
         {loading && networks.length === 0 && <SkeletonList rows={4} actions={3} />}
+        {loadError && (
+          <div className="p-4 border border-rose-500/30 bg-rose-500/10 rounded-none flex items-center justify-between gap-3 text-xs text-rose-300">
+            <span className="truncate">Could not load networks: {loadError}</span>
+            <Button variant="outline" size="sm" onClick={loadNetworks} className="shrink-0">
+              Retry
+            </Button>
+          </div>
+        )}
         <AnimatePresence>
           {progressive.visible.map((net) => {
             const isDefault = ["bridge", "host", "none"].includes(net.name);
@@ -195,9 +229,9 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, scale: 0.98 }}
               >
-                <Card className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 hover:border-zinc-700/80 transition-all">
+                <Card className="rounded-none flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 hover:border-zinc-700/80 transition-all">
                   <div className="flex items-start gap-4">
-                    <div className="w-10 h-10 rounded-xl bg-blue-500/10 border border-blue-500/20 flex items-center justify-center text-blue-400 shrink-0">
+                    <div className="w-10 h-10 rounded-none bg-blue-500/10 border border-blue-500/20 flex items-center justify-center text-blue-400 shrink-0">
                       <Network className="w-5 h-5" />
                     </div>
 
@@ -210,12 +244,12 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
                           {net.driver}
                         </span>
                         {net.protected && (
-                          <span className="px-1.5 py-0.5 rounded text-[10px] bg-sky-500/10 text-sky-300 border border-sky-500/30">
+                          <span className="px-1.5 py-0.5 rounded-none text-[10px] bg-sky-500/10 text-sky-300 border border-sky-500/30">
                             kind
                           </span>
                         )}
                         {isDefault && (
-                          <span className="px-1.5 py-0.5 rounded text-[10px] bg-zinc-800/80 text-zinc-500">
+                          <span className="px-1.5 py-0.5 rounded-none text-[10px] bg-zinc-800/80 text-zinc-500">
                             system
                           </span>
                         )}
@@ -256,7 +290,7 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
         </AnimatePresence>
         {progressive.hasMore && <div ref={progressive.sentinelRef} className="h-8" aria-hidden="true" />}
 
-        {!loading && filteredNetworks.length === 0 && (
+        {!loading && !loadError && filteredNetworks.length === 0 && (
           <div className="py-16 text-center text-zinc-400">
             <Network className="w-10 h-10 mx-auto text-zinc-400 mb-3" />
             <p className="font-medium text-white">No networks found</p>
@@ -265,94 +299,119 @@ export const NetworksPage: React.FC<NetworksPageProps> = ({
       </div>
 
       {/* Create Modal */}
-      {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div
-            className="fixed inset-0 bg-black/70 backdrop-blur-md"
+      <ModalShell
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        busy={creating}
+        ariaLabel="Create Network"
+        className="w-full max-w-md bg-zinc-950 border border-zinc-800 rounded-none shadow-2xl p-6 space-y-5"
+      >
+        <div className="flex items-center justify-between">
+          <h3 className="font-semibold text-lg text-white">Create Network</h3>
+          <Button
+            variant="ghost"
+            size="icon"
             onClick={() => setModalOpen(false)}
-          />
-          <motion.div
-            initial={{ opacity: 0, scale: 0.95 }}
-            animate={{ opacity: 1, scale: 1 }}
-            exit={{ opacity: 0, scale: 0.95 }}
-            className="relative w-full max-w-md bg-zinc-950 border border-zinc-800 rounded-2xl shadow-2xl p-6 z-10 space-y-5"
+            disabled={creating}
+            title="Close"
           >
-            <div className="flex items-center justify-between">
-              <h3 className="font-semibold text-lg text-white">Create Network</h3>
-              <Button variant="ghost" size="icon" onClick={() => setModalOpen(false)} title="Close">
-                <X className="w-5 h-5" />
-              </Button>
-            </div>
-
-            <form onSubmit={handleCreate} className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-                  Network Name *
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. app-tier, internal-db"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  required
-                  className="w-full h-10 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-                  Driver
-                </label>
-                <select
-                  value={driver}
-                  onChange={(e) => setDriver(e.target.value)}
-                  className="w-full h-10 px-3 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-white focus:outline-none focus:border-blue-500 cursor-pointer"
-                >
-                  <option value="bridge" className="bg-zinc-900 text-white">Bridge (Default)</option>
-                  <option value="macvlan" className="bg-zinc-900 text-white">Macvlan</option>
-                  <option value="ipvlan" className="bg-zinc-900 text-white">IPvlan</option>
-                  <option value="overlay" className="bg-zinc-900 text-white">Overlay</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-                  Subnet (Optional)
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. 172.28.0.0/16"
-                  value={subnet}
-                  onChange={(e) => setSubnet(e.target.value)}
-                  className="w-full h-10 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
-                  Gateway (Optional)
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. 172.28.0.1"
-                  value={gateway}
-                  onChange={(e) => setGateway(e.target.value)}
-                  className="w-full h-10 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500"
-                />
-              </div>
-
-              <div className="pt-2 flex justify-end gap-3">
-                <Button type="button" variant="ghost" onClick={() => setModalOpen(false)}>
-                  Cancel
-                </Button>
-                <Button type="submit" variant="primary" isLoading={creating}>
-                  Create
-                </Button>
-              </div>
-            </form>
-          </motion.div>
+            <X className="w-5 h-5" />
+          </Button>
         </div>
-      )}
+
+        <form onSubmit={handleCreate} className="space-y-4">
+          <div>
+            <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
+              Network Name *
+            </label>
+            <input
+              type="text"
+              placeholder="e.g. app-tier, internal-db"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              required
+              className="w-full h-10 px-3.5 rounded-none bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
+              Driver
+            </label>
+            <select
+              value={driver}
+              onChange={(e) => setDriver(e.target.value)}
+              className="w-full h-10 px-3 rounded-none bg-zinc-900 border border-zinc-800 text-xs text-white focus:outline-none focus:border-blue-500 cursor-pointer"
+            >
+              <option value="bridge" className="bg-zinc-900 text-white">Bridge (Default)</option>
+              <option value="macvlan" className="bg-zinc-900 text-white">Macvlan</option>
+              <option value="ipvlan" className="bg-zinc-900 text-white">IPvlan</option>
+              <option value="overlay" className="bg-zinc-900 text-white">Overlay</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
+              Subnet (Optional)
+            </label>
+            <input
+              type="text"
+              placeholder="e.g. 172.28.0.0/16"
+              value={subnet}
+              onChange={(e) => setSubnet(e.target.value)}
+              className="w-full h-10 px-3.5 rounded-none bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5">
+              Gateway (Optional)
+            </label>
+            <input
+              type="text"
+              placeholder="e.g. 172.28.0.1"
+              value={gateway}
+              onChange={(e) => setGateway(e.target.value)}
+              className="w-full h-10 px-3.5 rounded-none bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-blue-500"
+            />
+            {gateway.trim() && !subnet.trim() && (
+              <p className="text-[11px] text-amber-400 mt-1">
+                A subnet is required when specifying a gateway.
+              </p>
+            )}
+          </div>
+
+          <div className="space-y-2 pt-1">
+            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={internal}
+                onChange={(e) => setInternal(e.target.checked)}
+                className="rounded-none border-zinc-700 bg-zinc-900"
+              />
+              <span>Internal (restrict external access)</span>
+            </label>
+            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={attachable}
+                onChange={(e) => setAttachable(e.target.checked)}
+                className="rounded-none border-zinc-700 bg-zinc-900"
+              />
+              <span>Attachable (allow manual container attachment)</span>
+            </label>
+          </div>
+
+          <div className="pt-2 flex justify-end gap-3">
+            <Button type="button" variant="ghost" onClick={() => setModalOpen(false)} disabled={creating}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" isLoading={creating}>
+              Create
+            </Button>
+          </div>
+        </form>
+      </ModalShell>
     </div>
   );
 };

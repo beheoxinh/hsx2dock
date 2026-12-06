@@ -21,7 +21,10 @@ interface Snapshot {
  * Active incident alerts for one kind cluster. Refreshes on an interval and
  * applies pushed `cluster-alerts` events for this cluster.
  */
-export const AlertsPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
+export const AlertsPanel: React.FC<{ cluster: string; refreshKey?: number }> = ({
+  cluster,
+  refreshKey,
+}) => {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [failed, setFailed] = useState<{ cluster: string; message: string } | null>(null);
 
@@ -35,7 +38,10 @@ export const AlertsPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
       api
         .listClusterAlerts(cluster)
         .then((alerts) => {
-          if (!cancelled) setSnapshot({ cluster, alerts });
+          if (!cancelled) {
+            setSnapshot({ cluster, alerts });
+            setFailed(null);
+          }
         })
         .catch((e: unknown) => {
           if (!cancelled) setFailed({ cluster, message: String(e) });
@@ -56,6 +62,7 @@ export const AlertsPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
       listen<ClusterAlertsEvent>("cluster-alerts", (e) => {
         if (cancelled || e.payload.cluster !== cluster) return;
         setSnapshot({ cluster, alerts: e.payload.alerts });
+        setFailed(null);
       })
     );
 
@@ -65,7 +72,7 @@ export const AlertsPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
       document.removeEventListener("visibilitychange", onVisible);
       unlisten();
     };
-  }, [cluster]);
+  }, [cluster, refreshKey]);
 
   const current = snapshot?.cluster === cluster ? snapshot.alerts : null;
   const error = failed?.cluster === cluster ? failed.message : null;
@@ -84,7 +91,9 @@ export const AlertsPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
     <div className="rounded-none border border-zinc-800 bg-zinc-950">
       <div className="flex items-center justify-between border-b border-zinc-800 px-3 py-2">
         <h3 className="text-sm font-medium text-white">Alerts</h3>
-        <span className="text-xs tabular-nums text-zinc-500">{sorted.length} active</span>
+        {current !== null && (
+          <span className="text-xs tabular-nums text-zinc-500">{sorted.length} active</span>
+        )}
       </div>
 
       {error && (
@@ -93,7 +102,7 @@ export const AlertsPanel: React.FC<{ cluster: string }> = ({ cluster }) => {
         </div>
       )}
 
-      {sorted.length === 0 ? (
+      {current === null ? null : sorted.length === 0 ? (
         <div className="px-4 py-6 text-center text-sm text-zinc-500">No active alerts.</div>
       ) : (
         <ul className="divide-y divide-zinc-800">

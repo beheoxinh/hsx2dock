@@ -135,7 +135,7 @@ export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       if (e.key !== "Tab" || !dialogRef.current) return;
       const focusable = Array.from(
         dialogRef.current.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
+          'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
         )
       );
       if (focusable.length === 0) return;
@@ -202,7 +202,13 @@ export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) =
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => handleClose(currentOptions?.type === "prompt" ? null : false)}
+              onClick={() =>
+                handleClose(
+                  currentOptions?.type === "prompt" || currentOptions?.choices
+                    ? null
+                    : false
+                )
+              }
               className="absolute inset-0 bg-black/60 backdrop-blur-sm"
             />
 
@@ -230,7 +236,13 @@ export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) =
                 </div>
                 <button
                   type="button"
-                  onClick={() => handleClose(currentOptions?.type === "prompt" ? null : false)}
+                  onClick={() =>
+                handleClose(
+                  currentOptions?.type === "prompt" || currentOptions?.choices
+                    ? null
+                    : false
+                )
+              }
                   className="text-zinc-400 hover:text-white p-1 rounded-lg transition-colors cursor-pointer"
                 >
                   <X className="w-4 h-4" />
@@ -317,7 +329,13 @@ export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) =
                       <Button
                         type="button"
                         variant="ghost"
-                        onClick={() => handleClose(currentOptions?.type === "prompt" ? null : false)}
+                        onClick={() =>
+                handleClose(
+                  currentOptions?.type === "prompt" || currentOptions?.choices
+                    ? null
+                    : false
+                )
+              }
                       >
                         {currentOptions?.cancelText || "Cancel"}
                       </Button>

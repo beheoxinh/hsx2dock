@@ -54,6 +54,8 @@ pub struct GatewayRoute {
     pub strip_prefix: Option<bool>,
     pub container_name: Option<String>,
     pub group_name: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
     pub enabled: bool,
     pub auto_detected: bool,
 }
@@ -90,6 +92,7 @@ pub struct HostsFileModel {
     pub total_lines: usize,
 }
 
+#[derive(Clone)]
 pub struct CaddyPaths {
     pub root: PathBuf,
 }
@@ -179,7 +182,10 @@ pub fn probe_caddy_version(bin: &Path) -> Option<String> {
 
 /// Check available Caddy updates against the GitHub releases API.
 pub async fn check_caddy_update(paths: &CaddyPaths) -> Result<CaddyUpdateInfo> {
-    let (_, installed) = read_caddy_status(paths);
+    let paths_owned = paths.clone();
+    let (_, installed) = tokio::task::spawn_blocking(move || read_caddy_status(&paths_owned))
+        .await
+        .map_err(|e| anyhow::anyhow!("probing caddy status failed: {e}"))?;
     let latest = fetch_latest_caddy_release().await.unwrap_or_else(|_| CADDY_VERSION.to_string());
     let update_available = update_available(&latest, installed.as_deref());
     Ok(CaddyUpdateInfo {
@@ -210,6 +216,23 @@ async fn fetch_latest_caddy_release() -> Result<String> {
     Ok(normalize_version(tag).to_string())
 }
 
+/// Validates a Caddy release version (`[v]MAJOR.MINOR.PATCH[-suffix]`) before
+/// using it in a directory path or download URL.
+pub fn valid_caddy_version(v: &str) -> bool {
+    let v = normalize_version(v);
+    let (core, suffix) = v.split_once('-').unwrap_or((v, ""));
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|b| b.is_ascii_digit()))
+        && !v.ends_with('-')
+        && suffix.len() <= 32
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+}
+
 /// Download, verify checksum, extract and install Caddy version.
 pub async fn install_caddy_version<F>(
     paths: &CaddyPaths,
@@ -220,8 +243,8 @@ where
     F: FnMut(InstallProgress) + Send,
 {
     let version = normalize_version(version).to_string();
-    if version.is_empty() {
-        bail!("no caddy version specified");
+    if !valid_caddy_version(&version) {
+        bail!("invalid caddy version '{version}'");
     }
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
@@ -279,7 +302,14 @@ where
     ));
 
     let expected = fetch_caddy_checksum(&version, &asset).await?;
-    if let Err(e) = verify(&staging_archive, &expected) {
+    let verified = {
+        let archive_path = staging_archive.clone();
+        let expected_hash = expected.clone();
+        tokio::task::spawn_blocking(move || verify(&archive_path, &expected_hash))
+            .await
+            .map_err(|e| anyhow::anyhow!("verifying caddy checksum failed: {e}"))?
+    };
+    if let Err(e) = verified {
         let _ = std::fs::remove_file(&staging_archive);
         return Err(e).context("caddy checksum verification failed");
     }
@@ -328,7 +358,13 @@ where
         Some(0.9),
     ));
 
-    match probe_caddy_version(&staged) {
+    let probed = {
+        let staged_path = staged.clone();
+        tokio::task::spawn_blocking(move || probe_caddy_version(&staged_path))
+            .await
+            .map_err(|e| anyhow::anyhow!("probing staged caddy version failed: {e}"))?
+    };
+    match probed {
         Some(r) if r.starts_with(&version) => {}
         Some(r) => {
             let _ = std::fs::remove_file(&staged);
@@ -426,16 +462,53 @@ impl CaddySupervisor {
 
     /// Serve `http_port` only when Caddy can bind it. Probed when the port is
     /// first used (before our Caddy binds it) and remembered for later reloads.
-    fn bind_http(&self, bin: &Path, http_port: u16, owns_port: bool) -> bool {
-        let mut guard = self.http_listener.lock().unwrap_or_else(|e| e.into_inner());
-        match *guard {
-            Some((port, bind)) if port == http_port && owns_port => bind,
-            _ => {
-                let bind = http_port_bindable(bin, http_port);
-                *guard = Some((http_port, bind));
-                bind
+    async fn bind_http_async(&self, bin: &Path, http_port: u16, owns_port: bool) -> bool {
+        {
+            let guard = self.http_listener.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((port, bind)) = *guard {
+                if port == http_port && owns_port {
+                    return bind;
+                }
             }
         }
+        let bin = bin.to_path_buf();
+        let bind = tokio::task::spawn_blocking(move || http_port_bindable(&bin, http_port))
+            .await
+            .unwrap_or(false);
+        let mut guard = self.http_listener.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((http_port, bind));
+        bind
+    }
+
+    /// Ensures the Caddy binary has `cap_net_bind_service` when either port is
+    /// privileged (`< 1024`). Returns `Ok(true)` if the capability was freshly
+    /// granted (a running Caddy must be restarted to inherit the new cap).
+    pub async fn ensure_ports_capability(&self, http_port: u16, https_port: u16) -> Result<bool> {
+        if http_port >= 1024 && https_port >= 1024 {
+            return Ok(false);
+        }
+        let bin = self.paths.binary();
+        if !bin.is_file() {
+            bail!("Caddy binary not installed yet at {}", bin.display());
+        }
+        let check_bin = bin.clone();
+        let has_cap = tokio::task::spawn_blocking(move || has_net_bind_service(&check_bin))
+            .await
+            .unwrap_or(false);
+        if has_cap {
+            return Ok(false);
+        }
+        let grant_bin = bin.clone();
+        tokio::task::spawn_blocking(move || grant_net_bind_service(&grant_bin))
+            .await
+            .map_err(|e| anyhow::anyhow!("setcap task failed: {e}"))?
+            .with_context(|| {
+                format!(
+                    "ports {http_port}/{https_port} are privileged (<1024) — accept the \
+                     capability prompt, or pick ports above 1023 in the Gateway settings"
+                )
+            })?;
+        Ok(true)
     }
 
     pub async fn is_running(&self) -> bool {
@@ -475,20 +548,13 @@ impl CaddySupervisor {
         // permission denied" before the admin API ever comes up. Grant the
         // capability to the binary once (one pkexec prompt); a declined grant
         // surfaces as caddy's own bind error below.
-        if (http_port < 1024 || https_port < 1024) && !has_net_bind_service(&bin) {
-            grant_net_bind_service(&bin).with_context(|| {
-                format!(
-                    "ports {http_port}/{https_port} are privileged (<1024) — accept the \
-                     capability prompt, or pick ports above 1023 in the Gateway settings"
-                )
-            })?;
-        }
+        self.ensure_ports_capability(http_port, https_port).await?;
 
         if is_admin_api_live().await {
             bail!("Another program is already using the Caddy admin port 127.0.0.1:2019; stop it before starting the gateway");
         }
 
-        let bind_http = self.bind_http(&bin, http_port, false);
+        let bind_http = self.bind_http_async(&bin, http_port, false).await;
         let initial_json = generate_caddy_json(http_port, https_port, routes, bind_http)?;
 
         let mut cmd = Command::new(&bin);
@@ -550,7 +616,9 @@ impl CaddySupervisor {
         // request goes out for our own child, or for a Caddy adopted after a
         // crash that carries our gateway config, never for someone else's
         // Caddy that happens to own :2019.
-        if child.is_some() || is_gateway_live().await {
+        let had_child = child.is_some();
+        let was_adopted = !had_child && is_gateway_live().await;
+        if had_child || was_adopted {
             if let Ok(client) = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(3))
                 .build()
@@ -562,6 +630,14 @@ impl CaddySupervisor {
             let exited = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
             if exited.is_err() {
                 let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        } else if was_adopted {
+            for _ in 0..30 {
+                if !is_admin_api_live().await {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
         Ok(())
@@ -584,7 +660,7 @@ impl CaddySupervisor {
         routes: &[GatewayRoute],
     ) -> Result<()> {
         let bin = self.paths.binary();
-        let bind_http = self.bind_http(&bin, http_port, true);
+        let bind_http = self.bind_http_async(&bin, http_port, true).await;
         let json_body = generate_caddy_json(http_port, https_port, routes, bind_http)?;
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
@@ -1051,18 +1127,190 @@ pub fn validate_routes(routes: &[GatewayRoute]) -> Result<()> {
     Ok(())
 }
 
+// ---------------- Root CA trust verification ----------------
+
+/// Extracts DER-encoded certificates from all `-----BEGIN CERTIFICATE-----`
+/// blocks in `pem`.
+pub(crate) fn pem_certs_der(pem: &str) -> Vec<Vec<u8>> {
+    use base64::Engine as _;
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut certs = Vec::new();
+    let mut rest = pem;
+    while let Some(start) = rest.find(BEGIN) {
+        let after_begin = &rest[start + BEGIN.len()..];
+        let Some(end) = after_begin.find(END) else {
+            break;
+        };
+        let b64: String = after_begin[..end]
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(&b64) {
+            if !der.is_empty() {
+                certs.push(der);
+            }
+        }
+        rest = &after_begin[end + END.len()..];
+    }
+    certs
+}
+
+/// Checks whether `target_der` appears in a PEM bundle string.
+pub(crate) fn bundle_contains_der(bundle_pem: &str, target_der: &[u8]) -> bool {
+    pem_certs_der(bundle_pem)
+        .iter()
+        .any(|der| der.as_slice() == target_der)
+}
+
+fn caddy_root_ca_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(data) = dirs::data_dir() {
+        paths.push(data.join("caddy/pki/authorities/local/root.crt"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        paths.push(home.join(".local/share/caddy/pki/authorities/local/root.crt"));
+        #[cfg(target_os = "macos")]
+        paths.push(home.join("Library/Application Support/Caddy/pki/authorities/local/root.crt"));
+    }
+    paths
+}
+
+fn nss_db_dirs() -> Vec<PathBuf> {
+    let mut dirs_list = Vec::new();
+    let Some(home) = dirs::home_dir() else {
+        return dirs_list;
+    };
+    let nssdb = home.join(".pki/nssdb");
+    if nssdb.join("cert9.db").is_file() {
+        dirs_list.push(nssdb);
+    }
+    let ff = home.join(".mozilla/firefox");
+    if let Ok(entries) = std::fs::read_dir(ff) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.join("cert9.db").is_file() {
+                dirs_list.push(p);
+            }
+        }
+    }
+    dirs_list
+}
+
+fn nss_trusts_der(target_der: &[u8]) -> bool {
+    for db_dir in nss_db_dirs() {
+        let db_arg = format!("sql:{}", db_dir.display());
+        let mut list_cmd = std::process::Command::new("certutil");
+        list_cmd.args(["-L", "-d", &db_arg]);
+        let Ok(out) = crate::procutil::output_with_timeout(
+            list_cmd,
+            crate::procutil::PROBE,
+            "certutil list",
+        ) else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let listing = String::from_utf8_lossy(&out.stdout);
+        for line in listing.lines() {
+            let trimmed = line.trim_end();
+            if !trimmed.contains("Caddy") {
+                continue;
+            }
+            let Some(last_space) = trimmed.rfind(char::is_whitespace) else {
+                continue;
+            };
+            let trust_attrs = trimmed[last_space + 1..].trim();
+            let ssl_trust = trust_attrs.split(',').next().unwrap_or("");
+            if !ssl_trust.contains('C') && !ssl_trust.contains('T') {
+                continue;
+            }
+            let nickname = trimmed[..last_space].trim();
+            if nickname.is_empty() {
+                continue;
+            }
+            let mut export_cmd = std::process::Command::new("certutil");
+            export_cmd.args(["-L", "-d", &db_arg, "-n", nickname, "-a"]);
+            if let Ok(cert_out) = crate::procutil::output_with_timeout(
+                export_cmd,
+                crate::procutil::PROBE,
+                "certutil export",
+            ) {
+                if cert_out.status.success()
+                    && bundle_contains_der(&String::from_utf8_lossy(&cert_out.stdout), target_der)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Verifies Caddy's local PKI `root.crt` is present and trusted by the system
+/// CA store or NSS database. Must run on a blocking worker.
+pub fn is_root_ca_trusted(installed: bool) -> bool {
+    if !installed {
+        return false;
+    }
+    let Some(root_pem) = caddy_root_ca_paths()
+        .into_iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+    else {
+        return false;
+    };
+    let certs = pem_certs_der(&root_pem);
+    let Some(target_der) = certs.first() else {
+        return false;
+    };
+
+    const SYSTEM_BUNDLES: &[&str] = &[
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+    ];
+    for bundle in SYSTEM_BUNDLES {
+        if let Ok(content) = std::fs::read_to_string(bundle) {
+            if bundle_contains_der(&content, target_der) {
+                return true;
+            }
+        }
+    }
+
+    nss_trusts_der(target_der)
+}
+
 // ---------------- /etc/hosts helpers ----------------
 
 const HOSTS_MARKER_BEGIN: &str = "# --- BEGIN HSX2DOCK GATEWAY MANAGED ---";
 const HOSTS_MARKER_END: &str = "# --- END HSX2DOCK GATEWAY MANAGED ---";
 
+/// Serialises `/etc/hosts` read-modify-write passes so concurrent route syncs
+/// and manual edits cannot interleave and clobber each other.
+static HOSTS_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn inspect_hosts_sync(routes: &[GatewayRoute]) -> HostsSyncStatus {
+    let hosts_content = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
+    inspect_hosts_sync_with_content(routes, &hosts_content)
+}
+
+pub(crate) fn inspect_hosts_sync_with_content(
+    routes: &[GatewayRoute],
+    hosts_content: &str,
+) -> HostsSyncStatus {
     let mut custom_domains: Vec<String> = routes
         .iter()
         .filter(|r| r.enabled)
         .map(|r| {
-            let d = r.domain.trim().trim_start_matches("http://").trim_start_matches("https://");
-            d.split('/').next().unwrap_or("").to_string()
+            let d = r
+                .domain
+                .trim()
+                .trim_start_matches("http://")
+                .trim_start_matches("https://");
+            d.split('/').next().unwrap_or("").trim().to_ascii_lowercase()
         })
         .filter(|d| !d.is_empty() && !d.ends_with(".localhost") && d != "localhost")
         .collect();
@@ -1070,7 +1318,6 @@ pub fn inspect_hosts_sync(routes: &[GatewayRoute]) -> HostsSyncStatus {
     custom_domains.sort();
     custom_domains.dedup();
 
-    let hosts_content = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
     let mut in_hosts = Vec::new();
     let mut managed_block_present = false;
     let mut block_domains = Vec::new();
@@ -1088,10 +1335,11 @@ pub fn inspect_hosts_sync(routes: &[GatewayRoute]) -> HostsSyncStatus {
             continue;
         }
         if inside_block && !trimmed.starts_with('#') && !trimmed.is_empty() {
-            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            let code = trimmed.split('#').next().unwrap_or("").trim();
+            let parts: Vec<&str> = code.split_whitespace().collect();
             if parts.len() > 1 {
                 for h in &parts[1..] {
-                    block_domains.push(h.to_string());
+                    block_domains.push(h.to_ascii_lowercase());
                 }
             }
         }
@@ -1100,10 +1348,15 @@ pub fn inspect_hosts_sync(routes: &[GatewayRoute]) -> HostsSyncStatus {
     block_domains.dedup();
 
     for d in &custom_domains {
-        let pattern = d.to_string();
         if hosts_content.lines().any(|line| {
             let l = line.trim();
-            !l.starts_with('#') && l.split_whitespace().skip(1).any(|host| host == pattern)
+            if l.is_empty() || l.starts_with('#') {
+                return false;
+            }
+            let code = l.split('#').next().unwrap_or("").trim();
+            code.split_whitespace()
+                .skip(1)
+                .any(|host| host.eq_ignore_ascii_case(d))
         }) {
             in_hosts.push(d.clone());
         }
@@ -1223,6 +1476,7 @@ pub fn parse_hosts_file(routes: &[GatewayRoute]) -> HostsFileModel {
 }
 
 pub fn save_raw_hosts_content(new_content: &str) -> Result<()> {
+    let _serial = HOSTS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     // Validate syntax line-by-line first to prevent bricking /etc/hosts
     for (idx, line) in new_content.lines().enumerate() {
         let trimmed = line.trim();
@@ -1313,14 +1567,16 @@ fn write_hosts(new_content: &str, original: &str) -> Result<()> {
 }
 
 pub fn clear_app_hosts_entries() -> Result<()> {
+    let _serial = HOSTS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let original = std::fs::read_to_string("/etc/hosts").context("Cannot read /etc/hosts")?;
     let cleaned = without_managed_block(&original).join("\n") + "\n";
     write_hosts(&cleaned, &original)
 }
 
 pub fn update_hosts_file(routes: &[GatewayRoute]) -> Result<()> {
-    let status = inspect_hosts_sync(routes);
+    let _serial = HOSTS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let original = std::fs::read_to_string("/etc/hosts").context("Cannot read /etc/hosts")?;
+    let status = inspect_hosts_sync_with_content(routes, &original);
     let new_content = hosts_with_managed_block(&original, &status.managed_domains);
     write_hosts(&new_content, &original)
 }
@@ -1351,6 +1607,7 @@ mod tests {
             strip_prefix: None,
             container_name: None,
             group_name: None,
+            note: None,
             enabled: true,
             auto_detected: false,
         }
@@ -1455,5 +1712,44 @@ mod tests {
         // A missing binary has no file capabilities; getcap exits non-zero
         // (or prints nothing) and the probe must read that as "not granted".
         assert!(!has_net_bind_service(Path::new("/nonexistent/hsx2dock-caddy")));
+    }
+
+    #[test]
+    fn valid_caddy_version_rejects_traversal_and_accepts_semver() {
+        assert!(valid_caddy_version("2.11.7"));
+        assert!(valid_caddy_version("v2.11.7"));
+        assert!(valid_caddy_version("2.11.7-beta.1"));
+        assert!(!valid_caddy_version(""));
+        assert!(!valid_caddy_version("../2.11.7"));
+        assert!(!valid_caddy_version("2.11.7/extra"));
+        assert!(!valid_caddy_version("2.11"));
+        assert!(!valid_caddy_version("2.11.7-"));
+    }
+
+    #[test]
+    fn pem_der_bundle_matching_handles_whitespace_and_multiple_certs() {
+        use base64::Engine as _;
+        let cert_a = base64::engine::general_purpose::STANDARD.encode(b"cert-alpha");
+        let cert_b = base64::engine::general_purpose::STANDARD.encode(b"cert-beta");
+        let bundle = format!(
+            "-----BEGIN CERTIFICATE-----\n{cert_a}\n-----END CERTIFICATE-----\r\n\
+             -----BEGIN CERTIFICATE-----\r\n{cert_b}\r\n-----END CERTIFICATE-----\r\n"
+        );
+        assert!(bundle_contains_der(&bundle, b"cert-beta"));
+        assert!(!bundle_contains_der(&bundle, b"cert-gamma"));
+        assert!(!is_root_ca_trusted(false));
+    }
+
+    #[test]
+    fn hosts_sync_lowercases_and_ignores_inline_comments() {
+        let routes = vec![route("1", "MyApp.Test", None, "127.0.0.1:8080")];
+        let hosts = format!(
+            "127.0.0.1 localhost\n{HOSTS_MARKER_BEGIN}\n127.0.0.1\tmyapp.test # managed comment\n{HOSTS_MARKER_END}\n"
+        );
+        let st = inspect_hosts_sync_with_content(&routes, &hosts);
+        assert_eq!(st.managed_domains, vec!["myapp.test".to_string()]);
+        assert_eq!(st.in_hosts_domains, vec!["myapp.test".to_string()]);
+        assert!(st.synced);
+        assert!(!st.tampered);
     }
 }

@@ -14,7 +14,9 @@ export const Switch: React.FC<{
   label: string;
   title?: string;
   className?: string;
-}> = ({ checked, onChange, disabled, label, title, className }) => (
+  /** Hide the inline label text while preserving `aria-label` and `title`. */
+  hideLabel?: boolean;
+}> = ({ checked, onChange, disabled, label, title, className, hideLabel = false }) => (
   <button
     type="button"
     role="switch"
@@ -43,6 +45,8 @@ export const Switch: React.FC<{
         )}
       />
     </span>
-    <span className="text-xs text-zinc-400 group-hover:text-zinc-200">{label}</span>
+    {!hideLabel && (
+      <span className="text-xs text-zinc-400 group-hover:text-zinc-200">{label}</span>
+    )}
   </button>
 );

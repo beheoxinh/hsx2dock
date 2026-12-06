@@ -105,7 +105,7 @@ const CheckRow: React.FC<{
 }> = ({ check, busy, running, onRepair }) => {
   const tone = TONE[check.health];
   return (
-    <div className={`rounded-lg border px-3 py-2.5 ${tone.border} ${tone.bg}`}>
+    <div className={`rounded-none border px-3 py-2.5 ${tone.border} ${tone.bg}`}>
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-start gap-2 min-w-0">
           <HealthIcon health={check.health} className="w-4 h-4 mt-0.5 shrink-0" />
@@ -168,7 +168,7 @@ const CheckRow: React.FC<{
  * the repairs by hand. It is the visible half of `docker/doctor.rs`; the
  * invisible half runs automatically on every engine start.
  */
-export const EngineHealthCard: React.FC = () => {
+export const EngineHealthCard: React.FC<{ refreshKey?: number }> = ({ refreshKey = 0 }) => {
   const toast = useToast();
   const [report, setReport] = useState<EngineDoctorReport | null>(null);
   const [loading, setLoading] = useState(true);
@@ -205,7 +205,7 @@ export const EngineHealthCard: React.FC = () => {
 
   useEffect(() => {
     load();
-  }, [load]);
+  }, [load, refreshKey]);
 
   const runRepair = async (ids?: string[]) => {
     const all = !ids || ids.length === 0;
@@ -291,7 +291,7 @@ export const EngineHealthCard: React.FC = () => {
       </div>
 
       {remoteActive && (
-        <div className="rounded-lg border border-zinc-700/60 bg-zinc-900/40 px-3 py-2 text-xs text-zinc-400">
+        <div className="rounded-none border border-zinc-700/60 bg-zinc-900/40 px-3 py-2 text-xs text-zinc-400">
           A remote endpoint is active, so the bundled engine is not the one in use.
           Switch back to the bundled engine in <span className="text-zinc-300">Endpoints</span>{" "}
           above to diagnose and repair it.
@@ -299,7 +299,7 @@ export const EngineHealthCard: React.FC = () => {
       )}
 
       {error && (
-        <div className="rounded-lg border border-rose-500/30 bg-rose-500/5 px-3 py-2 text-xs text-rose-300 break-words">
+        <div className="rounded-none border border-rose-500/30 bg-rose-500/5 px-3 py-2 text-xs text-rose-300 break-words">
           Could not run the engine checks: {error}
         </div>
       )}
@@ -313,7 +313,7 @@ export const EngineHealthCard: React.FC = () => {
         <>
           {/* Summary strip: overall state, data root, engine reachability. */}
           <div
-            className={`flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border px-3 py-2 text-xs ${tone.border} ${tone.bg}`}
+            className={`flex flex-wrap items-center gap-x-4 gap-y-1 rounded-none border px-3 py-2 text-xs ${tone.border} ${tone.bg}`}
           >
             <span className={`flex items-center gap-1.5 font-medium ${tone.text}`}>
               <HealthIcon health={report.health} className="w-4 h-4" />
@@ -343,7 +343,7 @@ export const EngineHealthCard: React.FC = () => {
           </div>
 
           {/* Containerd plugins — collapsed by default; the list is long. */}
-          <div className="rounded-lg border border-zinc-800 bg-zinc-900/30">
+          <div className="rounded-none border border-zinc-800 bg-zinc-900/30">
             <button
               type="button"
               onClick={() => setShowPlugins((v) => !v)}

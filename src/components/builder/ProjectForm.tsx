@@ -142,25 +142,49 @@ export const ProjectForm: React.FC<ProjectFormProps> = ({ initial, saving = fals
   const dockerfiles = ctx.info?.dockerfiles ?? [];
   const suggested = ctx.info?.suggested_tag ?? "";
 
-  const patch = (next: Partial<BuildProject>) => setP((prev) => ({ ...prev, ...next }));
+  const applyPatch = (prev: BuildProject, next: Partial<BuildProject>): BuildProject => {
+    const merged = { ...prev, ...next };
+    if (merged.output !== "load") {
+      merged.push_after = false;
+      merged.kind_cluster = "";
+    }
+    if (merged.output !== "oci" && merged.output !== "tar") {
+      merged.output_dest = "";
+    }
+    if (isRemoteContext(merged.context_dir)) {
+      merged.watch = false;
+      if (merged.kind === "bake") merged.kind = "dockerfile";
+    }
+    if (merged.kind === "bake" && (merged.output === "oci" || merged.output === "tar")) {
+      merged.output = "load";
+      merged.output_dest = "";
+    }
+    if (merged.tags.every((t) => !t.trim())) {
+      merged.push_after = false;
+      merged.kind_cluster = "";
+    }
+    return merged;
+  };
+
+  const patch = (next: Partial<BuildProject>) => setP((prev) => applyPatch(prev, next));
 
   const setTag = (i: number, value: string) =>
-    setP((prev) => ({ ...prev, tags: prev.tags.map((t, j) => (j === i ? value : t)) }));
+    setP((prev) => applyPatch(prev, { tags: prev.tags.map((t, j) => (j === i ? value : t)) }));
 
   const addTag = (value = "") =>
     setP((prev) => {
       if (value && prev.tags.map((t) => t.trim()).includes(value)) return prev;
-      return { ...prev, tags: [...prev.tags, value] };
+      return applyPatch(prev, { tags: [...prev.tags, value] });
     });
 
   const removeTag = (i: number) =>
-    setP((prev) => ({ ...prev, tags: prev.tags.length > 1 ? prev.tags.filter((_, j) => j !== i) : [""] }));
+    setP((prev) => applyPatch(prev, { tags: prev.tags.length > 1 ? prev.tags.filter((_, j) => j !== i) : [""] }));
 
   /** Appends a template token to the tag field last focused (or the first one). */
   const insertToken = (token: string) => {
     setP((prev) => {
       const i = Math.min(lastTag, prev.tags.length - 1);
-      return { ...prev, tags: prev.tags.map((t, j) => (j === i ? `${t}{${token}}` : t)) };
+      return applyPatch(prev, { tags: prev.tags.map((t, j) => (j === i ? `${t}{${token}}` : t)) });
     });
   };
 
@@ -212,9 +236,9 @@ export const ProjectForm: React.FC<ProjectFormProps> = ({ initial, saving = fals
                 aria-pressed={p.kind === k}
                 disabled={k === "bake" && remote}
                 title={k === "bake" ? "Build from a docker-bake file (local context only)" : "Build from one Dockerfile"}
-                onClick={() => patch({ kind: k, output: k === "bake" && (p.output === "oci" || p.output === "tar") ? "load" : p.output })}
+                onClick={() => patch({ kind: k })}
                 className={cn(
-                  "h-8 border px-3 text-xs disabled:opacity-40",
+                  "h-8 rounded-none border px-3 text-xs disabled:opacity-40",
                   p.kind === k ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-200" : "border-zinc-700 text-zinc-400 hover:text-zinc-200"
                 )}
               >
@@ -274,7 +298,7 @@ export const ProjectForm: React.FC<ProjectFormProps> = ({ initial, saving = fals
               {!remote && dockerfiles.length > 0 && (
                 <select
                   aria-label="Dockerfiles found in the context"
-                  className={cn(inputClass, "w-auto shrink-0")}
+                  className={cn(inputClass, "w-auto shrink-0 rounded-none")}
                   value={dockerfiles.includes(p.dockerfile) ? p.dockerfile : ""}
                   onChange={(e) => e.target.value && patch({ dockerfile: e.target.value })}
                 >
@@ -290,25 +314,40 @@ export const ProjectForm: React.FC<ProjectFormProps> = ({ initial, saving = fals
             {shownErr("dockerfile") && <p className={errorText}>{shownErr("dockerfile")}</p>}
             {stages.error && <p className="mt-1 text-[11px] text-zinc-500">{stages.error}</p>}
           </div>
-          {!remote && (
-            <div>
-              <label className={sectionLabel} htmlFor="bp-target">Target stage</label>
-              <select id="bp-target" className={inputClass} value={p.target} onChange={(e) => patch({ target: e.target.value })}>
-                <option value="">(last stage)</option>
-                {!targetInList && <option value={p.target}>{p.target} (not found in Dockerfile)</option>}
-                {targetOptions.map((s) => (
-                  <option key={`${s.index}-${s.name}`} value={s.name ?? ""}>
-                    {s.name} · from {s.base}
-                  </option>
-                ))}
-              </select>
-              <p className="mt-1 text-[11px] text-zinc-500">
-                {stages.list.length > 0
-                  ? `${stages.list.length} stage${stages.list.length === 1 ? "" : "s"} found`
-                  : "Stages appear once the Dockerfile is found."}
-              </p>
-            </div>
-          )}
+          <div>
+            <label className={sectionLabel} htmlFor="bp-target">Target stage</label>
+            {remote ? (
+              <>
+                <input
+                  id="bp-target"
+                  className={cn(inputClass, "rounded-none font-mono")}
+                  value={p.target}
+                  placeholder="builder (optional)"
+                  onChange={(e) => patch({ target: e.target.value })}
+                />
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  Optional stage name from the remote Dockerfile (FROM … AS name).
+                </p>
+              </>
+            ) : (
+              <>
+                <select id="bp-target" className={cn(inputClass, "rounded-none")} value={p.target} onChange={(e) => patch({ target: e.target.value })}>
+                  <option value="">(last stage)</option>
+                  {!targetInList && <option value={p.target}>{p.target} (not found in Dockerfile)</option>}
+                  {targetOptions.map((s) => (
+                    <option key={`${s.index}-${s.name}`} value={s.name ?? ""}>
+                      {s.name} · from {s.base}
+                    </option>
+                  ))}
+                </select>
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  {stages.list.length > 0
+                    ? `${stages.list.length} stage${stages.list.length === 1 ? "" : "s"} found`
+                    : "Stages appear once the Dockerfile is found."}
+                </p>
+              </>
+            )}
+          </div>
         </div>
       )}
 
@@ -391,63 +430,65 @@ export const ProjectForm: React.FC<ProjectFormProps> = ({ initial, saving = fals
 
       {/* Collapsible sections */}
       <div className="space-y-2">
-        <FormSection
-          title="Build arguments"
-          summary={p.build_args.length ? `${p.build_args.length} set` : undefined}
-          error={sectionErr("args")}
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] text-zinc-500">Values are stored in the project and shown masked.</span>
-            <button
-              type="button"
-              onClick={() => setShowArgs((v) => !v)}
-              className="flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200"
-            >
-              {showArgs ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-              {showArgs ? "Hide values" : "Show values"}
-            </button>
-          </div>
-          <div className="space-y-1.5">
-            {p.build_args.map((a, i) => (
-              <div key={i} className="grid grid-cols-[1fr_1fr_auto] gap-2">
-                <input
-                  aria-label={`Build argument ${i + 1} name`}
-                  className={cn(inputClass, "font-mono")}
-                  value={a.key}
-                  placeholder="NAME"
-                  onChange={(e) => setArg(i, { key: e.target.value })}
-                />
-                <input
-                  aria-label={`Build argument ${i + 1} value`}
-                  className={cn(inputClass, "font-mono")}
-                  type={showArgs ? "text" : "password"}
-                  autoComplete="off"
-                  value={a.value}
-                  placeholder="value"
-                  onChange={(e) => setArg(i, { value: e.target.value })}
-                />
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-8 w-8 rounded-none"
-                  title="Remove build argument"
-                  onClick={() => setP((prev) => ({ ...prev, build_args: prev.build_args.filter((_, j) => j !== i) }))}
-                >
-                  <X className="h-3.5 w-3.5" />
-                </Button>
-              </div>
-            ))}
-          </div>
-          <Button
-            size="sm"
-            variant="outline"
-            className="rounded-none"
-            onClick={() => setP((prev) => ({ ...prev, build_args: [...prev.build_args, { key: "", value: "" }] }))}
+        {!isBake && (
+          <FormSection
+            title="Build arguments"
+            summary={p.build_args.length ? `${p.build_args.length} set` : undefined}
+            error={sectionErr("args")}
           >
-            <Plus className="h-3.5 w-3.5" /> Add argument
-          </Button>
-          {shownErr("build_args") && <p className={errorText}>{shownErr("build_args")}</p>}
-        </FormSection>
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] text-zinc-500">Values are stored in the project and shown masked.</span>
+              <button
+                type="button"
+                onClick={() => setShowArgs((v) => !v)}
+                className="flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200"
+              >
+                {showArgs ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                {showArgs ? "Hide values" : "Show values"}
+              </button>
+            </div>
+            <div className="space-y-1.5">
+              {p.build_args.map((a, i) => (
+                <div key={i} className="grid grid-cols-[1fr_1fr_auto] gap-2">
+                  <input
+                    aria-label={`Build argument ${i + 1} name`}
+                    className={cn(inputClass, "rounded-none font-mono")}
+                    value={a.key}
+                    placeholder="NAME"
+                    onChange={(e) => setArg(i, { key: e.target.value })}
+                  />
+                  <input
+                    aria-label={`Build argument ${i + 1} value`}
+                    className={cn(inputClass, "rounded-none font-mono")}
+                    type={showArgs ? "text" : "password"}
+                    autoComplete="off"
+                    value={a.value}
+                    placeholder="value"
+                    onChange={(e) => setArg(i, { value: e.target.value })}
+                  />
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8 rounded-none"
+                    title="Remove build argument"
+                    onClick={() => setP((prev) => ({ ...prev, build_args: prev.build_args.filter((_, j) => j !== i) }))}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              ))}
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              className="rounded-none"
+              onClick={() => setP((prev) => ({ ...prev, build_args: [...prev.build_args, { key: "", value: "" }] }))}
+            >
+              <Plus className="h-3.5 w-3.5" /> Add argument
+            </Button>
+            {shownErr("build_args") && <p className={errorText}>{shownErr("build_args")}</p>}
+          </FormSection>
+        )}
 
         <FormSection
           title="Platforms"
@@ -461,17 +502,21 @@ export const ProjectForm: React.FC<ProjectFormProps> = ({ initial, saving = fals
           <BuilderSection builder={p.builder} output={p.output} onChange={(builder) => patch({ builder })} />
         </FormSection>
 
-        <FormSection
-          title="Secrets and SSH"
-          summary={p.secrets.length || p.ssh ? `${p.secrets.length} secret${p.secrets.length === 1 ? "" : "s"}${p.ssh ? " · ssh" : ""}` : undefined}
-          error={sectionErr("secrets")}
-        >
-          <SecretsSection secrets={p.secrets} ssh={p.ssh} error={shownErr("secrets")} onChange={patch} />
-        </FormSection>
+        {!isBake && (
+          <FormSection
+            title="Secrets and SSH"
+            summary={p.secrets.length || p.ssh ? `${p.secrets.length} secret${p.secrets.length === 1 ? "" : "s"}${p.ssh ? " · ssh" : ""}` : undefined}
+            error={sectionErr("secrets")}
+          >
+            <SecretsSection secrets={p.secrets} ssh={p.ssh} error={shownErr("secrets")} onChange={patch} />
+          </FormSection>
+        )}
 
-        <FormSection title="Advanced" summary={advancedCount ? `${advancedCount} set` : undefined} error={sectionErr("advanced")}>
-          <AdvancedSection project={p} errors={submitted ? errors : {}} onChange={patch} />
-        </FormSection>
+        {!isBake && (
+          <FormSection title="Advanced" summary={advancedCount ? `${advancedCount} set` : undefined} error={sectionErr("advanced")}>
+            <AdvancedSection project={p} errors={submitted ? errors : {}} onChange={patch} />
+          </FormSection>
+        )}
 
         <FormSection
           title="Output and deploy"

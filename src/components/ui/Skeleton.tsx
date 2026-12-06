@@ -13,7 +13,7 @@ export const Skeleton: React.FC<React.HTMLAttributes<HTMLDivElement> & { pulse?:
 }) => (
   <div
     aria-hidden="true"
-    className={cn("skeleton rounded-md bg-zinc-800/70", pulse && "animate-pulse", className)}
+    className={cn("skeleton rounded-none bg-zinc-800/70", pulse && "animate-pulse", className)}
     {...props}
   />
 );
@@ -47,28 +47,28 @@ export const ListRowSkeleton: React.FC<{
   <div
     aria-hidden="true"
     className={cn(
-      "bg-zinc-900/60 backdrop-blur-xl border border-zinc-800/80 rounded-2xl shadow-xl",
+      "bg-zinc-900/60 backdrop-blur-xl border border-zinc-800/80 rounded-none shadow-xl",
       dense ? "p-3" : "p-5",
       className
     )}
   >
     <div className="flex items-center gap-4">
-      <Skeleton className={cn("rounded-xl shrink-0", dense ? "h-9 w-9" : "h-11 w-11")} />
+      <Skeleton className={cn("rounded-none shrink-0", dense ? "h-9 w-9" : "h-11 w-11")} />
       <div className="min-w-0 flex-1 space-y-2">
         <Skeleton className="h-3.5 w-1/3 min-w-[120px]" />
         <Skeleton className="h-3 w-1/2 min-w-[160px]" />
       </div>
       <div className="flex items-center gap-1.5 shrink-0">
         {Array.from({ length: actions }, (_, i) => (
-          <Skeleton key={i} className="h-8 w-8 rounded-lg" />
+          <Skeleton key={i} className="h-8 w-8 rounded-none" />
         ))}
       </div>
     </div>
     {!dense && (
       <div className="mt-4 flex items-center gap-2">
-        <Skeleton className="h-5 w-20 rounded-md" />
-        <Skeleton className="h-5 w-20 rounded-md" />
-        <Skeleton className="h-5 w-24 rounded-md" />
+        <Skeleton className="h-5 w-20 rounded-none" />
+        <Skeleton className="h-5 w-20 rounded-none" />
+        <Skeleton className="h-5 w-24 rounded-none" />
       </div>
     )}
   </div>
@@ -93,7 +93,7 @@ export const StatTileSkeleton: React.FC<{ className?: string }> = ({ className }
   <div
     aria-hidden="true"
     className={cn(
-      "bg-zinc-900/60 backdrop-blur-xl border border-zinc-800/80 rounded-2xl p-5 space-y-3",
+      "bg-zinc-900/60 backdrop-blur-xl border border-zinc-800/80 rounded-none p-5 space-y-3",
       className
     )}
   >
@@ -178,26 +178,34 @@ export const ChartSkeleton: React.FC<{
 };
 
 /** Donut-shaped placeholder matching `DonutChart`'s ring + legend layout. */
-export const DonutSkeleton: React.FC<{ className?: string }> = ({ className }) => (
+export const DonutSkeleton: React.FC<{ className?: string; pulse?: boolean }> = ({
+  className,
+  pulse = true,
+}) => (
   <div
     aria-hidden="true"
     className={cn("flex h-full min-h-0 items-center gap-3", className)}
   >
     <div className="relative aspect-square h-full max-h-[150px] shrink-0">
-      <div className="absolute inset-0 animate-pulse rounded-full border-[12px] border-zinc-800/80" />
+      <div
+        className={cn(
+          "absolute inset-0 rounded-full border-[12px] border-zinc-800/80",
+          pulse && "animate-pulse"
+        )}
+      />
       <div className="absolute inset-0 flex flex-col items-center justify-center gap-1">
-        <Skeleton className="h-3 w-12" />
-        <Skeleton className="h-2 w-8" />
+        <Skeleton pulse={pulse} className="h-3 w-12" />
+        <Skeleton pulse={pulse} className="h-2 w-8" />
       </div>
     </div>
     <div className="min-w-0 flex-1 space-y-2">
       {Array.from({ length: 4 }, (_, i) => (
         <div key={i} className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <Skeleton className="h-1.5 w-1.5 rounded-full" />
-            <Skeleton className="h-2.5 w-14" />
+            <Skeleton pulse={pulse} className="h-1.5 w-1.5 rounded-full" />
+            <Skeleton pulse={pulse} className="h-2.5 w-14" />
           </div>
-          <Skeleton className="h-2.5 w-20" />
+          <Skeleton pulse={pulse} className="h-2.5 w-20" />
         </div>
       ))}
     </div>
@@ -220,11 +228,11 @@ export const KeyValueSkeleton: React.FC<{
         key={i}
         className={cn(
           "flex items-center",
-          compact ? "gap-2 rounded-lg px-2.5 py-1.5" : "justify-between gap-3"
+          compact ? "gap-2 rounded-none px-2.5 py-1.5" : "justify-between gap-3"
         )}
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          {compact && <Skeleton className="h-4 w-4 shrink-0 rounded" />}
+          {compact && <Skeleton className="h-4 w-4 shrink-0 rounded-none" />}
           <div className="min-w-0 flex-1 space-y-1">
             <Skeleton
               className={cn("h-2.5", i % 2 === 0 ? "w-2/5" : "w-1/3")}

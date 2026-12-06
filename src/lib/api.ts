@@ -1,6 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
+import { open as shellOpen } from "@tauri-apps/plugin-shell";
 import { createCoalescedFetch } from "./coalesce";
+
+/** Opens an external HTTP/HTTPS URL safely via Tauri's shell plugin. */
+export async function openExternalUrl(url: string): Promise<void> {
+  const trimmed = url.trim();
+  if (!/^https?:\/\//i.test(trimmed)) {
+    throw new Error(`Refused to open non-HTTP(S) URL: ${trimmed}`);
+  }
+  await shellOpen(trimmed);
+}
 import type {
   ContainerOp,
   ContainerOpsSnapshot,
@@ -307,8 +317,13 @@ export const api = {
 
   // Volumes
   listVolumes: () => invoke<VolumeItem[]>("list_volumes"),
-  createVolume: (name: string, driver: string = "local") =>
-    invoke<void>("create_volume", { name, driver }),
+  createVolume: (
+    name: string,
+    driver: string = "local",
+    driverOpts?: Record<string, string>,
+    labels?: Record<string, string>
+  ) =>
+    invoke<void>("create_volume", { name, driver, driverOpts, labels }),
   removeVolume: (name: string, force: boolean = false) =>
     invoke<void>("remove_volume", { name, force }),
   pruneVolumes: () => invoke<number>("prune_volumes"),
@@ -527,8 +542,13 @@ export const api = {
     invoke<K8sClusterSummary>("get_cluster_summary", { cluster }),
   setClusterPrefs: (cluster: string, prefs: KindClusterPrefs) =>
     invoke<void>("set_cluster_prefs", { cluster, prefs }),
-  getPodLogs: (cluster: string, namespace: string, name: string, tail?: number) =>
-    invoke<string>("get_pod_logs", { cluster, namespace, name, tail }),
+  getPodLogs: (
+    cluster: string,
+    namespace: string,
+    name: string,
+    tail?: number,
+    container?: string
+  ) => invoke<string>("get_pod_logs", { cluster, namespace, name, tail, container }),
   getResourceYaml: (
     cluster: string,
     kind: string,

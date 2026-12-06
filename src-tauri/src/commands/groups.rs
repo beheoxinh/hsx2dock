@@ -133,9 +133,11 @@ fn auto_start_for(groups: &[ContainerGroup], allowed: &HashSet<&str>, c: &Contai
     })
 }
 
-/// Enforces Docker restart policy (`"no"` vs `"unless-stopped"`) based on group auto-start settings.
-/// When auto-start is OFF, setting restart policy to `"no"` prevents dockerd from resurrecting
-/// containers independently upon engine restart.
+/// Enforces Docker restart policy (`"unless-stopped"`) for containers whose group
+/// has auto-start enabled. Containers whose group has auto-start OFF keep
+/// their existing user or Compose restart policy (`unless-stopped`, `always`,
+/// `on-failure`, or `no`) — `auto_start_groups` stops any container that dockerd
+/// brings up on engine boot when its group's auto-start is off.
 ///
 /// Inspects run with bounded concurrency, and a container whose policy was
 /// already seen at the target value is skipped without an inspect.
@@ -162,7 +164,10 @@ pub async fn enforce_groups_restart_policy(
             .iter()
             .filter_map(|c| {
                 let on = auto_start_for(groups, &allowed, c)?;
-                let target = if on { "unless-stopped" } else { "no" };
+                if !on {
+                    return None;
+                }
+                let target = "unless-stopped";
                 // A remembered policy is re-checked after a while: `docker
                 // update --restart` from a terminal changes it behind the app.
                 let known = seen.get(&c.id).is_some_and(|(p, at)| {
@@ -215,10 +220,9 @@ pub async fn enforce_groups_restart_policy(
     Ok(())
 }
 
-/// Whether a container's current restart policy already does what the group
-/// switch asks. Only the resurrect-on-boot policies are the app's to change:
-/// `on-failure[:N]` is a crash-recovery choice the user made (the boot pass
-/// stops it if the engine brings it back), and `always` already resurrects.
+/// Whether a container's current restart policy already satisfies what the
+/// group switch asks. User/Compose policies (`on-failure`, `unless-stopped`,
+/// `always`) are never downgraded to `"no"` behind the user's back.
 fn policy_satisfies(current: &str, target: &str) -> bool {
     let current = current.trim();
     if current.starts_with("on-failure") {
@@ -226,7 +230,7 @@ fn policy_satisfies(current: &str, target: &str) -> bool {
     }
     match target {
         "unless-stopped" => matches!(current, "unless-stopped" | "always"),
-        _ => matches!(current, "" | "no"),
+        _ => true,
     }
 }
 
@@ -656,7 +660,8 @@ mod tests {
         assert!(policy_satisfies("on-failure", "no"));
         assert!(policy_satisfies("on-failure", "unless-stopped"));
         assert!(policy_satisfies("always", "unless-stopped"));
-        assert!(!policy_satisfies("always", "no"));
+        assert!(policy_satisfies("always", "no"));
+        assert!(policy_satisfies("unless-stopped", "no"));
         assert!(!policy_satisfies("no", "unless-stopped"));
         assert!(policy_satisfies("", "no"));
     }

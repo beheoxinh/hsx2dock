@@ -37,7 +37,7 @@ export const SecretsSection: React.FC<{ secrets: BuildSecret[]; ssh: boolean; er
             />
             <select
               aria-label={`Secret ${i + 1} source`}
-              className={cn(inputClass, "w-auto")}
+              className={cn(inputClass, "w-auto rounded-none")}
               value={s.source}
               onChange={(e) => setSecret(i, { source: e.target.value === "env" ? "env" : "file" })}
             >
@@ -120,7 +120,7 @@ export const AdvancedSection: React.FC<{ project: BuildProject; errors: ProjectE
     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
       <div>
         <label className={sectionLabel} htmlFor="bp-network">Network</label>
-        <select id="bp-network" className={inputClass} value={p.network} onChange={(e) => onChange({ network: e.target.value })}>
+        <select id="bp-network" className={cn(inputClass, "rounded-none")} value={p.network} onChange={(e) => onChange({ network: e.target.value })}>
           {NETWORKS.map((n) => (
             <option key={n.value} value={n.value}>
               {n.label}

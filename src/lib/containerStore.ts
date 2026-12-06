@@ -1,9 +1,10 @@
-import { useSyncExternalStore } from "react";
+import { useRef, useSyncExternalStore } from "react";
 import { api, events } from "./api";
-import { containersEqual, reconcileContainers, sizesEqual } from "./containerGroups";
+import { containersEqual, reconcileContainers, reconcileStats, sizesEqual } from "./containerGroups";
 import type {
   ContainerGroup,
   ContainerItem,
+  ContainerStats,
   GatewayRoute,
 } from "../types";
 
@@ -47,11 +48,83 @@ let snapshot = EMPTY;
  * bump is older than what the store now holds and must not replace it.
  */
 let groupsSeq = 0;
+let storeEpoch = 0;
 const listeners = new Set<() => void>();
 let inflight: Promise<void> | null = null;
 let sizesInflight: Promise<void> | null = null;
 let ticksAttached = false;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+// Lightweight stats store so 2s container-stats-tick events only re-render the
+// specific cards or group aggregate badges whose figures actually moved.
+let statsMap: Record<string, ContainerStats> = {};
+const statsListeners = new Set<() => void>();
+let statsAttached = false;
+
+function subscribeStats(listener: () => void): () => void {
+  statsListeners.add(listener);
+  return () => statsListeners.delete(listener);
+}
+
+/** Attaches the 2s stats-tick listener once for the app lifetime. */
+export function startContainerStatsSync(): void {
+  if (statsAttached) return;
+  statsAttached = true;
+  events
+    .onContainerStatsTick((next) => {
+      const updated = reconcileStats(statsMap, next ?? {});
+      if (updated === statsMap) return;
+      statsMap = updated;
+      for (const l of statsListeners) l();
+    })
+    .catch(() => {
+      statsAttached = false;
+    });
+}
+
+/** Reads the current per-container stats map outside React. */
+export function getContainerStatsMap(): Record<string, ContainerStats> {
+  return statsMap;
+}
+
+/** Subscribes a single container card to its own live stats entry. */
+export function useContainerStats(id: string): ContainerStats | undefined {
+  return useSyncExternalStore(
+    subscribeStats,
+    () => statsMap[id],
+    () => statsMap[id]
+  );
+}
+
+/**
+ * Subscribes a group's header badges to the aggregate CPU and memory usage of
+ * its members without re-rendering the parent ContainersPage or sibling groups.
+ */
+export function useGroupAggregateStats(
+  memberIds: readonly string[]
+): { mem: number; cpu: number } {
+  const cacheRef = useRef<{ mem: number; cpu: number }>({ mem: 0, cpu: 0 });
+  return useSyncExternalStore(
+    subscribeStats,
+    () => {
+      let mem = 0;
+      let cpu = 0;
+      for (const id of memberIds) {
+        const s = statsMap[id];
+        if (s) {
+          mem += s.mem_usage ?? 0;
+          cpu += s.cpu_percent ?? 0;
+        }
+      }
+      if (cacheRef.current.mem === mem && cacheRef.current.cpu === cpu) {
+        return cacheRef.current;
+      }
+      cacheRef.current = { mem, cpu };
+      return cacheRef.current;
+    },
+    () => cacheRef.current
+  );
+}
 
 function emit(next: Partial<ContainerStoreSnapshot>) {
   snapshot = { ...snapshot, ...next };
@@ -102,6 +175,19 @@ function attachTicks() {
     .catch(() => {});
 }
 
+/** Clears cached container state (called when switching endpoints or stopping). */
+export function resetContainerStore(): void {
+  storeEpoch += 1;
+  groupsSeq += 1;
+  tickEpoch += 1;
+  inflight = null;
+  forcedAfter = null;
+  sizesInflight = null;
+  statsMap = {};
+  snapshot = EMPTY;
+  for (const listener of listeners) listener();
+  for (const listener of statsListeners) listener();
+}
 /** Read the cache outside React (event handlers, imperative refreshes). */
 export function getContainerStore(): ContainerStoreSnapshot {
   return snapshot;
@@ -134,6 +220,7 @@ export function primeContainerStore(force = false): Promise<void> {
   }
   if (snapshot.ready && !force) return Promise.resolve();
 
+  const startedEpoch = storeEpoch;
   emit({ loading: true, error: null });
   const run = (async () => {
     // The list, groups and routes are cheap; disk usage is a per-container
@@ -146,6 +233,7 @@ export function primeContainerStore(force = false): Promise<void> {
       api.listContainerGroups(),
       api.listGatewayRoutes(),
     ]);
+    if (startedEpoch !== storeEpoch) return;
     const containersOk = containers.status === "fulfilled";
     // The group fetch may have been sent before a save: keep the store's list
     // whenever a save is queued or landed since this load began.
@@ -171,14 +259,18 @@ export function primeContainerStore(force = false): Promise<void> {
 
     try {
       const sizes = await api.getContainerSizes();
-      emit({ sizes: sizes ?? {} });
+      if (startedEpoch !== storeEpoch) return;
+      const nextSizes = sizes ?? {};
+      if (!sizesEqual(snapshot.sizes, nextSizes)) {
+        emit({ sizes: nextSizes });
+      }
     } catch {
       /* keep the previous figures — the list is already usable */
     }
   })();
 
   inflight = run.finally(() => {
-    inflight = null;
+    if (startedEpoch === storeEpoch) inflight = null;
   });
   return inflight;
 }
@@ -186,10 +278,12 @@ export function primeContainerStore(force = false): Promise<void> {
 /** Re-read the container list (and sizes) after a lifecycle action. */
 export function refreshContainers(): Promise<void> {
   if (inflight) return inflight;
+  const startedEpoch = storeEpoch;
   const run = (async () => {
     try {
       const epochAtStart = tickEpoch;
       const containers = await api.listContainers(true);
+      if (startedEpoch !== storeEpoch) return;
       if (epochAtStart === tickEpoch && !containersEqual(snapshot.containers, containers)) {
         emit({ containers: reconcileContainers(snapshot.containers, containers), ready: true });
       }
@@ -198,6 +292,7 @@ export function refreshContainers(): Promise<void> {
     }
     try {
       const sizes = await api.getContainerSizes();
+      if (startedEpoch !== storeEpoch) return;
       const nextSizes = sizes ?? {};
       if (!sizesEqual(snapshot.sizes, nextSizes)) {
         emit({ sizes: nextSizes });
@@ -207,7 +302,7 @@ export function refreshContainers(): Promise<void> {
     }
   })();
   inflight = run.finally(() => {
-    inflight = null;
+    if (startedEpoch === storeEpoch) inflight = null;
   });
   return inflight;
 }
@@ -215,9 +310,11 @@ export function refreshContainers(): Promise<void> {
 /** Disk usage only — cheap enough to poll, unlike the full prime. */
 export function refreshContainerSizes(): Promise<void> {
   if (sizesInflight) return sizesInflight;
+  const startedEpoch = storeEpoch;
   const run = (async () => {
     try {
       const sizes = await api.getContainerSizes();
+      if (startedEpoch !== storeEpoch) return;
       const nextSizes = sizes ?? {};
       if (!sizesEqual(snapshot.sizes, nextSizes)) {
         emit({ sizes: nextSizes });
@@ -227,7 +324,7 @@ export function refreshContainerSizes(): Promise<void> {
     }
   })();
   sizesInflight = run.finally(() => {
-    sizesInflight = null;
+    if (startedEpoch === storeEpoch) sizesInflight = null;
   });
   return sizesInflight;
 }

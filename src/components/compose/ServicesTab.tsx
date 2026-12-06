@@ -93,8 +93,23 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
   const [updates, setUpdates] = useState<Record<string, ComposeImageUpdate>>({});
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState<string | null>(null);
+  const [gatewayPort, setGatewayPort] = useState<number>(80);
   // Healthcheck details are opened per service; a set keeps several open at once.
   const [openHealth, setOpenHealth] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (routes.length === 0) return;
+    let cancelled = false;
+    api
+      .getGatewayStatus()
+      .then((s) => {
+        if (!cancelled && s?.http_port) setGatewayPort(s.http_port);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [routes.length]);
 
   const checkImages = useCallback(
     async (force: boolean) => {
@@ -247,18 +262,22 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
                           <CloudOff className="h-3 w-3" aria-hidden="true" />
                         </IconBadge>
                       )}
-                      {exposed.map((r) => (
-                        <button
-                          key={r.id}
-                          type="button"
-                          onClick={() => openUrl(`http://${r.domain}${r.path ?? ""}`)}
-                          title={`Exposed at ${r.domain}${r.path ?? ""} → ${r.target}${r.enabled ? "" : " (disabled)"}`}
-                          className="inline-flex max-w-[12rem] items-center gap-1 border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300 hover:bg-indigo-500/20"
-                        >
-                          <Globe className="h-3 w-3 shrink-0" />
-                          <span className="truncate">{r.domain}</span>
-                        </button>
-                      ))}
+                      {exposed.map((r) => {
+                        const portSuffix = gatewayPort !== 80 ? `:${gatewayPort}` : "";
+                        const url = `http://${r.domain}${portSuffix}${r.path ?? ""}`;
+                        return (
+                          <button
+                            key={r.id}
+                            type="button"
+                            onClick={() => openUrl(url)}
+                            title={`Exposed at ${url} → ${r.target}${r.enabled ? "" : " (disabled)"}`}
+                            className="inline-flex max-w-[12rem] items-center gap-1 rounded-none border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300 hover:bg-indigo-500/20"
+                          >
+                            <Globe className="h-3 w-3 shrink-0" />
+                            <span className="truncate">{r.domain}</span>
+                          </button>
+                        );
+                      })}
                     </div>
                     <p className="truncate font-mono text-[10px] text-zinc-500" title={row.spec?.image || row.containers[0]?.image}>
                       {row.spec?.image || row.containers[0]?.image || "—"}
@@ -273,8 +292,8 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
                     ? ports.map((p) => <PortChip key={`${p.published}/${p.protocol}`} port={p} small />)
                     : declaredPorts.length > 0
                       ? declaredPorts.map((p) => (
-                          <span key={`${p.published}-${p.target}`} className="font-mono text-[10px] text-zinc-500" title="Declared, not running">
-                            {p.published}→{p.target}
+                          <span key={`${p.published}-${p.target}-${p.protocol}`} className="font-mono text-[10px] text-zinc-500" title="Declared, not running">
+                            {p.published}→{p.target}{p.protocol !== "tcp" ? `/${p.protocol}` : ""}
                           </span>
                         ))
                       : <span className="text-zinc-600">—</span>}

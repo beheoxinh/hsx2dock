@@ -25,7 +25,7 @@
 //! `AppConfig::mcp_enabled` is set.
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
@@ -37,6 +37,7 @@ use base64::Engine as _;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::config::AppConfig;
 use crate::mcp::server::McpServer;
@@ -52,18 +53,37 @@ struct TokenFile {
     token: String,
 }
 
+/// Maximum number of concurrent in-flight HTTP requests / SSE streams.
+const MAX_CONCURRENT_REQUESTS: usize = 64;
+
 /// The live HTTP server, kept in app state so Settings can report on it and
 /// stop it without restarting the app.
 pub struct RunningServer {
     pub addr: SocketAddr,
-    /// Dropping this is what stops the server.
-    _shutdown: tokio_util::sync::DropGuard,
+    /// Dropping this cancels both `axum::serve` and active MCP sessions.
+    shutdown: Option<tokio_util::sync::DropGuard>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningServer {
     /// The URL an MCP client is configured with.
     pub fn url(&self) -> String {
         format!("http://{}/mcp", self.addr)
+    }
+
+    /// Cancels the server and waits for the listener task to release the TCP
+    /// socket (bounded by a short timeout).
+    pub async fn stop(mut self) {
+        drop(self.shutdown.take());
+        if let Some(mut task) = self.task.take() {
+            if tokio::time::timeout(std::time::Duration::from_secs(5), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
     }
 }
 
@@ -110,8 +130,9 @@ pub async fn load_or_create_token() -> Result<String, String> {
     Ok(token)
 }
 
-/// Persists the token with owner-only permissions.
+/// Persists the token atomically with owner-only permissions.
 pub async fn write_token(path: &std::path::Path, token: &str) -> Result<(), String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -121,20 +142,32 @@ pub async fn write_token(path: &std::path::Path, token: &str) -> Result<(), Stri
         token: token.to_string(),
     })
     .map_err(|e| e.to_string())?;
-    // Created owner-only: writing first and chmod-ing after left the token
-    // world-readable for a moment.
+    // Written to a private temp file created with 0o600 and renamed into place
+    // so concurrent readers never observe an empty/partial file or lax mode.
     {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
         let p = path.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&p)
-                .and_then(|mut f| f.write_all(body.as_bytes()))
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write as _;
+            let tmp = p.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+            let res = (|| {
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    opts.mode(0o600);
+                }
+                let mut f = opts.open(&tmp)?;
+                f.write_all(body.as_bytes())?;
+                f.sync_all()?;
+                drop(f);
+                std::fs::rename(&tmp, &p)
+            })();
+            if res.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            res
         })
         .await
         .map_err(|e| e.to_string())?
@@ -165,12 +198,25 @@ pub async fn start(
         return Err("The MCP HTTP server needs a token".into());
     }
 
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let drop_guard = shutdown.clone().drop_guard();
+    let weak_state: Weak<AppState> = Arc::downgrade(&state);
+
     let service: StreamableHttpService<McpServer, LocalSessionManager> = StreamableHttpService::new(
         {
-            let state = state.clone();
-            // In-app server: hand MCP calls the webview handle so they emit the
-            // same events as UI actions (progress, list refresh, watchers).
-            move || Ok(McpServer::new(state.clone(), state.ops.app()))
+            // Weak<AppState> avoids a reference cycle between AppState.mcp_server
+            // and this factory closure; In-app server passes the webview handle
+            // so MCP calls emit the same events as UI actions.
+            move || {
+                let state = weak_state.upgrade().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "MCP server is shutting down",
+                    )
+                })?;
+                let app = state.ops.app();
+                Ok(McpServer::new(state, app))
+            }
         },
         // rmcp ends a session after `keep_alive` without traffic, even while a
         // tool call is still running (the SSE pings do not count). The default
@@ -182,14 +228,21 @@ pub async fn start(
             sessions
         }),
         StreamableHttpServerConfig::default()
-            .with_sse_keep_alive(Some(std::time::Duration::from_secs(30))),
+            .with_sse_keep_alive(Some(std::time::Duration::from_secs(30)))
+            .enforce_origin_validation()
+            .with_cancellation_token(shutdown.clone()),
     );
 
+    let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
     let app = Router::new()
         .route_service("/mcp", any_service(service))
         .layer(axum::middleware::from_fn_with_state(
             Arc::new(token.clone()),
             require_token,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            limiter,
+            limit_concurrency,
         ));
 
     // Port 0 must go through the real socket to learn what the OS picked.
@@ -200,11 +253,9 @@ pub async fn start(
         .local_addr()
         .map_err(|e| format!("Could not read the listening address: {e}"))?;
 
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let drop_guard = shutdown.clone().drop_guard();
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
 
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let server = axum::serve(listener, app).with_graceful_shutdown(async move {
             shutdown.cancelled().await;
         });
@@ -221,8 +272,26 @@ pub async fn start(
 
     Ok(RunningServer {
         addr,
-        _shutdown: drop_guard,
+        shutdown: Some(drop_guard),
+        task: Some(task),
     })
+}
+
+/// Sheds excess concurrent requests before they hit auth or MCP handlers.
+async fn limit_concurrency(
+    State(semaphore): State<Arc<Semaphore>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Ok(_permit) = semaphore.try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+            "Too many concurrent MCP requests",
+        )
+            .into_response();
+    };
+    next.run(request).await
 }
 
 /// Rejects anything without the exact bearer token.
@@ -252,12 +321,12 @@ async fn require_token(
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= (x ^ y) as usize;
     }
     diff == 0
 }
@@ -282,8 +351,27 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+        assert!(!constant_time_eq(b"ab", b"abc"));
         assert!(!constant_time_eq(b"", b"x"));
+        assert!(!constant_time_eq(b"x", b""));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[tokio::test]
+    async fn write_token_is_atomic_and_owner_only() {
+        let dir = std::env::temp_dir().join(format!("hsx2-token-test-{}", std::process::id()));
+        let path = dir.join("mcp.json");
+        write_token(&path, "first-token").await.expect("first write");
+        write_token(&path, "second-token").await.expect("overwrite");
+        let raw = tokio::fs::read_to_string(&path).await.expect("read");
+        assert!(raw.contains("second-token"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

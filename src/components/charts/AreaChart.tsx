@@ -42,7 +42,9 @@ export const AreaChart: React.FC<AreaChartProps> = ({
     const measure = () => {
       const w = el.clientWidth;
       const h = el.clientHeight;
-      if (w > 0 && h > 0) setBox({ w, h });
+      if (w > 0 && h > 0) {
+        setBox((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+      }
     };
     const ro = new ResizeObserver(measure);
     ro.observe(el);
@@ -54,22 +56,34 @@ export const AreaChart: React.FC<AreaChartProps> = ({
   const plotH = Math.max(40, box.h);
   const defsId = React.useId();
 
-  const fmt = formatValue ?? ((v: number) => v.toFixed(1));
-  const pointCount = Math.max(0, ...series.map((s) => s.data.length));
+  const safeSeries = useMemo(
+    () =>
+      series.map((s) => ({
+        ...s,
+        data: s.data.map((v) => (Number.isFinite(v) && v > 0 ? v : 0)),
+      })),
+    [series]
+  );
+
+  const fmt = formatValue ?? ((v: number) => (Number.isFinite(v) ? v.toFixed(1) : "0.0"));
+  const pointCount = Math.max(0, ...safeSeries.map((s) => s.data.length));
   const hasData = pointCount >= 2;
 
   const max = useMemo(() => {
-    if (yMax !== undefined) return yMax;
-    const m = Math.max(0, ...series.flatMap((s) => s.data));
-    return m > 0 ? m * 1.15 : 1;
-  }, [series, yMax]);
+    if (yMax !== undefined && Number.isFinite(yMax) && yMax > 0) return yMax;
+    const m = Math.max(0, ...safeSeries.flatMap((s) => s.data));
+    return Number.isFinite(m) && m > 0 ? m * 1.15 : 1;
+  }, [safeSeries, yMax]);
 
   const innerW = Math.max(1, plotW - PAD * 2);
   const innerH = Math.max(1, plotH - PAD * 2);
   const xFor = (i: number) =>
     PAD + (pointCount <= 1 ? innerW : (i / (pointCount - 1)) * innerW);
-  const yFor = (v: number) =>
-    PAD + innerH - (max <= 0 ? 0 : Math.min(v, max) / max) * innerH;
+  const yFor = (v: number) => {
+    const safeV = Number.isFinite(v) ? Math.max(0, v) : 0;
+    const ratio = max <= 0 ? 0 : Math.min(1, Math.max(0, safeV / max));
+    return Math.max(0, PAD + innerH - ratio * innerH);
+  };
 
   const onMove = (e: React.MouseEvent<SVGSVGElement>) => {
     if (!hasData) return;
@@ -81,7 +95,7 @@ export const AreaChart: React.FC<AreaChartProps> = ({
   const hoverValues =
     hoverIdx === null
       ? []
-      : series
+      : safeSeries
           .filter((s) => s.data.length)
           .map((s) => ({
             name: s.name,
@@ -110,7 +124,7 @@ export const AreaChart: React.FC<AreaChartProps> = ({
           className="block cursor-crosshair"
         >
           <defs>
-            {series.map((s, si) => (
+            {safeSeries.map((s, si) => (
               <linearGradient key={si} id={`${defsId}-${si}`} x1="0" y1="0" x2="0" y2="1">
                 <stop offset="0%" stopColor={s.color} stopOpacity="0.40" />
                 <stop offset="100%" stopColor={s.color} stopOpacity="0.02" />
@@ -135,7 +149,7 @@ export const AreaChart: React.FC<AreaChartProps> = ({
           })}
 
           {hasData &&
-            series.map((s, si) => {
+            safeSeries.map((s, si) => {
               const pts = s.data.map((v, i) => `${xFor(i)},${yFor(v)}`);
               const line = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p}`).join(" ");
               const area = `${line} L${xFor(s.data.length - 1)},${PAD + innerH} L${xFor(
@@ -167,7 +181,7 @@ export const AreaChart: React.FC<AreaChartProps> = ({
                 strokeWidth={1}
                 strokeDasharray="3 3"
               />
-              {series.map((s) =>
+              {safeSeries.map((s) =>
                 s.data.length ? (
                   <circle
                     key={s.name}
@@ -191,7 +205,7 @@ export const AreaChart: React.FC<AreaChartProps> = ({
         )}
 
         {hoverIdx !== null && hasData && (
-          <div className="pointer-events-none absolute right-1 top-1 z-10 rounded-lg border border-zinc-700/70 bg-zinc-950/95 px-2.5 py-1.5 text-xs shadow-xl">
+          <div className="pointer-events-none absolute right-1 top-1 z-10 rounded-none border border-zinc-700/70 bg-zinc-950/95 px-2.5 py-1.5 text-xs shadow-xl">
             <div className="mb-1 text-[10px] uppercase tracking-wider text-zinc-500">
               {pointCount - 1 - hoverIdx === 0
                 ? "now"
