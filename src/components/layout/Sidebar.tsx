@@ -135,12 +135,6 @@ const SECTIONS: NavSection[] = [
         descKey: "common.nav.mcp.desc",
         icon: Bot,
       },
-      {
-        id: "settings",
-        labelKey: "common.nav.settings.label",
-        descKey: "common.nav.settings.desc",
-        icon: Settings,
-      },
     ],
   },
 ];
@@ -305,7 +299,7 @@ export const Sidebar = React.memo<SidebarProps>(function Sidebar({
 
       {/* Footer status */}
       <div className="p-3.5 border-t border-zinc-800/70 bg-zinc-950/60">
-        <div className="flex items-center gap-2.5 px-3 py-2 rounded-none bg-zinc-900/50 border border-zinc-800/80 text-xs text-zinc-300 shadow-inner">
+        <div className="flex items-center gap-2.5 pl-3 pr-2 py-2 rounded-none bg-zinc-900/50 border border-zinc-800/80 text-xs text-zinc-300 shadow-inner">
           <Activity className={cn("w-4 h-4 shrink-0", footerStatus.iconClass)} />
           <div className="min-w-0 flex-1 flex flex-col">
             <span className="text-[12px] font-medium text-zinc-200 truncate leading-tight">{t("common.app.rootlessDocker")}</span>
@@ -313,6 +307,21 @@ export const Sidebar = React.memo<SidebarProps>(function Sidebar({
               {footerStatus.text}
             </span>
           </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab("settings")}
+            aria-label={t("common.nav.settings.label")}
+            aria-current={activeTab === "settings" ? "page" : undefined}
+            title={`${t("common.nav.settings.label")} — ${t("common.nav.settings.desc")}`}
+            className={cn(
+              "flex h-9 w-9 shrink-0 items-center justify-center rounded-none transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500/60 border shadow-sm",
+              activeTab === "settings"
+                ? "bg-blue-500/25 text-blue-300 border-blue-400/40 ring-1 ring-blue-400/30 shadow-blue-500/10"
+                : "bg-zinc-900/80 border-zinc-800/80 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 hover:border-zinc-700/80"
+            )}
+          >
+            <Settings className="w-[18px] h-[18px]" />
+          </button>
         </div>
       </div>
     </aside>
