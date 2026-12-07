@@ -168,8 +168,52 @@ export const Sidebar = React.memo<SidebarProps>(function Sidebar({
     <aside className="w-80 shrink-0 bg-zinc-950 border-r border-zinc-800/80 flex flex-col h-full select-none">
       {/* Brand / Logo */}
       <div className="h-[4.5rem] flex items-center px-5 gap-3.5 border-b border-zinc-800/70 bg-zinc-900/20">
-        <div className="w-10 h-10 rounded-none bg-gradient-to-tr from-blue-600 via-indigo-600 to-indigo-500 flex items-center justify-center text-white shadow-lg shadow-blue-500/20 ring-1 ring-white/15">
-          <Box className="w-5 h-5 stroke-[2.2]" />
+        <div className="w-10 h-10 shrink-0 flex items-center justify-center drop-shadow-[0_4px_12px_rgba(0,180,255,0.28)]">
+          <svg viewBox="0 0 64 64" className="w-10 h-10" aria-hidden="true">
+            <defs>
+              <linearGradient
+                id="hsx2dock-brand-hex"
+                x1="98.123"
+                x2="510.56"
+                y1="1517.5"
+                y2="828.58"
+                gradientTransform="matrix(.03527 0 0 .03388 29.106 -3.78)"
+                gradientUnits="userSpaceOnUse"
+              >
+                <stop offset="0" stopColor="#7ccbea" />
+                <stop offset="1" stopColor="#00b9ff" />
+              </linearGradient>
+            </defs>
+            <rect width="56.002" height="56.002" x="4" y="3.969" fill="#f2f2f2" rx="13.002" ry="13.002" />
+            <path fill="url(#hsx2dock-brand-hex)" fillRule="evenodd" d="m32 15-15 9v16l15 9 15-9V24z" />
+            <path
+              fill="#00b4ff"
+              fillRule="evenodd"
+              d="m32 8.002-3.088 1.853L11 20.604v22.793L32 56l21-12.602V20.604zm0 13.994 9 5.4v9.207l-9 5.399-9-5.399v-9.207z"
+            />
+            <g fillRule="evenodd" opacity=".6">
+              <path fill="#0cb1f0" d="m32 15-15 9v16l15 9 15-9V24z" />
+              <path
+                fill="#29c5ff"
+                d="m32 11.502-1.543.926L14 22.3v19.398l18 10.799 18-10.8V22.302zm0 6.996L44 25.7v12.602l-12 7.201-12-7.2V25.698z"
+              />
+            </g>
+            <path fill="#52cfff" fillRule="evenodd" d="m32 15-15 9v16l15 9 15-9V24z" />
+            <path
+              fill="#fff"
+              fillOpacity=".988"
+              d="M36.963 32.735c-.08.26-.384.476-.68.48l-3.28.052c-.268.004-.441-.165-.404-.399l.542-3.658-4.058 9.455a.77.77 0 0 1-.617.425l-.045.002c-.239.004-.407-.131-.408-.336l-.071-5.441-2.6 2.904c-.155.175-.403.284-.613.258-.215-.02-.352-.158-.348-.347l.065-2.933-4.035.063c-.295.005-.471-.204-.392-.463.08-.261.386-.476.68-.48l4.453-.071c.245-.004.416.14.41.35l-.046 2.094 2.556-2.855c.154-.174.397-.281.606-.26.21.018.351.15.356.334l.056 4.245 4.646-10.82c.1-.236.38-.419.652-.427.295.018.448.165.413.4l-1.042 7.009 2.814-.045c.295-.004.47.204.39.464m2.979-.516-1.695.026c-.294.005-.6.221-.68.48-.08.26.097.47.391.464l1.695-.026c.294-.005.6-.22.68-.48s-.097-.469-.391-.464m3.648-.058-1.803.029c-.294.004-.6.22-.68.48s.097.468.391.464l1.804-.029c.293-.004.6-.22.68-.48s-.098-.468-.392-.464"
+            />
+            <path
+              d="M3.998 45.998v1c0 7.203 5.8 13.004 13.004 13.004h29.996c7.203 0 13.004-5.8 13.004-13.004v-1c0 7.203-5.8 13.002-13.004 13.002H17.002A12.975 12.975 0 0 1 3.998 45.998"
+              opacity=".1"
+            />
+            <path
+              fill="#fff"
+              d="M3.998 18.004v-1C3.998 9.801 9.798 4 17.002 4h29.996c7.203 0 13.004 5.8 13.004 13.004v1c0-7.203-5.8-13.002-13.004-13.002H17.002A12.975 12.975 0 0 0 3.998 18.004"
+              opacity=".5"
+            />
+          </svg>
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
