@@ -98,6 +98,7 @@ pub(crate) const AGENT_LOCKED_CONFIG_KEYS: &[&str] = &[
     "mcp_enabled",
     "mcp_port",
     "mcp_read_only",
+    "mcp_auth_enabled",
     "cli_bridge_prev_context",
 ];
 
@@ -1399,7 +1400,7 @@ mod tests {
 
     #[test]
     fn the_config_patch_refuses_fields_the_agent_must_not_touch() {
-        for key in ["mcp_read_only", "registries", "data_root", "endpoints", "gateway_routes"] {
+        for key in ["mcp_read_only", "mcp_auth_enabled", "registries", "data_root", "endpoints", "gateway_routes"] {
             assert!(AGENT_LOCKED_CONFIG_KEYS.contains(&key), "{key} must stay locked");
         }
         assert!(!AGENT_LOCKED_CONFIG_KEYS.contains(&"kind_default_nodes"));

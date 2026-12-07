@@ -1003,6 +1003,7 @@ pub fn run() {
             commands::mcp::mcp_status,
             commands::mcp::mcp_set_enabled,
             commands::mcp::mcp_set_read_only,
+            commands::mcp::mcp_set_auth_enabled,
             commands::mcp::mcp_rotate_token,
             commands::mcp::mcp_token,
             commands::mcp::mcp_catalogue,

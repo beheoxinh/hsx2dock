@@ -432,6 +432,8 @@ export interface AppConfig {
   /** Automatically prune isolated / unused volumes. */
   auto_prune_isolated_volumes?: boolean;
   mcp_read_only?: boolean;
+  /** Require Bearer token on the loopback HTTP transport. */
+  mcp_auth_enabled?: boolean;
   compose_projects?: string[];
   endpoints?: EndpointConfig[];
   active_endpoint?: string | null;
@@ -460,6 +462,8 @@ export interface McpStatus {
   readToolCount: number;
   /** Only read tools may be called (and are listed). */
   readOnly: boolean;
+  /** Require Bearer token on the loopback HTTP transport. */
+  authEnabled: boolean;
   resourceCount: number;
   promptCount: number;
   serverName: string;

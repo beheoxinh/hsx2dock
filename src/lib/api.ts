@@ -203,6 +203,8 @@ export const api = {
     configChanged(invoke<McpStatus>("mcp_set_enabled", { enabled, port })),
   mcpRotateToken: () => configChanged(invoke<McpStatus>("mcp_rotate_token")),
   mcpSetReadOnly: (readOnly: boolean) => invoke<McpStatus>("mcp_set_read_only", { readOnly }),
+  mcpSetAuthEnabled: (authEnabled: boolean) =>
+    configChanged(invoke<McpStatus>("mcp_set_auth_enabled", { authEnabled })),
   /** Returns the bearer token itself — call only when the user asks to see it. */
   mcpToken: () => invoke<string>("mcp_token"),
   mcpCatalogue: () => invoke<McpToolInfo[]>("mcp_catalogue"),

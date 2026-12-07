@@ -237,6 +237,22 @@ export const McpPage: React.FC = () => {
     }
   };
 
+  const toggleAuthEnabled = async (next: boolean) => {
+    try {
+      setBusy(true);
+      const s = await api.mcpSetAuthEnabled(next);
+      setStatus(s);
+      toastSuccess(
+        next ? t("mcp.toast.authOnTitle") : t("mcp.toast.authOffTitle"),
+        next ? t("mcp.toast.authOnBody") : t("mcp.toast.authOffBody")
+      );
+    } catch (e) {
+      toastError(t("mcp.toast.authError"), String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const rotate = async () => {
     try {
       setBusy(true);
@@ -311,6 +327,7 @@ export const McpPage: React.FC = () => {
       : `'${value.replace(/'/g, `'\\''`)}'`;
   const quotedStdioPath = shellQuote(stdioPath);
   const effectivePort = status?.port ?? 45123;
+  const authEnabled = status?.authEnabled ?? true;
   const httpUrl = status?.url || `http://127.0.0.1:${effectivePort}/mcp`;
 
   const claudeCodeSnippet = `${t("mcp.setup.claudeCodeComment")}
@@ -331,13 +348,18 @@ claude mcp add hsx2dock -- ${quotedStdioPath}`;
   const httpSnippet = JSON.stringify(
     {
       mcpServers: {
-        hsx2dock: {
-          type: "http",
-          url: httpUrl,
-          headers: {
-            Authorization: `Bearer ${token ?? "<token>"}`,
-          },
-        },
+        hsx2dock: authEnabled
+          ? {
+              type: "http",
+              url: httpUrl,
+              headers: {
+                Authorization: `Bearer ${token ?? "<token>"}`,
+              },
+            }
+          : {
+              type: "http",
+              url: httpUrl,
+            },
       },
     },
     null,
@@ -411,7 +433,7 @@ claude mcp add hsx2dock -- ${quotedStdioPath}`;
             <p className="text-xs text-zinc-400">
               {t("mcp.transports.httpDescBefore")}{" "}
               <span className="font-mono text-zinc-300">127.0.0.1:{status?.port ?? 45123}</span>{" "}
-              {t("mcp.transports.httpDescAfter")}
+              {authEnabled ? t("mcp.transports.httpDescAfter") : t("mcp.transports.httpDescAfterNoAuth")}
             </p>
             <div className="flex flex-wrap items-center gap-2">
               <label className="text-xs text-zinc-400" htmlFor="mcp-port-input">
@@ -464,6 +486,30 @@ claude mcp add hsx2dock -- ${quotedStdioPath}`;
               .
             </p>
           </div>
+
+          <div className="rounded-none border border-zinc-800/80 bg-zinc-950/50 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="font-medium text-white text-sm">{t("mcp.transports.authTitle")}</span>
+                {!authEnabled && (
+                  <span className="px-1.5 py-0.5 rounded-none border border-amber-500/30 bg-amber-500/15 text-amber-300 text-[10px] font-semibold uppercase">
+                    {t("mcp.token.disabledBadge")}
+                  </span>
+                )}
+              </div>
+              <Switch
+                checked={authEnabled}
+                disabled={busy}
+                onChange={toggleAuthEnabled}
+                label={t("mcp.transports.authLabel")}
+              />
+            </div>
+            <p className="text-xs text-zinc-400">
+              {authEnabled
+                ? t("mcp.transports.authDescOn")
+                : t("mcp.transports.authDescOff", { port: effectivePort })}
+            </p>
+          </div>
         </div>
       </Section>
 
@@ -471,9 +517,14 @@ claude mcp add hsx2dock -- ${quotedStdioPath}`;
       <Section
         icon={KeyRound}
         title={t("mcp.token.title")}
-        subtitle={t("mcp.token.subtitle")}
+        subtitle={authEnabled ? t("mcp.token.subtitle") : t("mcp.token.subtitleNoAuth")}
       >
         <div className="space-y-3">
+          {!authEnabled && (
+            <div className="rounded-none border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+              {t("mcp.token.disabledNote")}
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="secondary" size="sm" onClick={revealToken} disabled={busy}>
               <KeyRound className="w-3.5 h-3.5" />
@@ -518,7 +569,7 @@ claude mcp add hsx2dock -- ${quotedStdioPath}`;
               {t("mcp.setup.step3")}
             </h4>
             <p className="text-xs text-zinc-500">
-              {t("mcp.setup.step3Note")}
+              {authEnabled ? t("mcp.setup.step3Note") : t("mcp.setup.step3NoteNoAuth")}
             </p>
             <CopyBlock label={t("mcp.setup.httpConfig")} body={httpSnippet} />
           </div>

@@ -13,8 +13,11 @@
 //! * The listener binds `127.0.0.1` only. There is no option to bind `0.0.0.0`;
 //!   reaching the server from elsewhere requires the user to build a tunnel,
 //!   which is a deliberate act.
-//! * Every request must carry `Authorization: Bearer <token>`, compared in
-//!   constant time. The token is 32 random bytes, base64url-encoded.
+//! * By default, every request must carry `Authorization: Bearer <token>`,
+//!   compared in constant time. The token is 32 random bytes, base64url-encoded.
+//!   The user can toggle Bearer-token verification off (`AppConfig::mcp_auth_enabled`)
+//!   in the UI for frictionless local-only use; `127.0.0.1` loopback binding and
+//!   origin validation remain enforced.
 //! * The token lives in `mcp.json` under the app's config dir, written with
 //!   owner-only permissions (`0600`), not in `config.toml` — that file is
 //!   copied around by users and pasted into bug reports.
@@ -60,6 +63,7 @@ const MAX_CONCURRENT_REQUESTS: usize = 64;
 /// stop it without restarting the app.
 pub struct RunningServer {
     pub addr: SocketAddr,
+    auth_enabled: Arc<std::sync::atomic::AtomicBool>,
     /// Dropping this cancels both `axum::serve` and active MCP sessions.
     shutdown: Option<tokio_util::sync::DropGuard>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -69,6 +73,13 @@ impl RunningServer {
     /// The URL an MCP client is configured with.
     pub fn url(&self) -> String {
         format!("http://{}/mcp", self.addr)
+    }
+
+    /// Switches Bearer-token enforcement on the live listener immediately
+    /// without restarting the socket or dropping active sessions.
+    pub fn set_auth_enabled(&self, enabled: bool) {
+        self.auth_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Cancels the server and waits for the listener task to release the TCP
@@ -186,6 +197,12 @@ fn token_path() -> Option<std::path::PathBuf> {
     AppConfig::config_dir().map(|d| d.join(TOKEN_FILE))
 }
 
+#[derive(Clone)]
+struct AuthState {
+    expected: Arc<String>,
+    enabled: Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// Starts the loopback server. `port` of `0` lets the OS choose.
 ///
 /// The caller owns the returned handle: dropping it stops the server.
@@ -193,10 +210,12 @@ pub async fn start(
     state: Arc<AppState>,
     token: String,
     port: u16,
+    auth_enabled: bool,
 ) -> Result<RunningServer, String> {
     if token.trim().is_empty() {
         return Err("The MCP HTTP server needs a token".into());
     }
+    let auth_flag = Arc::new(std::sync::atomic::AtomicBool::new(auth_enabled));
 
     let shutdown = tokio_util::sync::CancellationToken::new();
     let drop_guard = shutdown.clone().drop_guard();
@@ -237,7 +256,10 @@ pub async fn start(
     let app = Router::new()
         .route_service("/mcp", any_service(service))
         .layer(axum::middleware::from_fn_with_state(
-            Arc::new(token.clone()),
+            AuthState {
+                expected: Arc::new(token.clone()),
+                enabled: Arc::clone(&auth_flag),
+            },
             require_token,
         ))
         .layer(axum::middleware::from_fn_with_state(
@@ -272,6 +294,7 @@ pub async fn start(
 
     Ok(RunningServer {
         addr,
+        auth_enabled: auth_flag,
         shutdown: Some(drop_guard),
         task: Some(task),
     })
@@ -294,12 +317,15 @@ async fn limit_concurrency(
     next.run(request).await
 }
 
-/// Rejects anything without the exact bearer token.
+/// Rejects anything without the exact bearer token when auth is enabled.
 async fn require_token(
-    State(expected): State<Arc<String>>,
+    State(auth): State<AuthState>,
     request: Request,
     next: Next,
 ) -> Response {
+    if !auth.enabled.load(std::sync::atomic::Ordering::Relaxed) {
+        return next.run(request).await;
+    }
     let presented = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -309,7 +335,7 @@ async fn require_token(
 
     // Compare full strings so a length difference does not short-circuit and
     // leak the token's prefix timing.
-    if !constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+    if !constant_time_eq(presented.as_bytes(), auth.expected.as_bytes()) {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -378,6 +404,7 @@ mod tests {
     fn default_config_has_mcp_off_with_a_port() {
         let cfg = AppConfig::default();
         assert!(!cfg.mcp_enabled);
+        assert!(cfg.mcp_auth_enabled);
         assert_eq!(cfg.mcp_port, default_mcp_port());
     }
 
@@ -403,10 +430,20 @@ mod auth_tests {
     use super::*;
 
     async fn spawn(token: &str) -> std::net::SocketAddr {
+        spawn_with_auth(token, Arc::new(std::sync::atomic::AtomicBool::new(true))).await
+    }
+
+    async fn spawn_with_auth(
+        token: &str,
+        enabled: Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::net::SocketAddr {
         let app = Router::new()
             .route("/mcp", axum::routing::get(|| async { "reached" }))
             .layer(axum::middleware::from_fn_with_state(
-                Arc::new(token.to_string()),
+                AuthState {
+                    expected: Arc::new(token.to_string()),
+                    enabled,
+                },
                 require_token,
             ));
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0u16))
@@ -485,6 +522,29 @@ mod auth_tests {
             status, 200,
             "the right token must reach the handler: {body}"
         );
+        assert!(body.contains("reached"));
+    }
+
+    #[tokio::test]
+    async fn allows_tokenless_requests_when_auth_disabled_and_reenforces_live() {
+        let enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let addr = spawn_with_auth("secret-token", Arc::clone(&enabled)).await;
+
+        let (status, body) = request(addr, &[]).await;
+        assert_eq!(status, 200, "tokenless request must pass when auth is off: {body}");
+        assert!(body.contains("reached"));
+
+        let (status, body) = request(addr, &[("Authorization", "Bearer stale")]).await;
+        assert_eq!(status, 200, "stale token must also pass when auth is off: {body}");
+        assert!(body.contains("reached"));
+
+        enabled.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let (status, _) = request(addr, &[]).await;
+        assert_eq!(status, 401, "re-enabling auth must reject tokenless requests immediately");
+
+        let (status, body) = request(addr, &[("Authorization", "Bearer secret-token")]).await;
+        assert_eq!(status, 200);
         assert!(body.contains("reached"));
     }
 }

@@ -139,6 +139,10 @@ pub struct AppConfig {
     /// Settable from the app only: an agent's `engine_set_config` keeps it.
     #[serde(default)]
     pub mcp_read_only: bool,
+    /// Require `Authorization: Bearer <token>` on the loopback HTTP MCP transport.
+    /// On by default; can be turned off in the UI for frictionless local-only use.
+    #[serde(default = "default_true")]
+    pub mcp_auth_enabled: bool,
     /// Automatically prune dangling / untagged images when viewing the Images page or on background tick.
     #[serde(default)]
     pub auto_prune_dangling_images: bool,
@@ -450,6 +454,7 @@ impl Default for AppConfig {
             mcp_enabled: false,
             mcp_port: default_mcp_port(),
             mcp_read_only: false,
+            mcp_auth_enabled: true,
             auto_prune_dangling_images: false,
             auto_prune_isolated_volumes: false,
             gateway_enabled: false,
@@ -729,6 +734,7 @@ mod tests {
         assert!(cfg.cli_bridge_set_default);
         // Closing the window hides to the tray unless the user turns it off.
         assert!(cfg.close_to_tray);
+        assert!(cfg.mcp_auth_enabled);
 
         let cfg: AppConfig =
             toml::from_str("daemon_unit = \"docker.service\"\nprefer_socket = \"/tmp/x.sock\"\n")
@@ -811,6 +817,7 @@ mod tests {
             mcp_enabled: false,
             mcp_port: default_mcp_port(),
             mcp_read_only: false,
+            mcp_auth_enabled: false,
             auto_prune_dangling_images: false,
             auto_prune_isolated_volumes: false,
             gateway_enabled: false,

@@ -344,7 +344,7 @@ mod config_patch_tests {
         wrong_type.insert("auto_prune_dangling_images".into(), serde_json::json!("yes"));
         assert!(merge_config_patch(&base, &wrong_type).is_err());
 
-        for forbidden in ["mcp_enabled", "mcp_port", "mcp_read_only", "data_root", "cli_shim_enabled", "registries"] {
+        for forbidden in ["mcp_enabled", "mcp_port", "mcp_read_only", "mcp_auth_enabled", "data_root", "cli_shim_enabled", "registries"] {
             let mut disallowed = serde_json::Map::new();
             disallowed.insert(forbidden.into(), serde_json::json!(true));
             assert!(
@@ -376,6 +376,7 @@ fn preserve_owned_fields(incoming: &mut AppConfig, live: &AppConfig) {
     incoming.mcp_enabled = live.mcp_enabled; // mcp_set_enabled
     incoming.mcp_port = live.mcp_port;
     incoming.mcp_read_only = live.mcp_read_only; // mcp_set_read_only
+    incoming.mcp_auth_enabled = live.mcp_auth_enabled; // mcp_set_auth_enabled
     // Written by `apply_cli_bridge` on take-over; a settings page that loaded
     // the config earlier must not put an old value back.
     incoming.cli_bridge_prev_context = live.cli_bridge_prev_context.clone();

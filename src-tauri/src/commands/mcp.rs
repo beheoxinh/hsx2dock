@@ -40,6 +40,8 @@ pub struct McpStatus {
     pub read_tool_count: usize,
     /// Only read tools may be called (and are listed).
     pub read_only: bool,
+    /// Require Bearer token on the loopback HTTP transport.
+    pub auth_enabled: bool,
     pub resource_count: usize,
     pub prompt_count: usize,
     pub server_name: String,
@@ -97,6 +99,7 @@ async fn status_of(state: &AppState, config: &AppConfig) -> McpStatus {
         tool_count: catalogue.len(),
         read_tool_count,
         read_only: config.mcp_read_only,
+        auth_enabled: config.mcp_auth_enabled,
         resource_count: crate::mcp::resources::catalogue().len(),
         prompt_count: crate::mcp::prompts::catalogue().len(),
         server_name: crate::mcp::SERVER_NAME.to_string(),
@@ -133,11 +136,15 @@ pub(crate) async fn apply_mcp_enabled(state: &Arc<AppState>, enabled: bool) -> R
     }
 
     let token = http::load_or_create_token().await?;
-    let port = state.config.read().await.mcp_port;
+    let (port, auth_enabled) = {
+        let cfg = state.config.read().await;
+        (cfg.mcp_port, cfg.mcp_auth_enabled)
+    };
 
-    // Already serving on the configured port? Nothing to do.
+    // Already serving on the configured port? Sync auth flag and return.
     if let Some(running) = state.mcp_server.read().await.as_ref() {
         if running.addr.port() == port {
+            running.set_auth_enabled(auth_enabled);
             return Ok(());
         }
     }
@@ -145,7 +152,7 @@ pub(crate) async fn apply_mcp_enabled(state: &Arc<AppState>, enabled: bool) -> R
     if let Some(server) = prev {
         server.stop().await;
     }
-    let server = http::start(Arc::clone(state), token, port).await?;
+    let server = http::start(Arc::clone(state), token, port, auth_enabled).await?;
     tracing::info!("MCP HTTP listening on {}", server.url());
     *state.mcp_server.write().await = Some(server);
     Ok(())
@@ -156,9 +163,9 @@ pub(crate) async fn apply_mcp_enabled(state: &Arc<AppState>, enabled: bool) -> R
 /// for instance. The UI path already applies this itself; this is what keeps the
 /// two from disagreeing.
 pub(crate) async fn reconcile_http_server(state: &Arc<AppState>) -> Result<(), String> {
-    let (enabled, port) = {
+    let (enabled, port, auth_enabled) = {
         let cfg = state.config.read().await;
-        (cfg.mcp_enabled, cfg.mcp_port)
+        (cfg.mcp_enabled, cfg.mcp_port, cfg.mcp_auth_enabled)
     };
 
     if !enabled {
@@ -170,15 +177,11 @@ pub(crate) async fn reconcile_http_server(state: &Arc<AppState>) -> Result<(), S
         return Ok(());
     }
 
-    if state
-        .mcp_server
-        .read()
-        .await
-        .as_ref()
-        .map(|s| s.addr.port())
-        == Some(port)
-    {
-        return Ok(());
+    if let Some(running) = state.mcp_server.read().await.as_ref() {
+        if running.addr.port() == port {
+            running.set_auth_enabled(auth_enabled);
+            return Ok(());
+        }
     }
     apply_mcp_enabled(state, true).await
 }
@@ -237,6 +240,26 @@ pub async fn mcp_set_read_only(
     Ok(status_of(state.inner(), &config).await)
 }
 
+/// Enables or disables Bearer-token authentication on the loopback HTTP MCP server.
+/// Applies immediately to any running HTTP listener without dropping active sessions.
+#[tauri::command]
+pub async fn mcp_set_auth_enabled(
+    state: State<'_, Arc<AppState>>,
+    auth_enabled: bool,
+) -> Result<McpStatus, String> {
+    state
+        .update_config(|cfg| {
+            cfg.mcp_auth_enabled = auth_enabled;
+            Ok(())
+        })
+        .await?;
+    if let Some(server) = state.mcp_server.read().await.as_ref() {
+        server.set_auth_enabled(auth_enabled);
+    }
+    let config = state.config.read().await.clone();
+    Ok(status_of(state.inner(), &config).await)
+}
+
 /// Invalidates the current token, writes a new one, and restarts the server if
 /// it is running. Every existing agent config stops working — that is the
 /// point of a rotation.
@@ -244,7 +267,10 @@ pub async fn mcp_set_read_only(
 pub async fn mcp_rotate_token(state: State<'_, Arc<AppState>>) -> Result<McpStatus, String> {
     let _listener = MCP_LISTENER.lock().await;
     let prev_token = http::read_token().await.ok().flatten();
-    let port = state.config.read().await.mcp_port;
+    let (port, auth_enabled) = {
+        let cfg = state.config.read().await;
+        (cfg.mcp_port, cfg.mcp_auth_enabled)
+    };
     let prev_server = state.mcp_server.write().await.take();
     let was_running = prev_server.is_some();
     if let Some(server) = prev_server {
@@ -258,7 +284,9 @@ pub async fn mcp_rotate_token(state: State<'_, Arc<AppState>>) -> Result<McpStat
     if let Err(e) = http::write_token(&path, &token).await {
         if was_running {
             if let Some(old_tok) = prev_token {
-                if let Ok(restored) = http::start(state.inner().clone(), old_tok, port).await {
+                if let Ok(restored) =
+                    http::start(state.inner().clone(), old_tok, port, auth_enabled).await
+                {
                     *state.mcp_server.write().await = Some(restored);
                 }
             }
@@ -267,7 +295,7 @@ pub async fn mcp_rotate_token(state: State<'_, Arc<AppState>>) -> Result<McpStat
     }
 
     if was_running {
-        match http::start(state.inner().clone(), token, port).await {
+        match http::start(state.inner().clone(), token, port, auth_enabled).await {
             Ok(server) => {
                 tracing::info!("MCP HTTP restarted on {}", server.url());
                 *state.mcp_server.write().await = Some(server);
@@ -275,7 +303,9 @@ pub async fn mcp_rotate_token(state: State<'_, Arc<AppState>>) -> Result<McpStat
             Err(e) => {
                 if let Some(old_tok) = prev_token {
                     let _ = http::write_token(&path, &old_tok).await;
-                    if let Ok(restored) = http::start(state.inner().clone(), old_tok, port).await {
+                    if let Ok(restored) =
+                        http::start(state.inner().clone(), old_tok, port, auth_enabled).await
+                    {
                         *state.mcp_server.write().await = Some(restored);
                     }
                 }
