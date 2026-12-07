@@ -124,11 +124,6 @@ const SECTIONS: NavSection[] = [
         descKey: "common.nav.gateway.desc",
         icon: Globe,
       },
-    ],
-  },
-  {
-    titleKey: "common.nav.section.system",
-    items: [
       {
         id: "mcp",
         labelKey: "common.nav.mcp.label",
