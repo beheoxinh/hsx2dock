@@ -390,6 +390,10 @@ const MainLayout: React.FC = () => {
           daemonState={daemonState}
           onToggleEngine={handleToggleEngine}
           isToggling={isTogglingEngine}
+          onOpenContainers={() => {
+            setTrayCluster(null);
+            setActiveTab("containers");
+          }}
           onOpenClusters={() => {
             setTrayCluster(null);
             setActiveTab("kubernetes");

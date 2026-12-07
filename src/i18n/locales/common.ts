@@ -73,6 +73,10 @@ export const commonEn = {
   "sidebar.builder.lastFailed": "Last build failed",
 
   "header.daemonLabel": "Docker Daemon:",
+  "header.containersLabel": "Containers:",
+  "header.containersRunning": "{{count}} Running",
+  "header.containersAria": "Running containers: {{count}}",
+  "header.containersTitle": "{{count}} running — click to open Containers",
   "header.k8sLabel": "K8s Clusters:",
   "header.k8sAria": "Kubernetes clusters: {{label}}",
   "header.podsTitle": "{{label}} across all clusters",
@@ -248,6 +252,10 @@ export const commonVi: Record<keyof typeof commonEn, string> = {
   "sidebar.builder.lastFailed": "Lần build gần nhất thất bại",
 
   "header.daemonLabel": "Docker Daemon:",
+  "header.containersLabel": "Containers:",
+  "header.containersRunning": "{{count}} đang chạy",
+  "header.containersAria": "Container đang chạy: {{count}}",
+  "header.containersTitle": "{{count}} đang chạy — nhấn để mở Containers",
   "header.k8sLabel": "K8s Clusters:",
   "header.k8sAria": "Kubernetes Clusters: {{label}}",
   "header.podsTitle": "{{label}} trên toàn bộ Cluster",

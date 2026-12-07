@@ -33,8 +33,6 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const TRAY_ID: &str = "hsx2dock";
 
 // Menu ids — matched in the tray's `on_menu_event` handler.
-const ID_TOGGLE: &str = "engine-toggle";
-const ID_RESTART: &str = "engine-restart";
 const ID_OPEN_DASHBOARD: &str = "open-dashboard";
 const ID_QUIT: &str = "quit";
 
@@ -75,16 +73,12 @@ struct TrayParts {
     tray: Option<TrayIcon<Wry>>,
     menu: Menu<Wry>,
     stats_row: MenuItem<Wry>,
-    toggle: MenuItem<Wry>,
-    restart: MenuItem<Wry>,
     group_items: Vec<(String, Submenu<Wry>)>,
     cluster_items: Vec<(String, Submenu<Wry>)>,
     menu_sig: String,
     last_color: Option<[u8; 3]>,
     last_tooltip: Option<String>,
     last_status_text: Option<String>,
-    last_toggle_state: Option<(bool, bool)>,
-    last_restart_enabled: Option<bool>,
     /// Last text written to each group/cluster submenu, keyed `g:<id>` /
     /// `c:<name>`. Every tick rewrote all of them, and each write bumps the
     /// DBusMenu revision, so the panel re-read the whole menu every few seconds.
@@ -165,8 +159,6 @@ struct MonitorCtx {
 struct MenuParts {
     menu: Menu<Wry>,
     stats_row: MenuItem<Wry>,
-    toggle: MenuItem<Wry>,
-    restart: MenuItem<Wry>,
     group_items: Vec<(String, Submenu<Wry>)>,
     cluster_items: Vec<(String, Submenu<Wry>)>,
     /// Signature of dynamic sections (groups, clusters, gateway routes); changes trigger rebuild.
@@ -219,7 +211,7 @@ fn format_status_row(daemon: &DaemonState, stats: Option<&TrayStats>, is_vi: boo
 }
 
 /// Lays the menu out cleanly: Container Groups, Kubernetes Clusters, Gateway,
-/// Open Dashboard, Engine controls, and Quit.
+/// Open Dashboard, and Quit.
 fn build_menu(
     app: &AppHandle,
     daemon: &DaemonState,
@@ -263,28 +255,6 @@ fn populate_menu(
         None::<&str>,
     )?;
 
-    let transitioning = matches!(
-        daemon,
-        DaemonState::Starting | DaemonState::Stopping | DaemonState::Installing
-    );
-    let toggle = MenuItem::with_id(
-        app,
-        ID_TOGGLE,
-        if *daemon == DaemonState::Running {
-            if is_vi { "Dừng Engine" } else { "Stop Engine" }
-        } else {
-            if is_vi { "Khởi chạy Engine" } else { "Start Engine" }
-        },
-        !transitioning,
-        None::<&str>,
-    )?;
-    let restart = MenuItem::with_id(
-        app,
-        ID_RESTART,
-        if is_vi { "Khởi động lại Engine" } else { "Restart Engine" },
-        *daemon == DaemonState::Running,
-        None::<&str>,
-    )?;
     let open_dashboard = MenuItem::with_id(
         app,
         ID_OPEN_DASHBOARD,
@@ -453,16 +423,11 @@ fn populate_menu(
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(&open_dashboard)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&restart)?;
-    menu.append(&toggle)?;
-    menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(&quit)?;
 
     Ok(MenuParts {
         menu: menu.clone(),
         stats_row,
-        toggle,
-        restart,
         group_items,
         cluster_items,
         menu_sig: menu_signature(daemon, stats, is_vi),
@@ -538,8 +503,6 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
             tray: Some(tray),
             menu: built.menu,
             stats_row: built.stats_row,
-            toggle: built.toggle,
-            restart: built.restart,
             group_items: built.group_items,
             cluster_items: built.cluster_items,
             // Leave empty so the first `refresh` on the running GTK main loop
@@ -549,8 +512,6 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
             last_color: Some(initial_color),
             last_tooltip: Some(initial_tooltip),
             last_status_text: None,
-            last_toggle_state: None,
-            last_restart_enabled: None,
             item_texts: HashMap::new(),
             tx: tx.clone(),
         }),
@@ -839,8 +800,6 @@ async fn handle_signal(app: &AppHandle, ctx: &mut MonitorCtx, signal: Signal) {
 async fn handle_menu(app: &AppHandle, id: &str) {
     let is_vi = is_vi_lang(app).await;
     match id {
-        ID_TOGGLE => toggle_engine_from_tray(app).await,
-        ID_RESTART => restart_engine_from_tray(app).await,
         ID_OPEN_DASHBOARD => {
             show_main_window(app);
             let _ = app.emit("tray-navigate", "dashboard");
@@ -952,88 +911,6 @@ async fn handle_menu(app: &AppHandle, id: &str) {
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         crate::window::open_main_window(&win);
-    }
-}
-
-/// Tray Start/Stop: same EngineManager path as `toggle_engine`, but hard-gated
-/// on `engine_control_guard` so a remote endpoint can never be bypassed.
-async fn toggle_engine_from_tray(app: &AppHandle) {
-    let Some(state) = app.try_state::<std::sync::Arc<AppState>>() else {
-        return;
-    };
-    if let Err(e) = state.engine_control_guard().await {
-        // Immediate feedback to a click — not a preference-gated broadcast.
-        record_notice(app, "Engine controls unavailable", &e);
-        return;
-    }
-    let _lifecycle = match crate::runtime::claim_engine_lifecycle() {
-        Ok(g) => g,
-        Err(e) => return record_notice(app, "Engine busy", &e),
-    };
-    match state.daemon_state() {
-        DaemonState::Running => {
-            let engine = state.engine.clone();
-            match crate::runtime::engine_op(move || engine.stop()).await {
-                Ok(Ok(())) => {
-                    state.invalidate_client();
-                }
-                Ok(Err(e)) => record_notice(app, "Engine stop failed", &e.to_string()),
-                Err(e) => record_notice(app, "Engine stop failed", &e),
-            }
-        }
-        DaemonState::Stopped | DaemonState::NotInstalled => {
-            let engine = state.engine.clone();
-            match crate::runtime::engine_op(move || engine.start()).await {
-                Ok(Ok(())) => {
-                    let _ = state.get_client().await;
-                }
-                Ok(Err(e)) => record_notice(app, "Engine start failed", &e.to_string()),
-                Err(e) => record_notice(app, "Engine start failed", &e),
-            }
-        }
-        // Mid-transition clicks are ignored; the running op owns the state.
-        _ => {}
-    }
-}
-
-/// Tray Restart: a stop followed by a start through the same gated path.
-/// Refuses to run against a remote endpoint, exactly like the toggle.
-async fn restart_engine_from_tray(app: &AppHandle) {
-    let Some(state) = app.try_state::<std::sync::Arc<AppState>>() else {
-        return;
-    };
-    if let Err(e) = state.engine_control_guard().await {
-        record_notice(app, "Engine controls unavailable", &e);
-        return;
-    }
-    let _lifecycle = match crate::runtime::claim_engine_lifecycle() {
-        Ok(g) => g,
-        Err(e) => return record_notice(app, "Engine busy", &e),
-    };
-    if state.daemon_state() != DaemonState::Running {
-        return;
-    }
-    let engine = state.engine.clone();
-    match crate::runtime::engine_op(move || engine.stop()).await {
-        Ok(Ok(())) => {
-            state.invalidate_client();
-        }
-        Ok(Err(e)) => {
-            record_notice(app, "Engine restart failed", &e.to_string());
-            return;
-        }
-        Err(e) => {
-            record_notice(app, "Engine restart failed", &e);
-            return;
-        }
-    }
-    let engine = state.engine.clone();
-    match crate::runtime::engine_op(move || engine.start()).await {
-        Ok(Ok(())) => {
-            let _ = state.get_client().await;
-        }
-        Ok(Err(e)) => record_notice(app, "Engine restart failed", &e.to_string()),
-        Err(e) => record_notice(app, "Engine restart failed", &e),
     }
 }
 
@@ -1176,19 +1053,10 @@ fn apply_tray_update(
         let menu = guard.menu.clone();
         if let Ok(built) = populate_menu(&menu, app, daemon, stats, is_vi) {
             guard.stats_row = built.stats_row;
-            guard.toggle = built.toggle;
-            guard.restart = built.restart;
             guard.group_items = built.group_items;
             guard.cluster_items = built.cluster_items;
             guard.menu_sig = built.menu_sig;
             guard.last_status_text = Some(format_status_row(daemon, stats, is_vi));
-            let running = *daemon == DaemonState::Running;
-            let transitioning = matches!(
-                daemon,
-                DaemonState::Starting | DaemonState::Stopping | DaemonState::Installing
-            );
-            guard.last_toggle_state = Some((running, !transitioning));
-            guard.last_restart_enabled = Some(running);
             guard.item_texts.clear();
             return;
         }
@@ -1211,29 +1079,6 @@ fn update_rows(
     if parts.last_status_text.as_deref() != Some(status_text.as_str()) {
         let _ = parts.stats_row.set_text(&status_text);
         parts.last_status_text = Some(status_text);
-    }
-
-    let running = *daemon == DaemonState::Running;
-    let transitioning = matches!(
-        daemon,
-        DaemonState::Starting | DaemonState::Stopping | DaemonState::Installing
-    );
-    let toggle_state = (running, !transitioning);
-    if parts.last_toggle_state != Some(toggle_state) {
-        let _ = parts.toggle.set_text(if running {
-            if is_vi { "Dừng Engine" } else { "Stop Engine" }
-        } else if is_vi {
-            "Khởi chạy Engine"
-        } else {
-            "Start Engine"
-        });
-        let _ = parts.toggle.set_enabled(!transitioning);
-        parts.last_toggle_state = Some(toggle_state);
-    }
-
-    if parts.last_restart_enabled != Some(running) {
-        let _ = parts.restart.set_enabled(running);
-        parts.last_restart_enabled = Some(running);
     }
 
     if let Some(s) = stats {

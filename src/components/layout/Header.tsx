@@ -4,6 +4,7 @@ import { useState, useEffect } from "react";
 import { Button } from "../ui/Button";
 import { StatusBadge } from "../ui/StatusBadge";
 import { summarizeClusters } from "../../lib/clusterHealth";
+import { useRunningContainersCount } from "../../lib/containerStore";
 import { api } from "../../lib/api";
 import { useTheme } from "../../lib/theme";
 import { useTranslation } from "../../i18n";
@@ -14,6 +15,8 @@ interface HeaderProps {
   onToggleEngine: () => void;
   isToggling?: boolean;
   onRefresh?: () => void;
+  /** Opens the Containers page from the running containers badge. */
+  onOpenContainers?: () => void;
   /** Opens the Kubernetes page from the cluster status badge. */
   onOpenClusters?: () => void;
 }
@@ -23,6 +26,7 @@ export const Header = React.memo<HeaderProps>(function Header({
   onToggleEngine,
   isToggling = false,
   onRefresh,
+  onOpenContainers,
   onOpenClusters,
 }) {
   const isRunning = daemonState === "Running";
@@ -87,6 +91,9 @@ export const Header = React.memo<HeaderProps>(function Header({
   }, [isRunning]);
 
   const health = summarizeClusters(clusters, isRunning);
+  const storeRunningContainers = useRunningContainersCount();
+  const runningContainersCount = isRunning ? storeRunningContainers : 0;
+  const runningClustersCount = isRunning ? clusters.filter((c) => c.running).length : 0;
 
   const toggleTheme = () => {
     setTheme(isDark ? "light" : "dark");
@@ -106,35 +113,58 @@ export const Header = React.memo<HeaderProps>(function Header({
           <StatusBadge status={stateStr} pulse={isRunning} />
         </div>
 
-        <div className="flex items-center gap-2.5">
-          <span className="text-xs font-medium text-zinc-400">{t("common.header.k8sLabel")}</span>
-          <button
-            type="button"
-            onClick={onOpenClusters}
-            disabled={!onOpenClusters}
-            title={health.detail}
-            aria-label={t("common.header.k8sAria", { label: health.clusters.label })}
-            className="rounded-none transition-opacity hover:opacity-80 disabled:cursor-default disabled:hover:opacity-100"
-          >
-            <StatusBadge
-              status={health.clusters.label}
-              tone={health.clusters.tone}
-              pulse={health.clusters.pulse}
-            />
-          </button>
+        {runningContainersCount > 0 && (
+          <div className="flex items-center gap-2.5">
+            <span className="text-xs font-medium text-zinc-400">{t("common.header.containersLabel")}</span>
+            <button
+              type="button"
+              onClick={onOpenContainers}
+              disabled={!onOpenContainers}
+              title={t("common.header.containersTitle", { count: runningContainersCount })}
+              aria-label={t("common.header.containersAria", { count: runningContainersCount })}
+              className="rounded-none transition-opacity hover:opacity-80 disabled:cursor-default disabled:hover:opacity-100"
+            >
+              <StatusBadge
+                status="running"
+                label={t("common.header.containersRunning", { count: runningContainersCount })}
+                tone="success"
+                pulse
+              />
+            </button>
+          </div>
+        )}
 
-          {/* Per-cluster health only appears once there is something to report. */}
-          {health.pods && (
-            <span title={t("common.header.podsTitle", { label: health.pods.label })}>
-              <StatusBadge status={health.pods.label} tone={health.pods.tone} />
-            </span>
-          )}
-          {health.api && (
-            <span title={t("common.header.apiTitle")}>
-              <StatusBadge status={health.api.label} tone={health.api.tone} />
-            </span>
-          )}
-        </div>
+        {runningClustersCount > 0 && (
+          <div className="flex items-center gap-2.5">
+            <span className="text-xs font-medium text-zinc-400">{t("common.header.k8sLabel")}</span>
+            <button
+              type="button"
+              onClick={onOpenClusters}
+              disabled={!onOpenClusters}
+              title={health.detail}
+              aria-label={t("common.header.k8sAria", { label: health.clusters.label })}
+              className="rounded-none transition-opacity hover:opacity-80 disabled:cursor-default disabled:hover:opacity-100"
+            >
+              <StatusBadge
+                status={health.clusters.label}
+                tone={health.clusters.tone}
+                pulse={health.clusters.pulse}
+              />
+            </button>
+
+            {/* Per-cluster health only appears once there is something to report. */}
+            {health.pods && (
+              <span title={t("common.header.podsTitle", { label: health.pods.label })}>
+                <StatusBadge status={health.pods.label} tone={health.pods.tone} />
+              </span>
+            )}
+            {health.api && (
+              <span title={t("common.header.apiTitle")}>
+                <StatusBadge status={health.api.label} tone={health.api.tone} />
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="flex shrink-0 items-center gap-3">
