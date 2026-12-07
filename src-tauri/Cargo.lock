@@ -1695,6 +1695,7 @@ dependencies = [
  "dirs",
  "flate2",
  "futures-util",
+ "gtk",
  "libc",
  "notify",
  "reqwest 0.12.28",

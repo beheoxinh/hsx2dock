@@ -951,9 +951,7 @@ async fn handle_menu(app: &AppHandle, id: &str) {
 /// way the window can be hidden.
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
+        crate::window::open_main_window(&win);
     }
 }
 

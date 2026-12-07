@@ -67,3 +67,6 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 tokio-util = { version = "0.7", features = ["rt"] }
 tauri-plugin-single-instance = "2.5.4"
 yaml-rust2 = "0.8"
+
+[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies]
+gtk = "0.18"

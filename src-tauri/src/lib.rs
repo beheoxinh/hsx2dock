@@ -14,6 +14,7 @@ pub mod procutil;
 pub mod runtime;
 pub mod state;
 pub mod tray;
+pub mod window;
 
 use commands::*;
 use state::AppState;
@@ -579,9 +580,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
+                crate::window::open_main_window(&window);
             }
         }))
         .plugin(tauri_plugin_shell::init())
@@ -602,6 +601,7 @@ pub fn run() {
                 return;
             }
             api.prevent_close();
+            crate::window::cancel_pending_open();
             let _ = window.hide();
             crate::tray::notify_hidden_to_tray(app);
         })
@@ -798,21 +798,7 @@ pub fn run() {
                 if start_hidden && tray_ready {
                     let _ = window.hide();
                 } else {
-                    if let Ok(Some(monitor)) =
-                        window.primary_monitor().or_else(|_| window.current_monitor())
-                    {
-                        let screen_size = monitor.work_area().size;
-                        let target_width = (screen_size.width as f64 * 0.90) as u32;
-                        let target_height = (screen_size.height as f64 * 0.95) as u32;
-                        let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize {
-                            width: target_width,
-                            height: target_height,
-                        }));
-                        let _ = window.center();
-                    }
-                    let _ = window.show();
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
+                    crate::window::open_main_window(&window);
                 }
             }
             start_background_monitoring(handle);
