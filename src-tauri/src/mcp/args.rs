@@ -89,6 +89,31 @@ impl Args {
         }
     }
 
+    /// A required string that must match one of `allowed`.
+    pub fn req_enum(&self, key: &str, allowed: &[&str]) -> Result<String, ArgError> {
+        let val = self.req_str(key)?;
+        if allowed.contains(&val.as_str()) {
+            Ok(val)
+        } else {
+            Err(ArgError::new(format!(
+                "argument '{key}' must be one of [{}], got '{val}'",
+                allowed.join(", ")
+            )))
+        }
+    }
+
+    /// An optional string that, when present, must match one of `allowed`.
+    pub fn opt_enum(&self, key: &str, allowed: &[&str]) -> Result<Option<String>, ArgError> {
+        match self.opt_str(key)? {
+            None => Ok(None),
+            Some(val) if allowed.contains(&val.as_str()) => Ok(Some(val)),
+            Some(val) => Err(ArgError::new(format!(
+                "argument '{key}' must be one of [{}], got '{val}'",
+                allowed.join(", ")
+            ))),
+        }
+    }
+
     /// A required boolean.
     pub fn req_bool(&self, key: &str) -> Result<bool, ArgError> {
         match self.get(key) {
@@ -196,6 +221,59 @@ impl Args {
     /// A non-negative 32-bit integer with a default.
     pub fn u32_or(&self, key: &str, default: u32) -> Result<u32, ArgError> {
         Ok(self.opt_u32(key)?.unwrap_or(default))
+    }
+
+    /// An optional 16-bit TCP/UDP port integer (`1..=65535`).
+    pub fn opt_u16(&self, key: &str) -> Result<Option<u16>, ArgError> {
+        match self.opt_u64(key)? {
+            None => Ok(None),
+            Some(v) => u16::try_from(v).map(Some).map_err(|_| {
+                ArgError::new(format!(
+                    "argument '{key}' must be an integer between 0 and {}, got {v}",
+                    u16::MAX
+                ))
+            }),
+        }
+    }
+
+    /// A required 16-bit integer.
+    pub fn req_u16(&self, key: &str) -> Result<u16, ArgError> {
+        let v = self.req_u64(key)?;
+        u16::try_from(v).map_err(|_| {
+            ArgError::new(format!(
+                "argument '{key}' must be an integer between 0 and {}, got {v}",
+                u16::MAX
+            ))
+        })
+    }
+
+    /// Reads either a single `single_key` string or a `batch_key` string array
+    /// (or both), returning a deduplicated list in order; returns `Ok(Vec::new())`
+    /// when neither is provided.
+    pub fn opt_id_or_ids(&self, single_key: &str, batch_key: &str) -> Result<Vec<String>, ArgError> {
+        let mut out = Vec::new();
+        if let Some(single) = self.opt_str(single_key)? {
+            out.push(single);
+        }
+        if let Some(many) = self.opt_str_vec(batch_key)? {
+            for item in many {
+                if !out.contains(&item) {
+                    out.push(item);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads either `single_key` or `batch_key`, requiring at least one target.
+    pub fn id_or_ids(&self, single_key: &str, batch_key: &str) -> Result<Vec<String>, ArgError> {
+        let list = self.opt_id_or_ids(single_key, batch_key)?;
+        if list.is_empty() {
+            return Err(ArgError::new(format!(
+                "missing required argument '{single_key}' or '{batch_key}'"
+            )));
+        }
+        Ok(list)
     }
 
     /// An optional array of non-empty strings.
@@ -522,5 +600,21 @@ mod tests {
 
         let a = args(json!({ "items": [] }));
         assert_eq!(a.opt_str_vec("items").unwrap(), Some(Vec::new()));
+    }
+
+    #[test]
+    fn enum_u16_and_batch_id_helpers() {
+        let a = args(json!({ "action": "start", "port": 443, "id": "web", "ids": ["web", "db"] }));
+        assert_eq!(a.req_enum("action", &["start", "stop"]).unwrap(), "start");
+        assert!(a.req_enum("action", &["stop"]).is_err());
+        assert_eq!(a.req_u16("port").unwrap(), 443);
+        assert_eq!(a.id_or_ids("id", "ids").unwrap(), vec!["web", "db"]);
+
+        let empty = args(json!({}));
+        assert!(empty.id_or_ids("id", "ids").is_err());
+        assert!(empty.opt_id_or_ids("id", "ids").unwrap().is_empty());
+
+        let overflow = args(json!({ "port": 70000 }));
+        assert!(overflow.opt_u16("port").is_err());
     }
 }

@@ -1,14 +1,7 @@
-//! MCP prompts: ready-made briefs a client can render for the user.
+//! MCP prompts, operating rules, and single-source-of-truth agent guide.
 //!
-//! A prompt is a starting message, not a tool: it tells the agent what a
-//! particular job looks like when done well. They exist because the same
-//! three jobs (diagnose the engine, audit container health, audit a cluster)
-//! are what this app is actually for, and an agent asked "fix my docker" has
-//! no idea which of 183 tools to start with.
-//!
-//! The text here is the single source of truth for the `hsx2dock://guide`
-//! resource too, so an agent that only reads resources still gets the same
-//! operating rules.
+//! Both `hsx2dock://guide` and the UI's Skill Prompt (`McpPage`) derive from
+//! this module so the server contract and in-app documentation never drift.
 
 use rmcp::model::{Prompt, PromptArgument, PromptMessage, Role};
 
@@ -43,8 +36,8 @@ pub fn catalogue() -> Vec<PromptSpec> {
         PromptSpec {
             name: "diagnose-engine",
             title: "Diagnose the Docker engine",
-            description: "Walk the engine from status to a concrete diagnosis, and repair only \
-                          what is safe to repair automatically.",
+            description: "Walk the engine from 1-turn overview to a concrete diagnosis, and \
+                          repair only what is safe to repair automatically.",
             arguments: &[(
                 "symptom",
                 "What the user reported, if anything (e.g. \"containers won't start\"). \
@@ -55,8 +48,8 @@ pub fn catalogue() -> Vec<PromptSpec> {
         PromptSpec {
             name: "container-health",
             title: "Audit container health",
-            description: "Check every container for restart loops, missing health checks, \
-                          published-on-all-interfaces ports and unbounded resource use.",
+            description: "Check every container for restart loops, failing health probes, \
+                          exposed 0.0.0.0 ports, and unbounded resource use.",
             arguments: &[],
         },
         PromptSpec {
@@ -81,70 +74,126 @@ pub fn catalogue() -> Vec<PromptSpec> {
                 true,
             )],
         },
+        PromptSpec {
+            name: "expose-local-https",
+            title: "Expose a local service over HTTPS",
+            description: "Inspect running containers/ports, configure a *.localhost route in \
+                          Caddy HTTPS Gateway, start the gateway, and probe upstream health.",
+            arguments: &[(
+                "target",
+                "Container name, port, or service description to expose (optional).",
+                false,
+            )],
+        },
+        PromptSpec {
+            name: "compose-audit-and-upgrade",
+            title: "Audit and safely upgrade a Compose stack",
+            description: "Validate a Compose file, check for newer registry images, inspect \
+                          volumes, back up stateful volumes, and outline the upgrade plan.",
+            arguments: &[(
+                "file_path",
+                "Path to the compose.yaml / docker-compose.yml file.",
+                true,
+            )],
+        },
     ]
 }
 
-/// The shared operating rules, used by the guide resource and by every prompt.
+/// The shared operating rules, used by `hsx2dock://guide`, every prompt, and `skill_prompt()`.
 pub const OPERATING_RULES: &str = "\
 Operating rules for this server:
 
-1. Start with `engine_get_status`. If it is not `Running`, nothing else will
-   work; start it with `engine_start` (or `engine_toggle`) and poll
-   `engine_get_status` until it reports `Running`.
-2. Read before you write. `*_list`, `*_get_*` and `*_inspect` are read-only;
-   `container_inspect` is the fastest way to learn the shape of a `RunConfig`
-   before calling `container_run`.
-3. Engine-lifecycle and repair tools (`engine_start`, `engine_stop`,
-   `engine_toggle`, `engine_diagnose`, `engine_repair`,
-   `engine_apply_resource_limits`, `engine_set_cli_bridge`) refuse while a
-   remote endpoint is active, because they act on the bundled engine's own
-   files. Check `endpoint_get_active` first if that error appears.
-4. Long operations (`image_pull`, `image_push`, `image_build`,
-   `cluster_create`, `compose_up`, `storage_migrate_data_root`) run
-   synchronously and return once finished (`builder_start` queues and returns
-   immediately unless `wait: true`). Follow up with the matching `*_list` or
-   `builder_logs` tool to inspect the resulting state.
-5. Destructive tools are marked as such in their annotations and require
-   `confirm: true` (`*_remove`, `*_prune`, `container_run`, `group_save`,
-   `compose_up`, `compose_service_action`, `builder_export_sbom`,
-   `helm_install`, `helm_rollback`, `helm_repo_remove`, `cluster_delete`,
-   `cluster_delete_workload`, `cluster_delete_pod`, `cluster_drain_node`,
-   `storage_migrate_data_root`, etc.). Confirm the target exists and is the
-   intended one before calling them.
-6. Prefer the narrowest tool. `container_logs` with a small `tail` beats
-   `container_inspect` when you only need the last few lines, and
-   `cluster_summary` beats five separate cluster calls when you need an
-   overview.
-7. Every tool returns structured JSON on success and a readable error
-   message on failure. An error is the engine's own message — read it before
-   retrying; a retry of the same failing call will fail the same way.";
+1. Start with `engine_overview` (pass `include_doctor: true` if anything looks broken).
+   If the engine is not `Running`, start it with `engine_control(action: \"start\")`.
+2. Read before you write. `*_overview`, `*_list`, `*_inspect`, `*_status`, `*_resources`,
+   `*_logs`, `builder_scan`, and `helm_query` are strictly read-only (`readOnlyHint: true`).
+   Prefer 1-turn reads (`engine_overview`, `container_inspect` with `include_stats`/
+   `include_health`/`logs_tail`, `compose_inspect`, `cluster_inspect`) over multi-step polling.
+3. Engine-only tools (`engine_control`, `engine_stop`, `compose_ops`, `compose_write`,
+   `compose_apply`, `builder_build`, `builder_scan`, `gateway_control`, `gateway_routes`,
+   `cluster_*`) refuse while a remote endpoint is active. Call `endpoint_list` and
+   `endpoint_manage(action: \"set_active\", id: \"local\", confirm: true)` to switch back.
+4. Destructive tools (`engine_stop`, `engine_config_set`, `engine_maintenance`,
+   `endpoint_manage`, `registry_manage`, `container_run`, `container_exec`, `container_remove`,
+   `image_remove`, `volume_remove`, `network_remove`, `compose_write`, `compose_apply`,
+   `builder_cleanup`, `gateway_routes`, `cluster_workload_mutate`, `cluster_delete`,
+   `helm_manage`) require `confirm: true`. Confirm the exact target with a read first, and
+   ask the user before setting `confirm: true`.
+5. Batch actions: `container_lifecycle`, `container_remove`, `image_transfer(action: \"pull\")`,
+   `image_remove`, `volume_remove`, `network_remove`, and `gateway_routes` accept `ids` /
+   `names` / `images` arrays to act on multiple items in a single turn.
+6. Long operations (`image_transfer`, `compose_apply`, `volume_ops(action: \"backup\")`,
+   `cluster_lifecycle(action: \"create\")`, `engine_maintenance(action: \"migrate_data_root\")`)
+   run synchronously (`builder_build` queues immediately unless `wait: true`).
+7. Every tool returns structured JSON on success and a readable error on failure — read the
+   exact error before retrying.";
+
+/// Concise 12-domain reference table included in `hsx2dock://guide`.
+pub const DOMAIN_REFERENCE: &str = "\
+## 12 Domains (50 Tools)
+
+| Domain | Read Tools | Write / Destructive Tools |
+|---|---|---|
+| `engine` | `engine_overview`, `engine_config_get` | `engine_control`, `engine_stop`, `engine_config_set`, `engine_maintenance` |
+| `endpoint` | `endpoint_list` | `endpoint_manage` |
+| `registry` | `registry_list` | `registry_manage` |
+| `container` | `container_list`, `container_inspect`, `container_logs` | `container_lifecycle`, `container_run`, `container_exec`, `container_remove` |
+| `image` | `image_list`, `image_search` | `image_transfer`, `image_remove` |
+| `volume` | `volume_list` | `volume_ops`, `volume_remove` |
+| `network` | `network_list` | `network_ops`, `network_remove` |
+| `compose` | `compose_list`, `compose_inspect` | `compose_ops`, `compose_write`, `compose_apply` |
+| `builder` | `builder_overview`, `builder_inspect`, `builder_scan` | `builder_build`, `builder_cleanup` |
+| `gateway` | `gateway_status` | `gateway_control`, `gateway_routes` |
+| `cluster` | `cluster_list`, `cluster_inspect`, `cluster_resources`, `cluster_logs` | `cluster_lifecycle`, `cluster_networking`, `cluster_workload_mutate`, `cluster_delete` |
+| `helm` | `helm_query` | `helm_manage` |";
+
+/// Full Markdown guide served by `hsx2dock://guide`.
+pub fn guide_markdown() -> String {
+    format!(
+        "# Hsx2Dock MCP Agent Guide\n\n{}\n\n{DOMAIN_REFERENCE}\n\n## Operating Rules\n\n{OPERATING_RULES}\n",
+        super::INSTRUCTIONS
+    )
+}
+
+/// Single source of truth for the Skill Prompt displayed in `McpPage.tsx`.
+pub fn skill_prompt() -> String {
+    format!(
+        "You have the Hsx2Dock MCP server connected (50 cohesive tools across 12 domains: \
+engine, endpoint, registry, container, image, volume, network, compose, builder, \
+gateway, cluster, helm).\n\n\
+{OPERATING_RULES}\n\n\
+Read `hsx2dock://guide` for the full domain map, and use the built-in prompts \
+(`diagnose-engine`, `container-health`, `cluster-audit`, `plan-environment`, \
+`expose-local-https`, `compose-audit-and-upgrade`) when the request matches."
+    )
+}
 
 pub fn messages(
     name: &str,
     args: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<Vec<PromptMessage>> {
+    let opt_str = |k: &str| {
+        args.get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
     let text = match name {
         "diagnose-engine" => {
-            let symptom = args
-                .get("symptom")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
             let mut t = String::from(
                 "Diagnose this machine's Docker engine.\n\n\
                  Do this in order:\n\
-                 1. `engine_get_status` — record the exact state.\n\
-                 2. If it is installed, `engine_get_info` and `engine_get_disk_usage` for \
-                 version and space pressure.\n\
-                 3. `engine_diagnose` — read every check, including the ones that passed; \
-                 a failing check usually names its own cause.\n\
-                 4. Only if a check is auto-repairable, call `engine_repair` (optionally with \
-                 the specific `check_ids`). Never repair a check that reports manual \
-                 intervention.\n\
-                 5. Re-run `engine_diagnose` to confirm the repair took, then `engine_get_status`.\n\n\
+                 1. Call `engine_overview` with `include_disk_usage: true`, \
+                 `include_toolchain: true`, and `include_doctor: true`.\n\
+                 2. Inspect every doctor check (including passing ones) and toolchain status.\n\
+                 3. Only if a check is auto-repairable, call \
+                 `engine_control(action: \"repair\", check_ids: [...])`. Never repair a check \
+                 that requires manual intervention.\n\
+                 4. Re-run `engine_overview(include_doctor: true)` to confirm the repair took.\n\n\
                  Report: what was wrong, what you changed, and what still needs the user.\n",
             );
-            if let Some(s) = symptom {
+            if let Some(s) = opt_str("symptom") {
                 t.push_str(&format!("\nThe user reported: {s}\n"));
             }
             t.push('\n');
@@ -154,64 +203,77 @@ pub fn messages(
         "container-health" => format!(
             "Audit container health on this machine.\n\n\
              Do this in order:\n\
-             1. `container_list` with `all: true` and `container_sizes`.\n\
-             2. For anything restarting, exited unexpectedly or marked unhealthy, call \
-             `container_inspect` and `container_logs` (tail 100) — read the exit code and the \
-             last error before forming a theory.\n\
-             3. Flag containers publishing ports on every interface; the app marks these in \
-             its own UI and they are a real exposure risk.\n\
-             4. Check `container_stats` for containers under memory pressure, and \
-             `container_inspect` for ones with no memory/CPU limit at all.\n\
-             5. Summarise as a table: container, problem, evidence, suggested fix. Do not \
-             restart or remove anything without being asked.\n\n\
+             1. `container_list(all: true, include_sizes: true, include_groups: true)`.\n\
+             2. For anything restarting, exited unexpectedly, or unhealthy, call \
+             `container_inspect(id, include_stats: true, include_health: true, logs_tail: 100)` \
+             in 1 turn — read the exit code, health probe history, and last logs.\n\
+             3. Flag containers publishing ports on `0.0.0.0` (exposure risk) and containers \
+             with no CPU/memory limits.\n\
+             4. Summarise as a table: container, problem, evidence, suggested fix. Do not \
+             restart or remove anything without asking.\n\n\
              {OPERATING_RULES}"
         ),
         "cluster-audit" => {
-            let cluster = args
-                .get("cluster")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let target = match cluster {
+            let target = match opt_str("cluster") {
                 Some(c) => format!("the cluster `{c}`"),
                 None => "every kind cluster (`cluster_list` first)".to_string(),
             };
             format!(
                 "Audit {target}.\n\n\
                  Per cluster, in this order:\n\
-                 1. `cluster_summary` — API server readiness and version.\n\
-                 2. `cluster_nodes` — every node `Ready`, none unschedulable unexpectedly.\n\
-                 3. `cluster_pods` — non-Running pods, restart counts, crash loops.\n\
-                 4. `cluster_events` — read newest first; `Warning` events usually name the \
-                 failing object.\n\
-                 5. `cluster_metrics` (and `cluster_metrics_server_status` if it errors) for \
-                 pressure; `cluster_deployments`/`cluster_statefulsets` for replica shortfalls.\n\
-                 6. `cluster_pod_logs` for anything crash-looping — one pod is enough to see \
-                 the cause.\n\n\
-                 Report findings only. Scaling, deleting pods and draining nodes are \
-                 destructive; ask before doing any of them.\n\n\
+                 1. `cluster_inspect(cluster, include_nodes: true, include_metrics: true, include_alerts: true)`.\n\
+                 2. `cluster_resources(cluster, kind: \"pods\")` and `cluster_resources(cluster, kind: \"events\")`.\n\
+                 3. `cluster_resources(cluster, kind: \"deployments\")` / `statefulsets` for replica shortfalls.\n\
+                 4. `cluster_logs(cluster, namespace, pod: ...)` or `workload_kind`/`workload_name` for crash-looping workloads.\n\n\
+                 Report findings only. Mutating/deleting resources requires confirmation.\n\n\
                  {OPERATING_RULES}"
             )
         }
         "plan-environment" => {
-            let description = args
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let description = opt_str("description").unwrap_or_default();
             format!(
                 "Plan and stand up this environment: {description}\n\n\
                  Work in this order:\n\
-                 1. `engine_get_status` — the engine must be running first.\n\
-                 2. Inspect what already exists (`container_list`, `image_list`, `volume_list`, \
-                 `network_list`) so you reuse rather than duplicate.\n\
-                 3. Write the plan as a numbered list: networks and volumes first, then images \
-                 (`image_pull`/`image_build`), then containers (`container_run`) or a compose \
-                 file (`compose_up`).\n\
-                 4. Execute in that order, checking each step's result before the next.\n\
-                 5. Finish with `container_list` to confirm everything is running, and report \
-                 each container's name, image and published ports.\n\n\
+                 1. `engine_overview` — ensure the engine is `Running`.\n\
+                 2. Inspect existing state (`container_list`, `image_list`, `volume_list`, `network_list`).\n\
+                 3. Write a numbered plan: networks & volumes (`network_ops`, `volume_ops`), \
+                 images (`image_transfer` / `builder_build`), then containers (`container_run`) \
+                 or Compose (`compose_write` + `compose_apply(action: \"up\")`), and optional \
+                 local HTTPS (`gateway_routes` + `gateway_control`).\n\
+                 4. Execute in order, confirming destructive steps with the user.\n\
+                 5. Verify with `container_list` (and `gateway_status` if exposed).\n\n\
+                 {OPERATING_RULES}"
+            )
+        }
+        "expose-local-https" => {
+            let target = opt_str("target")
+                .map(|t| format!(" for `{t}`"))
+                .unwrap_or_default();
+            format!(
+                "Expose a local service over HTTPS{target} using Hsx2Dock's Caddy Gateway.\n\n\
+                 1. Inspect `container_list(all: false)` and `gateway_status(probe_upstreams: true)`.\n\
+                 2. Identify the loopback upstream `127.0.0.1:<host_port>` and choose a clean \
+                 `*.localhost` domain (no `/etc/hosts` edit or pkexec needed).\n\
+                 3. Ask the user to confirm, then call `gateway_routes(action: \"upsert\", \
+                 route: {{...}}, confirm: true)`.\n\
+                 4. Ensure Caddy is running with `gateway_control(action: \"start\")` and verify \
+                 upstream connectivity via `gateway_status(probe_upstreams: true)`.\n\n\
+                 {OPERATING_RULES}"
+            )
+        }
+        "compose-audit-and-upgrade" => {
+            let file_path = opt_str("file_path").unwrap_or_default();
+            format!(
+                "Audit and safely prepare an upgrade for Compose stack `{file_path}`.\n\n\
+                 1. Call `compose_inspect(file_path: \"{file_path}\", read_file: true, \
+                 validate: true, read_env: true, check_image_updates: true, include_volumes: true, \
+                 logs_tail: 50)`.\n\
+                 2. Review validation issues, which services have newer images (`status: \"update\"`), \
+                 and which volumes hold stateful data.\n\
+                 3. Before pulling/recreating, offer to back up stateful volumes with \
+                 `volume_ops(action: \"backup\", name: \"...\")`.\n\
+                 4. Only after user approval, run `compose_ops(action: \"pull\")` and \
+                 `compose_apply(action: \"up\", confirm: true)`.\n\n\
                  {OPERATING_RULES}"
             )
         }

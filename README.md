@@ -74,12 +74,14 @@ Docker engine and manages kind (Kubernetes-in-Docker) clusters.
   optional "set as default". Re-applied every 10s while enabled; never touches
   `/var/run/docker.sock` or other contexts.
 - **MCP server (AI agents)** — the whole app is exposed over the Model Context
-  Protocol: 110 tools, 12 resources and 4 prompts covering the engine,
-  diagnostics and self-repair, containers, groups, images, volumes, networks,
-  compose, kind/Kubernetes, endpoints, registries and storage. Agents launch
-  the standalone `hsx2dock-mcp` binary over stdio, or talk to a loopback HTTP
-  endpoint the app serves when enabled. Settings → MCP Server documents every
-  tool and hands out copyable client configs and an agent brief.
+  Protocol: 50 cohesive tools across 12 domains, 16 resources and 6 prompts
+  covering the engine, diagnostics and self-repair, containers, groups, images,
+  volumes (including backup/restore), networks, compose, BuildKit/Trivy builder,
+  Caddy HTTPS Gateway, kind/Kubernetes/Helm, endpoints, registries and storage.
+  Agents launch the standalone `hsx2dock-mcp` binary over stdio, or talk to a
+  loopback HTTP endpoint the app serves when enabled. Orchestration & Gateway →
+  MCP Server documents every tool and hands out copyable client configs and an
+  agent brief.
 
 ## MCP server (AI agents)
 

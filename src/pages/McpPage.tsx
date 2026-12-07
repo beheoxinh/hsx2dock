@@ -11,6 +11,8 @@ import {
   ShieldAlert,
   Terminal,
   Globe,
+  ChevronDown,
+  ChevronRight,
 } from "lucide-react";
 import { Card } from "../components/ui/Card";
 import { Button } from "../components/ui/Button";
@@ -124,6 +126,8 @@ export const McpPage: React.FC = () => {
   const [portInput, setPortInput] = useState("45123");
   const [bindError, setBindError] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
+  const [accessFilter, setAccessFilter] = useState<"all" | "read" | "write" | "destructive">("all");
+  const [expandedTool, setExpandedTool] = useState<string | null>(null);
   const [showAllTools, setShowAllTools] = useState(false);
 
   const load = async () => {
@@ -255,27 +259,50 @@ export const McpPage: React.FC = () => {
     }
   };
 
-  // Grouped by the first word of the tool name: engine_*, container_*, …
+  // Grouped by canonical domain in fixed order.
   const groups = useMemo(() => {
+    const DOMAIN_ORDER = [
+      "engine",
+      "endpoint",
+      "registry",
+      "container",
+      "image",
+      "volume",
+      "network",
+      "compose",
+      "builder",
+      "gateway",
+      "cluster",
+      "helm",
+    ];
     const q = filter.trim().toLowerCase();
-    const matched = tools.filter(
-      (t) =>
-        !q ||
+    const matched = tools.filter((t) => {
+      if (accessFilter !== "all" && t.access !== accessFilter) return false;
+      if (!q) return true;
+      return (
         t.name.toLowerCase().includes(q) ||
         t.title.toLowerCase().includes(q) ||
-        t.description.toLowerCase().includes(q)
-    );
-    const byPrefix = new Map<string, McpToolInfo[]>();
+        t.description.toLowerCase().includes(q) ||
+        t.domain.toLowerCase().includes(q) ||
+        t.actions.some((a) => a.toLowerCase().includes(q))
+      );
+    });
+    const byDomain = new Map<string, McpToolInfo[]>();
     for (const t of matched) {
-      const key = t.name.split("_")[0];
-      const bucket = byPrefix.get(key) ?? [];
+      const key = t.domain || t.name.split("_")[0];
+      const bucket = byDomain.get(key) ?? [];
       bucket.push(t);
-      byPrefix.set(key, bucket);
+      byDomain.set(key, bucket);
     }
-    return [...byPrefix.entries()].sort(
-      (a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0])
-    );
-  }, [tools, filter]);
+    return [...byDomain.entries()].sort((a, b) => {
+      const ia = DOMAIN_ORDER.indexOf(a[0]);
+      const ib = DOMAIN_ORDER.indexOf(b[0]);
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+      return a[0].localeCompare(b[0]);
+    });
+  }, [tools, filter, accessFilter]);
 
   const stdioPath = status?.stdioPath || "hsx2dock-mcp";
   const shellQuote = (value: string) =>
@@ -317,39 +344,7 @@ claude mcp add hsx2dock -- ${quotedStdioPath}`;
     2
   );
 
-  const skillPrompt = `You have the Hsx2Dock MCP server connected. It is the control
-plane for the rootless Docker engine on this machine: containers, images,
-volumes, networks, compose projects, kind/Kubernetes clusters, the engine's own
-lifecycle and self-repair, remote endpoints, registry logins, storage and app
-config.
-
-Operating rules:
-1. Start with engine_get_status. If the engine is stopped, engine_start first;
-   if something is wrong, run engine_diagnose before guessing.
-2. Read before you write. Every list/get/inspect tool is read-only and cheap.
-   Never guess an id, name, or port — fetch it.
-3. Tools marked engine_only are refused while a remote endpoint is active. That
-   is deliberate: they act on the bundled engine's socket, compose CLI, or local
-   kind clusters. Call endpoint_list and endpoint_set_active to switch back
-   before retrying.
-4. Destructive tools (remove_*, prune_*, *_delete*, container_run, group_save,
-   compose_up, compose_service_action, builder_export_sbom, helm_install,
-   helm_rollback, helm_repo_remove, etc.) require confirm: true and cannot be
-   undone. Confirm the exact target with a read first, and state what you are
-   about to change or remove.
-5. Long operations (image_pull, image_push, image_build, compose_up,
-   cluster_create, storage_migrate_data_root) run synchronously and return once
-   complete (builder_start queues immediately unless wait: true). Follow up with
-   the matching *_list or builder_logs tool to verify the resulting state.
-6. An error message is the engine's own wording. Report it as-is rather than
-   paraphrasing it into something more or less severe.
-7. Prefer the narrowest tool that answers the question. container_logs with a
-   small tail beats container_inspect for log checks, and cluster_summary beats
-   polling every Kubernetes resource individually.
-
-Read hsx2dock://guide for the full tool reference, and use the built-in prompts
-(diagnose-engine, container-health, cluster-audit, plan-environment) when the
-user's request matches one of those jobs.`;
+  const skillPrompt = status?.skillPrompt ?? "";
 
   return (
     <div className="h-full overflow-y-auto">
@@ -464,7 +459,9 @@ user's request matches one of those jobs.`;
             </div>
             <p className="text-xs text-zinc-400">
               {t("mcp.transports.readOnlyDescBefore")}{" "}
-              <span className="font-mono text-zinc-300">confirm: true</span>.
+              <span className="font-mono text-zinc-300">confirm: true</span>
+              {status ? ` (${t("mcp.catalogue.readOnlyCount", { count: status.readToolCount })})` : ""}
+              .
             </p>
           </div>
         </div>
@@ -590,36 +587,156 @@ user's request matches one of those jobs.`;
         title={t("mcp.catalogue.title", { count: tools.length })}
         subtitle={t("mcp.catalogue.subtitle")}
       >
-        <input
-          type="text"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-          placeholder={t("mcp.catalogue.filterPlaceholder")}
-          aria-label={t("mcp.catalogue.filterAria")}
-          className="w-full rounded-none border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-sm text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-blue-500/50"
-        />
+        <div className="flex flex-col sm:flex-row gap-2">
+          <input
+            type="text"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder={t("mcp.catalogue.filterPlaceholder")}
+            aria-label={t("mcp.catalogue.filterAria")}
+            className="flex-1 rounded-none border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-sm text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-blue-500/50"
+          />
+          <div className="flex items-center gap-1 shrink-0">
+            {(["all", "read", "write", "destructive"] as const).map((lvl) => (
+              <button
+                key={lvl}
+                type="button"
+                onClick={() => setAccessFilter(lvl)}
+                className={`px-2.5 py-2 text-[11px] font-medium rounded-none border transition-colors ${
+                  accessFilter === lvl
+                    ? "border-blue-500/60 bg-blue-500/15 text-blue-200"
+                    : "border-zinc-800 bg-zinc-950/70 text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {t(
+                  lvl === "all"
+                    ? "mcp.catalogue.filterAll"
+                    : lvl === "read"
+                      ? "mcp.catalogue.filterRead"
+                      : lvl === "write"
+                        ? "mcp.catalogue.filterWrite"
+                        : "mcp.catalogue.filterDestructive"
+                )}
+              </button>
+            ))}
+          </div>
+        </div>
 
         <div className="space-y-4">
-          {(showAllTools ? groups : groups.slice(0, 6)).map(([prefix, items]) => (
-            <div key={prefix} className="space-y-1.5">
+          {(showAllTools ? groups : groups.slice(0, 6)).map(([domain, items]) => (
+            <div key={domain} className="space-y-1.5">
               <h4 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                {prefix} · {items.length}
+                {(() => {
+                  const domainKeys = {
+                    engine: "mcp.domain.engine",
+                    endpoint: "mcp.domain.endpoint",
+                    registry: "mcp.domain.registry",
+                    container: "mcp.domain.container",
+                    image: "mcp.domain.image",
+                    volume: "mcp.domain.volume",
+                    network: "mcp.domain.network",
+                    compose: "mcp.domain.compose",
+                    builder: "mcp.domain.builder",
+                    gateway: "mcp.domain.gateway",
+                    cluster: "mcp.domain.cluster",
+                    helm: "mcp.domain.helm",
+                  } as const;
+                  const key = domainKeys[domain as keyof typeof domainKeys];
+                  return key ? t(key) : domain;
+                })()}{" "}
+                · {items.length}
               </h4>
               <div className="rounded-none border border-zinc-800/80 divide-y divide-zinc-800/60 overflow-hidden">
-                {items.map((tool) => (
-                  <div key={tool.name} className="px-3 py-2 hover:bg-zinc-900/40">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-[12px] text-zinc-100">{tool.name}</span>
-                      <AccessBadge access={tool.access} />
-                      {tool.engineOnly && (
-                        <span className="px-1.5 py-0.5 rounded-none border border-fuchsia-500/30 bg-fuchsia-500/15 text-fuchsia-300 text-[10px] font-semibold uppercase">
-                          {t("mcp.catalogue.localEngineOnly")}
-                        </span>
+                {items.map((tool) => {
+                  const isExpanded = expandedTool === tool.name;
+                  const schemaProps =
+                    (tool.inputSchema as { properties?: Record<string, Record<string, unknown>>; required?: string[] } | undefined)
+                      ?.properties ?? {};
+                  const schemaRequired = new Set<string>(
+                    (tool.inputSchema as { required?: string[] } | undefined)?.required ?? []
+                  );
+                  const paramEntries = Object.entries(schemaProps);
+                  return (
+                    <div key={tool.name} className="hover:bg-zinc-900/40">
+                      <button
+                        type="button"
+                        onClick={() => setExpandedTool(isExpanded ? null : tool.name)}
+                        className="w-full text-left px-3 py-2 cursor-pointer"
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          {isExpanded ? (
+                            <ChevronDown className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+                          )}
+                          <span className="font-mono text-[12px] text-zinc-100">{tool.name}</span>
+                          <AccessBadge access={tool.access} />
+                          {tool.engineOnly && (
+                            <span className="px-1.5 py-0.5 rounded-none border border-fuchsia-500/30 bg-fuchsia-500/15 text-fuchsia-300 text-[10px] font-semibold uppercase">
+                              {t("mcp.catalogue.localEngineOnly")}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-zinc-400 mt-1 pl-5">{tool.description}</p>
+                        {tool.actions.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1 mt-1.5 pl-5">
+                            <span className="text-[10px] uppercase tracking-wider text-zinc-500 mr-1">
+                              {t("mcp.catalogue.actionsLabel")}:
+                            </span>
+                            {tool.actions.map((act) => (
+                              <span
+                                key={act}
+                                className="px-1.5 py-0.5 font-mono text-[10px] bg-zinc-900 border border-zinc-800 text-zinc-300"
+                              >
+                                {act}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </button>
+
+                      {isExpanded && (
+                        <div className="px-8 pb-3 pt-1 border-t border-zinc-800/50 bg-zinc-950/50 space-y-2">
+                          <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                            {t("mcp.catalogue.paramsLabel")}
+                          </div>
+                          {paramEntries.length === 0 ? (
+                            <p className="text-xs text-zinc-500 italic">{t("mcp.catalogue.noParams")}</p>
+                          ) : (
+                            <div className="space-y-1.5">
+                              {paramEntries.map(([pName, pSpec]) => {
+                                const pType = Array.isArray(pSpec.type)
+                                  ? (pSpec.type as string[]).join(" | ")
+                                  : String(pSpec.type ?? "any");
+                                const pEnum = Array.isArray(pSpec.enum)
+                                  ? (pSpec.enum as string[]).join(" | ")
+                                  : null;
+                                const pDesc = typeof pSpec.description === "string" ? pSpec.description : "";
+                                const isReq = schemaRequired.has(pName);
+                                return (
+                                  <div key={pName} className="text-xs flex flex-col sm:flex-row sm:items-baseline gap-1 sm:gap-2">
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <span className="font-mono text-zinc-200">{pName}</span>
+                                      <span className="font-mono text-[10px] text-zinc-500">
+                                        ({pEnum ?? pType})
+                                      </span>
+                                      {isReq && (
+                                        <span className="px-1 py-0.2 text-[9px] uppercase bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                          {t("mcp.catalogue.requiredBadge")}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {pDesc && <span className="text-zinc-400">{pDesc}</span>}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
                       )}
                     </div>
-                    <p className="text-xs text-zinc-400 mt-1">{tool.description}</p>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           ))}

@@ -281,9 +281,18 @@ struct Active {
     pid: Option<u32>,
 }
 
+type FileStat = (Option<std::time::SystemTime>, u64);
+
+fn file_stat(path: &Path) -> Option<FileStat> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
 #[derive(Default)]
 struct Inner {
     loaded: bool,
+    state_stat: Option<FileStat>,
+    runs_stat: Option<FileStat>,
     max_parallel: u32,
     projects: Vec<BuildProject>,
     /// Finished runs, newest first.
@@ -330,21 +339,54 @@ fn root() -> PathBuf {
 
 fn lock() -> std::sync::MutexGuard<'static, Inner> {
     let mut g = INNER.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = root();
     if !g.loaded {
-        load_into(&mut g, &root());
+        load_into(&mut g, &dir);
+    } else {
+        // Reload state.json / runs.json when another process (e.g. GUI vs
+        // standalone `hsx2dock-mcp`) updated them on disk.
+        let cur_state = file_stat(&dir.join("state.json"));
+        if cur_state != g.state_stat {
+            if let Ok(bytes) = std::fs::read(dir.join("state.json")) {
+                if let Ok(state) = serde_json::from_slice::<StateFile>(&bytes) {
+                    g.max_parallel = if state.max_parallel == 0 {
+                        DEFAULT_PARALLEL
+                    } else {
+                        state.max_parallel.min(MAX_PARALLEL)
+                    };
+                    g.projects = state.projects;
+                }
+            }
+            g.state_stat = cur_state;
+        }
+        if g.active.is_empty() {
+            let cur_runs = file_stat(&dir.join("runs.json"));
+            if cur_runs != g.runs_stat {
+                if let Ok(bytes) = std::fs::read(dir.join("runs.json")) {
+                    if let Ok(history) = serde_json::from_slice::<Vec<BuildRun>>(&bytes) {
+                        g.history = history;
+                    }
+                }
+                g.runs_stat = cur_runs;
+            }
+        }
     }
     g
 }
 
 fn load_into(g: &mut Inner, dir: &Path) {
     g.loaded = true;
-    let state: StateFile = std::fs::read(dir.join("state.json"))
+    let state_path = dir.join("state.json");
+    let runs_path = dir.join("runs.json");
+    g.state_stat = file_stat(&state_path);
+    g.runs_stat = file_stat(&runs_path);
+    let state: StateFile = std::fs::read(state_path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
     g.max_parallel = if state.max_parallel == 0 { DEFAULT_PARALLEL } else { state.max_parallel.min(MAX_PARALLEL) };
     g.projects = state.projects;
-    g.history = std::fs::read(dir.join("runs.json"))
+    g.history = std::fs::read(runs_path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
@@ -387,12 +429,22 @@ fn snapshot_state(g: &Inner) -> StateFile {
 }
 
 fn save_state_snapshot(file: &StateFile) -> Result<(), String> {
-    write_json(&root().join("state.json"), file)
+    let path = root().join("state.json");
+    write_json(&path, file)?;
+    if let Ok(mut g) = INNER.lock() {
+        g.state_stat = file_stat(&path);
+    }
+    Ok(())
 }
 
 fn save_history(history: Vec<BuildRun>) {
+    let path = root().join("runs.json");
     // Failure is logged by `write_json`; history is not worth failing a run for.
-    let _ = write_json(&root().join("runs.json"), &history);
+    if write_json(&path, &history).is_ok() {
+        if let Ok(mut g) = INNER.lock() {
+            g.runs_stat = file_stat(&path);
+        }
+    }
 }
 
 fn detail_path(run_id: &str) -> PathBuf {
@@ -752,6 +804,14 @@ pub async fn builder_delete_project(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<(), String> {
+    delete_project_core(id).await?;
+    sync_watches(Some(&app), state.inner());
+    let _ = app.emit("builder-projects-changed", ());
+    Ok(())
+}
+
+/// App-free core of [`builder_delete_project`], shared with the MCP server.
+pub(crate) async fn delete_project_core(id: String) -> Result<(), String> {
     REBUILD_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     tokio::task::spawn_blocking(move || {
         {
@@ -793,10 +853,7 @@ pub async fn builder_delete_project(
         Ok(())
     })
     .await
-    .map_err(|e| e.to_string())??;
-    sync_watches(Some(&app), state.inner());
-    let _ = app.emit("builder-projects-changed", ());
-    Ok(())
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1072,6 +1129,18 @@ pub(crate) async fn start_core(
         .find(|p| p.id == project_id)
         .cloned()
         .ok_or_else(|| "Project not found".to_string())?;
+    start_project_core(app, state, project, no_cache, pull, trigger).await
+}
+
+/// Runs a build from any validated [`BuildProject`] (saved or ad-hoc).
+pub(crate) async fn start_project_core(
+    app: Option<&AppHandle>,
+    state: &Arc<AppState>,
+    project: BuildProject,
+    no_cache: Option<bool>,
+    pull: Option<bool>,
+    trigger: &str,
+) -> Result<BuildRun, String> {
     let remote_endpoint = state.remote_endpoint_active().await;
     let prepared = prepare(&project, no_cache, pull, remote_endpoint).await?;
     let preview = match &prepared.bake {

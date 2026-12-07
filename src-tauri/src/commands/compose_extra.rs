@@ -44,6 +44,15 @@ pub async fn compose_pull(
     options: Option<PullOptions>,
     op_id: Option<String>,
 ) -> Result<String, String> {
+    compose_pull_core(&state, file_path, options, progress_sink(&app, op_id)).await
+}
+
+pub(crate) async fn compose_pull_core(
+    state: &AppState,
+    file_path: String,
+    options: Option<PullOptions>,
+    sink: Option<compose::LineSink>,
+) -> Result<String, String> {
     let docker_host = state.active_docker_host().await?;
     let opts = options.unwrap_or_default();
     let mut target = file_target(&file_path, None, Vec::new())?;
@@ -54,7 +63,7 @@ pub async fn compose_pull(
     }
     target.docker_host = Some(docker_host);
     let verb = compose::pull_args(&opts).map_err(err)?;
-    let out = compose::run(target, verb, progress_sink(&app, op_id)).await.map_err(err)?;
+    let out = compose::run(target, verb, sink).await.map_err(err)?;
     // What was just pulled is the newest there is.
     forget_image_checks();
     Ok(out)
@@ -68,6 +77,15 @@ pub async fn compose_build(
     options: Option<BuildOptions>,
     op_id: Option<String>,
 ) -> Result<String, String> {
+    compose_build_core(&state, file_path, options, progress_sink(&app, op_id)).await
+}
+
+pub(crate) async fn compose_build_core(
+    state: &AppState,
+    file_path: String,
+    options: Option<BuildOptions>,
+    sink: Option<compose::LineSink>,
+) -> Result<String, String> {
     let docker_host = state.active_docker_host().await?;
     let opts = options.unwrap_or_default();
     let mut target = file_target(&file_path, None, Vec::new())?;
@@ -78,7 +96,7 @@ pub async fn compose_build(
     }
     target.docker_host = Some(docker_host);
     let verb = compose::build_args(&opts).map_err(err)?;
-    compose::run(target, verb, progress_sink(&app, op_id)).await.map_err(err)
+    compose::run(target, verb, sink).await.map_err(err)
 }
 
 // ---------------------------------------------------------------------------
@@ -196,6 +214,14 @@ pub async fn compose_image_updates(
     file_path: String,
     force: Option<bool>,
 ) -> Result<Vec<ImageUpdate>, String> {
+    compose_image_updates_core(state.inner(), file_path, force).await
+}
+
+pub(crate) async fn compose_image_updates_core(
+    state: &Arc<AppState>,
+    file_path: String,
+    force: Option<bool>,
+) -> Result<Vec<ImageUpdate>, String> {
     let docker_host = state.active_docker_host().await?;
     let file = compose::resolve_compose_file(&file_path).map_err(err)?;
     let model = cached_model(&file, Some(&docker_host)).await?;
@@ -211,7 +237,7 @@ pub async fn compose_image_updates(
             unique_images.push(spec.image.clone());
         }
     }
-    let state_ref = state.inner().clone();
+    let state_ref = state.clone();
     let checks = stream::iter(unique_images)
         .map(|image| {
             let docker = docker.clone();
@@ -293,6 +319,14 @@ pub async fn compose_merged_config(
     file_path: String,
     env_file: Option<String>,
 ) -> Result<String, String> {
+    compose_merged_config_core(&state, file_path, env_file).await
+}
+
+pub(crate) async fn compose_merged_config_core(
+    state: &AppState,
+    file_path: String,
+    env_file: Option<String>,
+) -> Result<String, String> {
     let docker_host = state.active_docker_host().await?;
     let mut target = file_target(&file_path, env_file.as_deref(), Vec::new())?;
     target.docker_host = Some(docker_host);
@@ -328,6 +362,13 @@ pub struct HealthDetails {
 #[tauri::command]
 pub async fn container_health(
     state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<HealthDetails, String> {
+    container_health_core(&state, id).await
+}
+
+pub(crate) async fn container_health_core(
+    state: &AppState,
     id: String,
 ) -> Result<HealthDetails, String> {
     let client = state.get_client().await?;
@@ -449,6 +490,13 @@ pub async fn compose_project_volumes(
     state: State<'_, Arc<AppState>>,
     project: String,
 ) -> Result<Vec<ProjectVolume>, String> {
+    compose_project_volumes_core(&state, project).await
+}
+
+pub(crate) async fn compose_project_volumes_core(
+    state: &AppState,
+    project: String,
+) -> Result<Vec<ProjectVolume>, String> {
     compose::check_project_name(project.trim()).map_err(err)?;
     let client = state.get_client().await?;
     let docker = client.docker().clone();
@@ -468,7 +516,7 @@ pub async fn compose_project_volumes(
         .map(|v| (v.name, v.driver))
         .collect();
     // Sizes come from the shared (cached) volume walk.
-    let sizes: HashMap<String, Option<u64>> = crate::commands::volumes::list_volumes_core(&state)
+    let sizes: HashMap<String, Option<u64>> = crate::commands::volumes::list_volumes_core(state)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -638,6 +686,15 @@ pub async fn volume_backup(
     dest_dir: Option<String>,
     op_id: Option<String>,
 ) -> Result<String, String> {
+    volume_backup_core(&state, volume, dest_dir, progress_sink(&app, op_id)).await
+}
+
+pub(crate) async fn volume_backup_core(
+    state: &AppState,
+    volume: String,
+    dest_dir: Option<String>,
+    sink: Option<compose::LineSink>,
+) -> Result<String, String> {
     if state.remote_endpoint_active().await {
         return Err("Volume backup is unavailable while a remote endpoint is active".into());
     }
@@ -679,7 +736,7 @@ pub async fn volume_backup(
     ]);
     let tmp_path = dir.join(&tmp_file);
     let final_path = dir.join(&file);
-    if let Err(e) = run_helper(args, docker_host, progress_sink(&app, op_id)).await {
+    if let Err(e) = run_helper(args, docker_host, sink).await {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
@@ -699,6 +756,15 @@ pub async fn volume_restore(
     volume: String,
     archive: String,
     op_id: Option<String>,
+) -> Result<(), String> {
+    volume_restore_core(&state, volume, archive, progress_sink(&app, op_id)).await
+}
+
+pub(crate) async fn volume_restore_core(
+    state: &AppState,
+    volume: String,
+    archive: String,
+    sink: Option<compose::LineSink>,
 ) -> Result<(), String> {
     if state.remote_endpoint_active().await {
         return Err("Volume restore is unavailable while a remote endpoint is active".into());
@@ -753,7 +819,7 @@ pub async fn volume_restore(
         "_".into(),
         name,
     ]);
-    run_helper(args, docker_host, progress_sink(&app, op_id))
+    run_helper(args, docker_host, sink)
         .await
         .map(|_| ())
 }
@@ -1001,6 +1067,16 @@ pub async fn compose_export(
     include_env: bool,
     mask_secrets: bool,
 ) -> Result<String, String> {
+    compose_export_core(&state, file_path, dest_dir, include_env, mask_secrets).await
+}
+
+pub(crate) async fn compose_export_core(
+    state: &AppState,
+    file_path: String,
+    dest_dir: Option<String>,
+    include_env: bool,
+    mask_secrets: bool,
+) -> Result<String, String> {
     let docker_host = state.active_docker_host().await.ok();
     let file = compose::resolve_compose_file(&file_path).map_err(err)?;
     let name = cached_model(&file, docker_host.as_deref())
@@ -1137,6 +1213,14 @@ pub async fn compose_import(
     archive: String,
     dest_dir: String,
 ) -> Result<String, String> {
+    compose_import_core(&state, archive, dest_dir).await
+}
+
+pub(crate) async fn compose_import_core(
+    state: &AppState,
+    archive: String,
+    dest_dir: String,
+) -> Result<String, String> {
     let docker_host = state.active_docker_host().await?;
     let archive_path = expand_home(&archive);
     let dest_root = expand_home(&dest_dir);
@@ -1216,7 +1300,7 @@ pub async fn compose_import(
     .await
     .map_err(|e| e.to_string())??;
 
-    crate::commands::compose::compose_pin_core(&state, &compose_file.display().to_string(), true).await
+    crate::commands::compose::compose_pin_core(state, &compose_file.display().to_string(), true).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1228,6 +1312,15 @@ pub async fn compose_import(
 #[tauri::command]
 pub async fn compose_create_project(
     state: State<'_, Arc<AppState>>,
+    dir: String,
+    content: String,
+    env: Option<String>,
+) -> Result<String, String> {
+    compose_create_project_core(&state, dir, content, env).await
+}
+
+pub(crate) async fn compose_create_project_core(
+    state: &AppState,
     dir: String,
     content: String,
     env: Option<String>,
@@ -1258,7 +1351,7 @@ pub async fn compose_create_project(
         return Err(format!("the file does not validate: {}", err(e)));
     }
     compose::write_text_checked(&file, &content, None).map_err(err)?;
-    crate::commands::compose::compose_pin_core(&state, &file.display().to_string(), true).await
+    crate::commands::compose::compose_pin_core(state, &file.display().to_string(), true).await
 }
 
 /// A YAML double-quoted scalar (JSON string syntax is valid YAML).
@@ -1543,6 +1636,14 @@ async fn shapes(docker: &bollard::Docker, ids: &[String]) -> Result<Vec<Containe
 #[tauri::command]
 pub async fn compose_from_containers(
     state: State<'_, Arc<AppState>>,
+    ids: Vec<String>,
+    project: String,
+) -> Result<String, String> {
+    compose_from_containers_core(&state, ids, project).await
+}
+
+pub(crate) async fn compose_from_containers_core(
+    state: &AppState,
     ids: Vec<String>,
     project: String,
 ) -> Result<String, String> {

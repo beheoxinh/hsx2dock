@@ -840,8 +840,22 @@ pub async fn install_engine_update(
     state: State<'_, Arc<AppState>>,
     version: String,
 ) -> Result<String, String> {
+    install_engine_core(Some(&app), &state, version).await
+}
+
+pub(crate) async fn install_engine_core(
+    app: Option<&AppHandle>,
+    state: &AppState,
+    version: String,
+) -> Result<String, String> {
     state.engine_control_guard().await?;
-    let version = version.trim().trim_start_matches('v').to_string();
+    let mut version = version.trim().trim_start_matches('v').to_string();
+    if version.is_empty() {
+        let info = crate::docker::engine::check_engine_update(&state.engine.paths())
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        version = info.latest_version.trim_start_matches('v').to_string();
+    }
     if version.is_empty() {
         return Err("No engine version to install".to_string());
     }
@@ -855,7 +869,9 @@ pub async fn install_engine_update(
     let should_start = was_running || state.engine.installed_version().is_none();
     let plan = crate::docker::engine::step_plan(crate::docker::engine::ENGINE_UPDATE_STEPS);
     let emit = |progress: &crate::docker::engine::InstallProgress| {
-        let _ = app.emit("engine-install-progress", progress);
+        if let Some(a) = app {
+            let _ = a.emit("engine-install-progress", progress);
+        }
     };
 
     // Step 0 — stop the daemon that holds the binaries being replaced.
@@ -873,7 +889,9 @@ pub async fn install_engine_update(
             .map_err(|e| e.to_string())
             .and_then(|inner| inner.map_err(|e| e.to_string()))?;
         state.invalidate_client();
-        let _ = app.emit("engine-state-changed", state.daemon_state());
+        if let Some(a) = app {
+            let _ = a.emit("engine-state-changed", state.daemon_state());
+        }
         emit(&crate::docker::engine::InstallProgress::note(
             "engine",
             &version,
@@ -896,13 +914,15 @@ pub async fn install_engine_update(
     // Steps 1–4 — download, verify, replace, verify version.
     let paths = state.engine.paths();
     let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
-    let progress_app = app.clone();
+    let progress_app = app.cloned();
     let seen = step.clone();
     let install = crate::docker::engine::install_engine_update(&paths, &version, move |progress| {
         if let Some(index) = progress.step {
             seen.store(index, std::sync::atomic::Ordering::Relaxed);
         }
-        let _ = progress_app.emit("engine-install-progress", &progress);
+        if let Some(a) = &progress_app {
+            let _ = a.emit("engine-install-progress", &progress);
+        }
     })
     .await;
 
@@ -922,12 +942,14 @@ pub async fn install_engine_update(
             let _ = crate::runtime::engine_op(move || engine.start()).await;
             state.invalidate_client();
             let _ = state.get_client().await;
-            if let Err(err) = apply_engine_limits_now(&state).await {
+            if let Err(err) = apply_engine_limits_now(state).await {
                 tracing::warn!("could not apply engine resource limits: {err}");
             }
-            let _ = apply_cli_bridge(&state).await;
-            refresh_shim_async(&state).await;
-            let _ = app.emit("engine-state-changed", state.daemon_state());
+            let _ = apply_cli_bridge(state).await;
+            refresh_shim_async(state).await;
+            if let Some(a) = app {
+                let _ = a.emit("engine-state-changed", state.daemon_state());
+            }
         }
         return Err(msg);
     }
@@ -955,18 +977,20 @@ pub async fn install_engine_update(
                 5,
                 msg.clone(),
             ));
-            refresh_shim_async(&state).await;
-            let _ = app.emit("engine-state-changed", state.daemon_state());
+            refresh_shim_async(state).await;
+            if let Some(a) = app {
+                let _ = a.emit("engine-state-changed", state.daemon_state());
+            }
             return Err(msg);
         }
         state.invalidate_client();
         let _ = state.get_client().await;
-        if let Err(err) = apply_engine_limits_now(&state).await {
+        if let Err(err) = apply_engine_limits_now(state).await {
             tracing::warn!("could not apply engine resource limits: {err}");
         }
         // A restarted engine gets a new socket, so the terminal bridge has to
         // re-attach before the next reconcile tick would.
-        let _ = apply_cli_bridge(&state).await;
+        let _ = apply_cli_bridge(state).await;
         emit(&crate::docker::engine::InstallProgress::note(
             "engine",
             &version,
@@ -985,9 +1009,11 @@ pub async fn install_engine_update(
             "Engine left stopped (it was not running before the update)",
         ));
     }
-    refresh_shim_async(&state).await;
+    refresh_shim_async(state).await;
 
-    let _ = app.emit("engine-state-changed", state.daemon_state());
+    if let Some(a) = app {
+        let _ = a.emit("engine-state-changed", state.daemon_state());
+    }
     emit(&crate::docker::engine::InstallProgress::finished(
         "engine", &version, &plan,
     ));
@@ -1026,6 +1052,10 @@ pub struct CliStatus {
 /// truthful if `docker compose` will actually resolve to the bundled plugin.
 #[tauri::command]
 pub async fn check_docker_cli(state: State<'_, Arc<AppState>>) -> Result<CliStatus, String> {
+    check_docker_cli_core(&state).await
+}
+
+pub(crate) async fn check_docker_cli_core(state: &AppState) -> Result<CliStatus, String> {
     let paths = state.engine.paths();
     let cli_mode = state.config.read().await.cli_mode.clone();
     tokio::task::spawn_blocking(move || -> Result<CliStatus, String> {
@@ -1080,6 +1110,13 @@ fn current_shim_status(expected: Option<&std::path::Path>) -> CliShimStatus {
 #[tauri::command]
 pub async fn toggle_cli_shim(
     state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<CliShimStatus, String> {
+    toggle_cli_shim_core(&state, enabled).await
+}
+
+pub(crate) async fn toggle_cli_shim_core(
+    state: &AppState,
     enabled: bool,
 ) -> Result<CliShimStatus, String> {
     state.engine_control_guard().await?;
@@ -1237,35 +1274,53 @@ pub async fn install_compose_update(
     state: State<'_, Arc<AppState>>,
     version: String,
 ) -> Result<String, String> {
+    install_compose_core(Some(&app), &state, version).await
+}
+
+pub(crate) async fn install_compose_core(
+    app: Option<&AppHandle>,
+    state: &AppState,
+    version: String,
+) -> Result<String, String> {
     let _lifecycle = crate::runtime::claim_engine_lifecycle()?;
     let _slot = claim_install_slot(&COMPOSE_INSTALL_BUSY, "docker-compose")?;
-    let version = version.trim().trim_start_matches('v').to_string();
+    let mut version = version.trim().trim_start_matches('v').to_string();
+    if version.is_empty() {
+        let info = crate::docker::engine::check_compose_update(&state.engine.paths())
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        version = info.latest_version.trim_start_matches('v').to_string();
+    }
     let plan = crate::docker::engine::step_plan(crate::docker::engine::COMPOSE_UPDATE_STEPS);
     let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let paths = state.engine.paths();
-    let progress_app = app.clone();
+    let progress_app = app.cloned();
     let seen = step.clone();
     let result = crate::docker::engine::install_compose_update(&paths, &version, move |progress| {
         if let Some(index) = progress.step {
             seen.store(index, std::sync::atomic::Ordering::Relaxed);
         }
-        let _ = progress_app.emit("engine-install-progress", &progress);
+        if let Some(a) = &progress_app {
+            let _ = a.emit("engine-install-progress", &progress);
+        }
     })
     .await;
     match result {
         Ok(()) => Ok(version),
         Err(e) => {
             let msg = format!("{e:#}");
-            let _ = app.emit(
-                "engine-install-progress",
-                crate::docker::engine::InstallProgress::failed(
-                    "compose",
-                    &version,
-                    &plan,
-                    step.load(std::sync::atomic::Ordering::Relaxed),
-                    msg.clone(),
-                ),
-            );
+            if let Some(a) = app {
+                let _ = a.emit(
+                    "engine-install-progress",
+                    crate::docker::engine::InstallProgress::failed(
+                        "compose",
+                        &version,
+                        &plan,
+                        step.load(std::sync::atomic::Ordering::Relaxed),
+                        msg.clone(),
+                    ),
+                );
+            }
             Err(msg)
         }
     }
@@ -1292,19 +1347,35 @@ pub async fn install_buildx_update(
     state: State<'_, Arc<AppState>>,
     version: String,
 ) -> Result<String, String> {
+    install_buildx_core(Some(&app), &state, version).await
+}
+
+pub(crate) async fn install_buildx_core(
+    app: Option<&AppHandle>,
+    state: &AppState,
+    version: String,
+) -> Result<String, String> {
     let _lifecycle = crate::runtime::claim_engine_lifecycle()?;
     let _slot = claim_install_slot(&BUILDX_INSTALL_BUSY, "buildx")?;
-    let version = version.trim().trim_start_matches('v').to_string();
+    let mut version = version.trim().trim_start_matches('v').to_string();
+    if version.is_empty() {
+        let info = crate::docker::engine::check_buildx_update(&state.engine.paths())
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        version = info.latest_version.trim_start_matches('v').to_string();
+    }
     let plan = crate::docker::engine::step_plan(crate::docker::engine::BUILDX_UPDATE_STEPS);
     let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let paths = state.engine.paths();
-    let progress_app = app.clone();
+    let progress_app = app.cloned();
     let seen = step.clone();
     let result = crate::docker::engine::install_buildx_update(&paths, &version, move |progress| {
         if let Some(index) = progress.step {
             seen.store(index, std::sync::atomic::Ordering::Relaxed);
         }
-        let _ = progress_app.emit("engine-install-progress", &progress);
+        if let Some(a) = &progress_app {
+            let _ = a.emit("engine-install-progress", &progress);
+        }
     })
     .await;
     match result {
@@ -1314,16 +1385,18 @@ pub async fn install_buildx_update(
         }
         Err(e) => {
             let msg = format!("{e:#}");
-            let _ = app.emit(
-                "engine-install-progress",
-                crate::docker::engine::InstallProgress::failed(
-                    "buildx",
-                    &version,
-                    &plan,
-                    step.load(std::sync::atomic::Ordering::Relaxed),
-                    msg.clone(),
-                ),
-            );
+            if let Some(a) = app {
+                let _ = a.emit(
+                    "engine-install-progress",
+                    crate::docker::engine::InstallProgress::failed(
+                        "buildx",
+                        &version,
+                        &plan,
+                        step.load(std::sync::atomic::Ordering::Relaxed),
+                        msg.clone(),
+                    ),
+                );
+            }
             Err(msg)
         }
     }
@@ -1418,39 +1491,57 @@ pub async fn install_cli_update(
     state: State<'_, Arc<AppState>>,
     version: String,
 ) -> Result<String, String> {
+    install_cli_core(Some(&app), &state, version).await
+}
+
+pub(crate) async fn install_cli_core(
+    app: Option<&AppHandle>,
+    state: &AppState,
+    version: String,
+) -> Result<String, String> {
     let _lifecycle = crate::runtime::claim_engine_lifecycle()?;
     let _slot = claim_install_slot(&CLI_INSTALL_BUSY, "docker CLI")?;
-    let version = version.trim().trim_start_matches('v').to_string();
+    let mut version = version.trim().trim_start_matches('v').to_string();
+    if version.is_empty() {
+        let info = crate::docker::engine::check_cli_update(&state.engine.paths())
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        version = info.latest_version.trim_start_matches('v').to_string();
+    }
     let plan = crate::docker::engine::step_plan(crate::docker::engine::CLI_UPDATE_STEPS);
     let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let paths = state.engine.paths();
-    let progress_app = app.clone();
+    let progress_app = app.cloned();
     let seen = step.clone();
     let result = crate::docker::engine::install_cli_update(&paths, &version, move |progress| {
         if let Some(index) = progress.step {
             seen.store(index, std::sync::atomic::Ordering::Relaxed);
         }
-        let _ = progress_app.emit("engine-install-progress", &progress);
+        if let Some(a) = &progress_app {
+            let _ = a.emit("engine-install-progress", &progress);
+        }
     })
     .await;
     match result {
         Ok(()) => {
-            let _ = apply_cli_bridge(&state).await;
-            refresh_shim_async(&state).await;
+            let _ = apply_cli_bridge(state).await;
+            refresh_shim_async(state).await;
             Ok(version)
         }
         Err(e) => {
             let msg = format!("{e:#}");
-            let _ = app.emit(
-                "engine-install-progress",
-                crate::docker::engine::InstallProgress::failed(
-                    "cli",
-                    &version,
-                    &plan,
-                    step.load(std::sync::atomic::Ordering::Relaxed),
-                    msg.clone(),
-                ),
-            );
+            if let Some(a) = app {
+                let _ = a.emit(
+                    "engine-install-progress",
+                    crate::docker::engine::InstallProgress::failed(
+                        "cli",
+                        &version,
+                        &plan,
+                        step.load(std::sync::atomic::Ordering::Relaxed),
+                        msg.clone(),
+                    ),
+                );
+            }
             Err(msg)
         }
     }
@@ -1473,10 +1564,16 @@ pub struct EmbeddedBinaryInfo {
 pub async fn get_embedded_binaries(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<EmbeddedBinaryInfo>, String> {
+    embedded_binaries_core(state.inner()).await
+}
+
+pub(crate) async fn embedded_binaries_core(
+    state: &Arc<AppState>,
+) -> Result<Vec<EmbeddedBinaryInfo>, String> {
     // Every row probes a binary (`--version`); run them off the async
     // runtime so the Settings panel cannot stall other commands.
     let caddy_running = state.caddy.is_running().await;
-    let state = state.inner().clone();
+    let state = state.clone();
     tokio::task::spawn_blocking(move || embedded_binaries_blocking(&state, caddy_running))
         .await
         .map_err(|e| e.to_string())?

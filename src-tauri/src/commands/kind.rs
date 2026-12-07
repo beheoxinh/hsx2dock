@@ -73,7 +73,7 @@ pub async fn kind_status(state: State<'_, Arc<AppState>>) -> Result<KindInstallS
 /// `engine-install-progress` (target `kind`) like the other binary updaters.
 #[tauri::command]
 pub async fn install_kind(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    run_kind_install(&app, &state.kind, crate::docker::kind::KIND_VERSION).await
+    install_kind_core(Some(&app), &state.kind, None).await.map(|_| ())
 }
 
 /// Update kind to a specific release chosen by the Settings page.
@@ -83,7 +83,20 @@ pub async fn install_kind_update(
     state: State<'_, Arc<AppState>>,
     version: String,
 ) -> Result<(), String> {
-    run_kind_install(&app, &state.kind, &version).await
+    install_kind_core(Some(&app), &state.kind, Some(&version)).await.map(|_| ())
+}
+
+pub(crate) async fn install_kind_core(
+    app: Option<&AppHandle>,
+    paths: &KindPaths,
+    version: Option<&str>,
+) -> Result<String, String> {
+    let ver = version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(crate::docker::kind::KIND_VERSION);
+    run_kind_install(app, paths, ver).await?;
+    Ok(ver.to_string())
 }
 
 /// Check the kind GitHub release channel against what is installed.
@@ -116,7 +129,7 @@ fn pod_is_broken(p: &K8sPodInfo) -> bool {
 
 use crate::docker::kind::valid_kind_version;
 
-async fn run_kind_install(app: &AppHandle, paths: &KindPaths, version: &str) -> Result<(), String> {
+async fn run_kind_install(app: Option<&AppHandle>, paths: &KindPaths, version: &str) -> Result<(), String> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -138,27 +151,31 @@ async fn run_kind_install(app: &AppHandle, paths: &KindPaths, version: &str) -> 
 
     let plan = crate::docker::engine::step_plan(crate::docker::kind::KIND_UPDATE_STEPS);
     let step = Arc::new(AtomicUsize::new(0));
-    let handle = app.clone();
+    let handle = app.cloned();
     let seen = step.clone();
     let result = crate::docker::kind::install_kind_version(paths, version, move |progress| {
         if let Some(index) = progress.step {
             seen.store(index, Ordering::Relaxed);
         }
-        let _ = handle.emit("engine-install-progress", &progress);
+        if let Some(h) = &handle {
+            let _ = h.emit("engine-install-progress", &progress);
+        }
     })
     .await;
     match result {
         Ok(_) => Ok(()),
         Err(e) => {
             let msg = format!("{e:#}");
-            let failed = crate::docker::engine::InstallProgress::failed(
-                "kind",
-                version,
-                &plan,
-                step.load(Ordering::Relaxed),
-                msg.clone(),
-            );
-            let _ = app.emit("engine-install-progress", &failed);
+            if let Some(app) = app {
+                let failed = crate::docker::engine::InstallProgress::failed(
+                    "kind",
+                    version,
+                    &plan,
+                    step.load(Ordering::Relaxed),
+                    msg.clone(),
+                );
+                let _ = app.emit("engine-install-progress", &failed);
+            }
             Err(msg)
         }
     }
@@ -1613,7 +1630,11 @@ async fn find_orphan_states(state: &AppState) -> Result<Vec<(std::path::PathBuf,
 /// Kind node state left behind by clusters that no longer exist.
 #[tauri::command]
 pub async fn kind_orphan_states(state: State<'_, Arc<AppState>>) -> Result<Vec<OrphanState>, String> {
-    let found = find_orphan_states(&state).await?;
+    kind_orphan_states_core(&state).await
+}
+
+pub(crate) async fn kind_orphan_states_core(state: &AppState) -> Result<Vec<OrphanState>, String> {
+    let found = find_orphan_states(state).await?;
     tokio::task::spawn_blocking(move || {
         found
             .into_iter()
@@ -1637,7 +1658,14 @@ pub async fn kind_clean_orphan_states(
     state: State<'_, Arc<AppState>>,
     paths: Vec<String>,
 ) -> Result<u32, String> {
-    let initial = find_orphan_states(&state).await?;
+    kind_clean_orphan_states_core(&state, paths).await
+}
+
+pub(crate) async fn kind_clean_orphan_states_core(
+    state: &AppState,
+    paths: Vec<String>,
+) -> Result<u32, String> {
+    let initial = find_orphan_states(state).await?;
     let initial_matches: Vec<(std::path::PathBuf, String)> = initial
         .into_iter()
         .filter(|(p, _)| paths.iter().any(|w| std::path::Path::new(w) == p))
@@ -1659,7 +1687,7 @@ pub async fn kind_clean_orphan_states(
 
     // Re-check under ClusterBusy -> kind_snapshots::Busy so a concurrent
     // create/restore cannot race with the delete.
-    let orphans = find_orphan_states(&state).await?;
+    let orphans = find_orphan_states(state).await?;
     let wanted: Vec<std::path::PathBuf> = orphans
         .into_iter()
         .map(|(p, _)| p)

@@ -457,23 +457,28 @@ export interface McpStatus {
   tokenPath: string;
   stdioPath: string;
   toolCount: number;
+  readToolCount: number;
   /** Only read tools may be called (and are listed). */
   readOnly: boolean;
   resourceCount: number;
   promptCount: number;
   serverName: string;
   serverVersion: string;
+  skillPrompt: string;
 }
 
 /** One tool as the server advertises it (`mcp_catalogue`). */
 export interface McpToolInfo {
   name: string;
+  domain: string;
   title: string;
   description: string;
   /** `"read"` | `"write"` | `"destructive"`. */
   access: string;
   /** Refused while a remote endpoint is active. */
   engineOnly: boolean;
+  actions: string[];
+  inputSchema: Record<string, unknown>;
 }
 
 /** One resource (`mcp_resources`). */

@@ -15,6 +15,10 @@ use crate::state::AppState;
 pub async fn get_gateway_status(
     state: State<'_, Arc<AppState>>,
 ) -> Result<CaddyInstallStatus, String> {
+    gateway_status_core(&state).await
+}
+
+pub(crate) async fn gateway_status_core(state: &AppState) -> Result<CaddyInstallStatus, String> {
     let supervisor = &state.caddy;
     let paths = &supervisor.paths;
     let installed = paths.is_installed();
@@ -103,6 +107,16 @@ pub(crate) async fn update_gateway_routes(
     state: &AppState,
     edit: impl FnOnce(Vec<GatewayRoute>) -> Result<Vec<GatewayRoute>, String>,
 ) -> Result<Vec<GatewayRoute>, String> {
+    update_gateway_routes_opts(state, true, edit).await
+}
+
+/// Variant of [`update_gateway_routes`] where `/etc/hosts` sync is optional
+/// (MCP defaults `sync_hosts = false` so background calls do not block on pkexec).
+pub(crate) async fn update_gateway_routes_opts(
+    state: &AppState,
+    sync_hosts: bool,
+    edit: impl FnOnce(Vec<GatewayRoute>) -> Result<Vec<GatewayRoute>, String>,
+) -> Result<Vec<GatewayRoute>, String> {
     let _serial = ROUTES_SERIAL.lock().await;
     let (routes, http_port, https_port) = {
         // Save a copy, then swap: a failed write left memory holding routes
@@ -117,15 +131,17 @@ pub(crate) async fn update_gateway_routes(
         (routes, config.gateway_http_port, config.gateway_https_port)
     };
 
-    // The hosts sync goes first and off the async workers: it may wait on the
-    // pkexec password dialog, which used to run with the config lock held and
-    // stall every other command, and a reload failure skipped it entirely.
-    // It only prompts when the managed block actually changes.
-    let hosts_routes = routes.clone();
-    match tokio::task::spawn_blocking(move || update_hosts_file(&hosts_routes)).await {
-        Ok(Err(e)) => tracing::warn!("Auto-syncing /etc/hosts failed: {e}"),
-        Err(e) => tracing::warn!("Auto-syncing /etc/hosts panicked: {e}"),
-        Ok(Ok(())) => {}
+    if sync_hosts {
+        // The hosts sync goes first and off the async workers: it may wait on the
+        // pkexec password dialog, which used to run with the config lock held and
+        // stall every other command, and a reload failure skipped it entirely.
+        // It only prompts when the managed block actually changes.
+        let hosts_routes = routes.clone();
+        match tokio::task::spawn_blocking(move || update_hosts_file(&hosts_routes)).await {
+            Ok(Err(e)) => tracing::warn!("Auto-syncing /etc/hosts failed: {e}"),
+            Err(e) => tracing::warn!("Auto-syncing /etc/hosts panicked: {e}"),
+            Ok(Ok(())) => {}
+        }
     }
 
     if state.caddy.is_running().await {
@@ -144,6 +160,10 @@ pub async fn toggle_gateway(
     state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<bool, String> {
+    toggle_gateway_core(&state, enabled).await
+}
+
+pub(crate) async fn toggle_gateway_core(state: &AppState, enabled: bool) -> Result<bool, String> {
     let _serial = ROUTES_SERIAL.lock().await;
     // Copy what Caddy needs and release the lock: start polls for up to 3s,
     // and a held read lock stalls every config writer (and, behind it, every
@@ -253,17 +273,32 @@ pub async fn install_caddy_update(
     state: State<'_, Arc<AppState>>,
     version: String,
 ) -> Result<(), String> {
+    install_caddy_core(Some(&app), &state, version).await.map(|_| ())
+}
+
+pub(crate) async fn install_caddy_core(
+    app: Option<&AppHandle>,
+    state: &AppState,
+    version: String,
+) -> Result<String, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    let version = if version.trim().is_empty() {
+        CADDY_VERSION.to_string()
+    } else {
+        version.trim().trim_start_matches('v').to_string()
+    };
     let plan = crate::docker::engine::step_plan(CADDY_UPDATE_STEPS);
     let step = Arc::new(AtomicUsize::new(0));
-    let handle = app.clone();
+    let handle = app.cloned();
     let seen = step.clone();
     let paths = &state.caddy.paths;
     let result = install_caddy_version(paths, &version, move |progress| {
         if let Some(index) = progress.step {
             seen.store(index, Ordering::Relaxed);
         }
-        let _ = handle.emit("engine-install-progress", &progress);
+        if let Some(h) = &handle {
+            let _ = h.emit("engine-install-progress", &progress);
+        }
     })
     .await;
 
@@ -292,18 +327,20 @@ pub async fn install_caddy_update(
                         format!("Caddy {version} installed, but restarting the gateway failed: {e}")
                     })?;
             }
-            Ok(())
+            Ok(version)
         }
         Err(e) => {
             let msg = format!("{e:#}");
-            let failed = crate::docker::engine::InstallProgress::failed(
-                "caddy",
-                &version,
-                &plan,
-                step.load(Ordering::Relaxed),
-                msg.clone(),
-            );
-            let _ = app.emit("engine-install-progress", &failed);
+            if let Some(app) = app {
+                let failed = crate::docker::engine::InstallProgress::failed(
+                    "caddy",
+                    &version,
+                    &plan,
+                    step.load(Ordering::Relaxed),
+                    msg.clone(),
+                );
+                let _ = app.emit("engine-install-progress", &failed);
+            }
             Err(msg)
         }
     }
@@ -312,6 +349,14 @@ pub async fn install_caddy_update(
 #[tauri::command]
 pub async fn set_gateway_ports(
     state: State<'_, Arc<AppState>>,
+    http_port: u16,
+    https_port: u16,
+) -> Result<(), String> {
+    set_gateway_ports_core(&state, http_port, https_port).await
+}
+
+pub(crate) async fn set_gateway_ports_core(
+    state: &AppState,
     http_port: u16,
     https_port: u16,
 ) -> Result<(), String> {
@@ -462,12 +507,36 @@ async fn remove_routes(state: &AppState, ids: &HashSet<String>) -> Result<Pruned
 pub async fn clear_orphan_gateway_routes(
     state: State<'_, Arc<AppState>>,
 ) -> Result<PrunedRoutes, String> {
+    clear_orphan_gateway_routes_core(&state).await
+}
+
+pub(crate) async fn clear_orphan_gateway_routes_core(
+    state: &AppState,
+) -> Result<PrunedRoutes, String> {
     state.engine_control_guard().await?;
     let client = state.get_client().await?;
     let containers = client.list_containers(true).await.map_err(|e| e.to_string())?;
     let routes = state.config.read().await.gateway_routes.clone();
     let ids: HashSet<String> = orphan_route_ids(&routes, &containers).into_iter().collect();
-    remove_routes(&state, &ids).await
+    remove_routes(state, &ids).await
+}
+
+pub(crate) async fn set_gateway_options_core(
+    state: &AppState,
+    auto_start: Option<bool>,
+    auto_clear_orphans: Option<bool>,
+) -> Result<(), String> {
+    let mut config = state.config.write().await;
+    let mut next = config.clone();
+    if let Some(v) = auto_start {
+        next.gateway_auto_start = v;
+    }
+    if let Some(v) = auto_clear_orphans {
+        next.gateway_auto_clear_orphans = v;
+    }
+    next.save().await.map_err(|e| e.to_string())?;
+    *config = next;
+    Ok(())
 }
 
 #[tauri::command]

@@ -36,12 +36,16 @@ pub struct McpStatus {
     /// Absolute path of the stdio binary, if it was found on this install.
     pub stdio_path: String,
     pub tool_count: usize,
+    /// Number of tools available when read-only mode is enabled.
+    pub read_tool_count: usize,
     /// Only read tools may be called (and are listed).
     pub read_only: bool,
     pub resource_count: usize,
     pub prompt_count: usize,
     pub server_name: String,
     pub server_version: String,
+    /// Single-source-of-truth Skill Prompt for agents.
+    pub skill_prompt: String,
 }
 
 fn stdio_binary_path() -> String {
@@ -80,6 +84,8 @@ fn token_file_path() -> String {
 async fn status_of(state: &AppState, config: &AppConfig) -> McpStatus {
     let running = state.mcp_server.read().await.as_ref().map(|s| s.url());
     let has_token = matches!(http::read_token().await, Ok(Some(_)));
+    let catalogue = crate::mcp::tools::catalogue();
+    let read_tool_count = catalogue.iter().filter(|t| t.is_read_only()).count();
     McpStatus {
         enabled: config.mcp_enabled,
         running: running.is_some(),
@@ -88,12 +94,14 @@ async fn status_of(state: &AppState, config: &AppConfig) -> McpStatus {
         has_token,
         token_path: token_file_path(),
         stdio_path: stdio_binary_path(),
-        tool_count: crate::mcp::tools::catalogue().len(),
+        tool_count: catalogue.len(),
+        read_tool_count,
         read_only: config.mcp_read_only,
         resource_count: crate::mcp::resources::catalogue().len(),
         prompt_count: crate::mcp::prompts::catalogue().len(),
         server_name: crate::mcp::SERVER_NAME.to_string(),
         server_version: crate::mcp::SERVER_VERSION.to_string(),
+        skill_prompt: crate::mcp::prompts::skill_prompt(),
     }
 }
 
@@ -295,12 +303,17 @@ pub async fn mcp_token() -> Result<String, String> {
 #[serde(rename_all = "camelCase")]
 pub struct McpToolInfo {
     pub name: &'static str,
+    pub domain: &'static str,
     pub title: &'static str,
     pub description: &'static str,
     /// `"read"`, `"write"` or `"destructive"`.
     pub access: &'static str,
     /// Refused while a remote endpoint is active.
     pub engine_only: bool,
+    /// Action/kind enum values for multiplexed tools.
+    pub actions: Vec<String>,
+    /// Advertised JSON Schema (including `confirm: true` for destructive tools).
+    pub input_schema: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -340,6 +353,7 @@ pub async fn mcp_catalogue() -> Result<Vec<McpToolInfo>, String> {
         .iter()
         .map(|t| McpToolInfo {
             name: t.name,
+            domain: t.domain,
             title: t.title,
             description: t.description,
             access: match t.access {
@@ -348,6 +362,8 @@ pub async fn mcp_catalogue() -> Result<Vec<McpToolInfo>, String> {
                 crate::mcp::tools::Access::Destructive => "destructive",
             },
             engine_only: t.engine_only,
+            actions: t.actions(),
+            input_schema: serde_json::Value::Object(t.advertised_schema()),
         })
         .collect())
 }

@@ -367,6 +367,14 @@ pub async fn builder_bake_plan(
     context_dir: String,
     files: Vec<String>,
 ) -> Result<buildx::BakePlan, String> {
+    bake_plan_core(&state, context_dir, files).await
+}
+
+pub(crate) async fn bake_plan_core(
+    state: &AppState,
+    context_dir: String,
+    files: Vec<String>,
+) -> Result<buildx::BakePlan, String> {
     let dir = PathBuf::from(context_dir.trim());
     if !dir.is_absolute() || !dir.is_dir() {
         return Err(format!("'{context_dir}' is not a directory"));
